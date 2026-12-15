@@ -18,6 +18,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  windows:
+    name: Windows x64 agent
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Test
+        run: cargo test --locked -p typeclaw-windows
+
+      - name: Clippy
+        run: cargo clippy --locked -p typeclaw-windows --all-targets -- -D warnings
+
+      - name: Build portable agent
+        run: cargo build --release --locked -p typeclaw-windows
+
   linux:
     name: Linux Rust
     runs-on: ubuntu-latest

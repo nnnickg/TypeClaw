@@ -4,6 +4,8 @@
 
 [![Download TypeClaw for macOS](https://img.shields.io/badge/download-macOS%20app-0A7AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-macos-universal.zip)
 
+An experimental [Windows 11 x64 agent](docs/windows.md) supports native Edit and RichEdit controls.
+
 TypeClaw is local-only: it does not send keystrokes, text, telemetry, or crash
 reports anywhere. The macOS app is distributed for user-trust installation with
 ad-hoc signing, not Apple Developer notarization, so macOS will require the
@@ -42,6 +44,7 @@ state-of-the-project snapshot.
 
 ```text
 crates/
+├── typeclaw-windows/  Windows 11 tray agent
 ├── typeclaw-core/   pure Rust engine; scoring, decision, data types
 ├── typeclaw-host-config/  TOML/env/app-policy resolution for CLI + macOS host
 ├── typeclaw-data/   xtask: downloads OpenSubtitles + hermitdave word lists, builds n-grams + FSTs

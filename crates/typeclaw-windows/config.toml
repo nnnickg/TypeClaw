@@ -1,0 +1,28 @@
+# Windows user config: %USERPROFILE%\.config\typeclaw\config.toml
+# Quit TypeClaw from the tray and restart it after editing.
+# Left Alt is fixed. No hotkey setting is needed.
+
+[language]
+# English is always primary. Ukrainian is built in.
+# For another language, install its pack and keyboard, then set its pack ID below.
+secondary = "uk"
+
+[packs]
+# Default: %USERPROFILE%\.local\share\typeclaw\packs
+# To override, use an absolute path to the folder containing the pack folders.
+# directory = 'C:\TypeClaw\packs'
+
+[apps]
+# Use lowercase executable names, e.g. ["notepad.exe"].
+# Disable both manual and automatic corrections.
+disable_bundle_ids = []
+# Disable automatic corrections only. Left Alt still works.
+disable_auto_bundle_ids = []
+
+[engine]
+min_token_len = 4
+max_token_len = 128
+# Higher margins make automatic switching more conservative.
+confidence_margin = 1.0
+ngram_only_confidence_margin = 3.0
+disable_on_internal_caps = true

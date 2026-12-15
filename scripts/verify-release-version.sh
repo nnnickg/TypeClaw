@@ -9,6 +9,7 @@ packages=(
   typeclaw-data
   typeclaw-ffi
   typeclaw-cli
+  typeclaw-windows
 )
 
 workspace_version=""

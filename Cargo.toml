@@ -5,6 +5,7 @@ members = [
     "crates/typeclaw-data",
     "crates/typeclaw-ffi",
     "crates/typeclaw-cli",
+    "crates/typeclaw-windows",
 ]
 exclude = ["fuzz"]
 resolver = "2"
