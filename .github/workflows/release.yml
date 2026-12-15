@@ -93,3 +93,54 @@ jobs:
             "$RELEASE_ZIP#TypeClaw-macos-universal.zip" \
             "$RELEASE_ZIP.sha256#TypeClaw-macos-universal.zip.sha256" \
             --clobber
+
+  windows:
+    name: Build Windows x64 Agent
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      RELEASE_ZIP: TypeClaw-Windows11-x64-alpha.zip
+
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Verify Release Version
+        run: |
+          $workspace = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $agent = $workspace.packages | Where-Object name -eq 'typeclaw-windows'
+          if ("v$($agent.version)" -ne $env:RELEASE_TAG) { throw 'Windows package version mismatch' }
+
+      - name: Test
+        run: cargo test --locked -p typeclaw-windows
+
+      - name: Build Portable Agent
+        run: cargo build --release --locked -p typeclaw-windows
+
+      - name: Package and Verify
+        shell: pwsh
+        run: |
+          $files = @(
+            'target/release/typeclaw-windows.exe',
+            'crates/typeclaw-windows/install-user.cmd',
+            'crates/typeclaw-windows/config.toml',
+            'docs/windows.md', 'LICENSE-MIT', 'NOTICE.md', 'DATA-LICENSE.md'
+          )
+          Compress-Archive -LiteralPath $files -DestinationPath $env:RELEASE_ZIP
+          Expand-Archive -LiteralPath $env:RELEASE_ZIP -DestinationPath verify
+          foreach ($file in $files) {
+            $copy = Join-Path verify (Split-Path $file -Leaf)
+            if ((Get-FileHash $file).Hash -ne (Get-FileHash $copy).Hash) {
+              throw "Release archive mismatch for $file"
+            }
+          }
+          $hash = (Get-FileHash $env:RELEASE_ZIP -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:RELEASE_ZIP" | Set-Content -Encoding ascii "$env:RELEASE_ZIP.sha256"
+
+      - name: Upload Release Assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$env:RELEASE_TAG" "$env:RELEASE_ZIP" "$env:RELEASE_ZIP.sha256" --clobber

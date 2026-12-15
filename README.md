@@ -4,7 +4,8 @@
 
 [![Download TypeClaw for macOS](https://img.shields.io/badge/download-macOS%20app-0A7AFF?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-macos-universal.zip)
 
-An experimental [Windows 11 x64 agent](docs/windows.md) supports native Edit and RichEdit controls.
+[Download the Windows 11 x64 alpha](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-Windows11-x64-alpha.zip)
+for native Edit and RichEdit controls. See [setup and limitations](docs/windows.md).
 
 TypeClaw is local-only: it does not send keystrokes, text, telemetry, or crash
 reports anywhere. The macOS app is distributed for user-trust installation with
