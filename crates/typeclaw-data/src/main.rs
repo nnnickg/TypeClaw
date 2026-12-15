@@ -1016,9 +1016,7 @@ impl Sha256 {
         ];
 
         let mut w = [0u32; 64];
-        for (idx, chunk) in block.chunks_exact(4).take(16).enumerate() {
-            let mut bytes = [0u8; 4];
-            bytes.copy_from_slice(chunk);
+        for (idx, &bytes) in block.as_chunks::<4>().0.iter().enumerate() {
             w[idx] = u32::from_be_bytes(bytes);
         }
         for idx in 16..64 {
