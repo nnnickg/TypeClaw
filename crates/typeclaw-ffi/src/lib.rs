@@ -367,6 +367,29 @@ pub unsafe extern "C" fn typeclaw_sources_bind(
     })
 }
 
+/// Convert a scalar from an edited word with the bound maps. Zero means unsafe.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_convert_edited_char(
+    engine: *mut TcEngine,
+    value: u32,
+) -> u32 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_ref() }) else {
+            return 0;
+        };
+        if e.engine.host_context().bypasses_engine() {
+            return 0;
+        }
+        let Some((_, pair)) = &e.pair else { return 0 };
+        char::from_u32(value)
+            .and_then(|ch| pair.convert_edited_char(ch))
+            .map_or(0, u32::from)
+    })
+}
+
 impl TcEngine {
     fn capture_replacement(&self, layout: Layout) -> Option<PendingReplacement> {
         let delete_count = self.engine.token_len();

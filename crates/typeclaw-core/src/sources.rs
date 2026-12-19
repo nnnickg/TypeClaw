@@ -65,6 +65,33 @@ pub struct Pair {
 }
 
 impl Pair {
+    /// An editor snapshot has no modifier history. Accept a character only
+    /// when every possible native stroke agrees on its destination.
+    pub fn convert_edited_char(&self, ch: char) -> Option<char> {
+        let mut converted = None;
+        for (index, &value) in self.active.map.iter().enumerate() {
+            if value != ch as u32 {
+                continue;
+            }
+            let stroke = Stroke {
+                key: PhysicalKey::from_index((index % WIDTH) as u8)?,
+                shift: (index / WIDTH) & 1 != 0,
+                caps: index / WIDTH >= 2,
+            };
+            let (en, secondary) = self.render(stroke)?;
+            let output = if self.active.layout == Layout::English {
+                secondary
+            } else {
+                en
+            };
+            if converted.is_some_and(|other| other != output) {
+                return None;
+            }
+            converted = Some(output);
+        }
+        converted
+    }
+
     pub(crate) fn render(&self, stroke: Stroke) -> Option<(char, char)> {
         let (a, b) = (self.active.output(stroke)?, self.target.output(stroke)?);
         let (en, secondary) = if self.active.layout == Layout::English {
@@ -165,6 +192,26 @@ mod tests {
             .installed
             .push(Source::probe(9, uk, &bundle).unwrap());
         assert_eq!(sources.resolve(11, 4, [1, 0]).unwrap().target.id, 9);
+    }
+
+    #[test]
+    fn edited_letters_must_agree_across_all_layers() {
+        let bundle = LanguageBundle::embedded().unwrap();
+        let english = map(&bundle, Layout::English);
+        let other = map(&bundle, Layout::Secondary);
+        let mut pair = Pair {
+            active: Source::probe(1, english, &bundle).unwrap(),
+            target: Source::probe(2, other, &bundle).unwrap(),
+        };
+        assert_eq!(pair.convert_edited_char('p'), Some('з'));
+        assert_eq!(pair.convert_edited_char('P'), Some('З'));
+        // A comma with Caps Lock still looks like a comma but maps to Б.
+        assert_eq!(pair.convert_edited_char(','), None);
+        assert_eq!(pair.convert_edited_char('2'), None);
+        assert_eq!(pair.convert_edited_char('ё'), None);
+        std::mem::swap(&mut pair.active, &mut pair.target);
+        assert_eq!(pair.convert_edited_char('з'), Some('p'));
+        assert_eq!(pair.convert_edited_char('З'), Some('P'));
     }
 
     #[test]

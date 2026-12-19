@@ -6,6 +6,7 @@ import Foundation
 public struct EditorCaret {
     public let element: AXUIElement
     private let end: Int
+    private let position: Int
 
     public static func focused(pid: pid_t) -> AXUIElement? {
         guard pid > 0, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
@@ -32,14 +33,42 @@ public struct EditorCaret {
         return range
     }
 
-    public init?(_ element: AXUIElement, expecting text: String) {
+    // Only an explicit manual switch after deletion may inspect both sides of
+    // the caret. Require a complete word within the configured UTF-16 bound.
+    public static func editedWord(_ element: AXUIElement, limit: Int) -> (text: String, trailing: Int)? {
+        var total: CFTypeRef?
+        guard let range = selection(element), range.length == 0,
+              AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
+              let count = total as? Int, range.location <= count else { return nil }
+        let start = max(0, range.location - limit - 1)
+        let end = min(count, range.location + limit + 1)
+        if end == start { return ("", 0) }
+        guard let sample = string(element, start, end - start), sample.utf16.count == end - start else { return nil }
+        return word(in: sample, caret: range.location - start, limit: limit)
+    }
+
+    static func word(in sample: String, caret: Int, limit: Int) -> (text: String, trailing: Int)? {
+        let text = sample as NSString
+        guard (0...text.length).contains(caret) else { return nil }
+        let boundary = CharacterSet.whitespacesAndNewlines
+        let left = text.rangeOfCharacter(from: boundary, options: .backwards, range: NSRange(location: 0, length: caret))
+        let right = text.rangeOfCharacter(from: boundary, range: NSRange(location: caret, length: text.length - caret))
+        let start = left.location == NSNotFound ? 0 : NSMaxRange(left)
+        let end = right.location == NSNotFound ? text.length : right.location
+        guard end - start <= limit else { return nil }
+        return (text.substring(with: NSRange(location: start, length: end - start)), end - caret)
+    }
+
+    public init?(_ element: AXUIElement, expecting text: String, trailing: Int = 0) {
         guard let range = Self.selection(element), range.length == 0 else { return nil }
         self.element = element
-        end = range.location
+        guard (0...text.utf16.count).contains(trailing) else { return nil }
+        position = range.location
+        end = position + trailing
         guard matches(text) else { return nil }
     }
 
-    private func string(_ location: Int, _ length: Int) -> String? {
+    private static func string(_ element: AXUIElement, _ location: Int, _ length: Int) -> String? {
         var range = CFRange(location: location, length: length)
         var value: CFTypeRef?
         guard let parameter = AXValueCreate(.cfRange, &range),
@@ -48,25 +77,40 @@ public struct EditorCaret {
         return value as? String
     }
 
-    public func matches(_ text: String, selected: Bool = false) -> Bool {
+    public func matches(_ text: String) -> Bool {
+        matches(text, location: position)
+    }
+
+    private func matches(_ text: String, location: Int, selected: Bool = false) -> Bool {
         let length = text.utf16.count
         let start = end - length
         var total: CFTypeRef?
         guard start >= 0, let selection = Self.selection(element),
-              selection.location == (selected ? start : end), selection.length == (selected ? length : 0),
+              selection.location == location, selection.length == (selected ? length : 0),
               AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
               let count = total as? Int, count >= end,
-              start == 0 || string(start - 1, 1)?.first?.isWhitespace == true,
-              count == end || string(end, 1)?.first?.isWhitespace == true else { return false }
-        return text.isEmpty || string(start, length)?.utf16.elementsEqual(text.utf16) == true
+              start == 0 || Self.string(element, start - 1, 1)?.first?.isWhitespace == true,
+              count == end || Self.string(element, end, 1)?.first?.isWhitespace == true else { return false }
+        return text.isEmpty || Self.string(element, start, length)?.utf16.elementsEqual(text.utf16) == true
     }
 
     public func select(_ text: String) -> Bool {
         guard !text.isEmpty, matches(text) else { return false }
-        var range = CFRange(location: end - text.utf16.count, length: text.utf16.count)
+        let start = end - text.utf16.count
+        return setSelection(start, text.utf16.count) && matches(text, location: start, selected: true)
+    }
+
+    public func confirmReplacement(_ text: String) -> Bool {
+        guard matches(text, location: end) else { return false }
+        if position == end { return true }
+        return setSelection(position, 0) && matches(text)
+    }
+
+    private func setSelection(_ location: Int, _ length: Int) -> Bool {
+        var range = CFRange(location: location, length: length)
         guard let value = AXValueCreate(.cfRange, &range),
               AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
         else { return false }
-        return matches(text, selected: true)
+        return true
     }
 }

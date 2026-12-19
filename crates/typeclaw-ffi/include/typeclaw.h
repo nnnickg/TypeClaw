@@ -145,6 +145,14 @@ uint64_t typeclaw_sources_bind(TcEngine *engine,
                                uint64_t secondary);
 
 /**
+ * Convert a scalar from an edited word with the bound maps. Zero means unsafe.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint32_t typeclaw_engine_convert_edited_char(TcEngine *engine, uint32_t value);
+
+/**
  * Allocates a new engine using the language bundle embedded into the library.
  *
  * This is the normal constructor for release builds and the macOS observer agent.

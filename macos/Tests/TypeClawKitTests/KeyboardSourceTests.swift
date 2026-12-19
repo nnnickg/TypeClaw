@@ -1,6 +1,6 @@
 import Carbon
 import XCTest
-import TypeClawKit
+@testable import TypeClawKit
 import TypeClawFFI
 
 final class KeyboardSourceTests: XCTestCase {
@@ -43,6 +43,42 @@ final class KeyboardSourceTests: XCTestCase {
         let shifted = try XCTUnwrap(engine.takePendingReplacement())
         XCTAssertEqual(shifted.inverseText, "'")
         XCTAssertEqual(shifted.text, "Б")
+    }
+
+    func testWordAfterDeletionIncludesBothSidesOfCaret() throws {
+        let text = "one\npot end"
+        for position in 4...7 {
+            let word = try XCTUnwrap(EditorCaret.word(in: text, caret: position, limit: 3))
+            XCTAssertEqual(word.text, "pot")
+            XCTAssertEqual(word.trailing, 7 - position)
+        }
+        XCTAssertNil(EditorCaret.word(in: "port", caret: 2, limit: 3))
+        XCTAssertNil(EditorCaret.word(in: "port", caret: 5, limit: 4))
+        XCTAssertEqual(EditorCaret.word(in: "port ", caret: 5, limit: 4)?.text, "")
+        XCTAssertEqual(EditorCaret.word(in: "💡 pot", caret: 4, limit: 3)?.trailing, 2)
+    }
+
+    func testEditedWordAfterManualSwitchUsesBoundMaps() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        for key: UInt8 in [15, 14, 17, 19] { _ = try engine.observe(physicalKey: key) }
+        _ = try engine.forceSwitchLayout()
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
+        XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
+        _ = try engine.observeBackspace()
+        XCTAssertEqual(engine.tokenLength, 0)
+        XCTAssertEqual(engine.convertEditedWord("зщк"), "por")
+        XCTAssertEqual(engine.convertEditedWord("Зще"), "Pot")
+        XCTAssertNil(engine.convertEditedWord("з2к"))
+        XCTAssertNil(engine.convertEditedWord("зpк"))
+        engine.setHostContext(flags: typeclaw_ffi_context_secure_input())
+        XCTAssertNil(engine.convertEditedWord("зщк"))
+        engine.setHostContext(flags: 0)
+        engine.clearSources()
+        XCTAssertNil(engine.convertEditedWord("зщк"))
     }
 
     func testLocalRussianPackOnNativeMaps() throws {

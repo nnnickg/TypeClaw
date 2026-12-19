@@ -98,6 +98,17 @@ public final class TypeClawEngine {
         Int(typeclaw_engine_token_len(raw))
     }
 
+    public func convertEditedWord(_ text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        var result = ""
+        for scalar in text.unicodeScalars {
+            let value = typeclaw_engine_convert_edited_char(raw, scalar.value)
+            guard value != 0, let converted = UnicodeScalar(value) else { return nil }
+            result.unicodeScalars.append(converted)
+        }
+        return result
+    }
+
     public func takePendingReplacement() -> TypeClawReplacement? {
         let deleteCount = Int(typeclaw_engine_pending_replacement_delete_count(raw))
         let length = Int(typeclaw_engine_pending_replacement_utf8_len(raw))
