@@ -6,7 +6,8 @@
 
 <p align="center">
   <strong>Typed with the wrong keyboard layout?</strong><br>
-  TypeClaw corrects the word and switches layouts as you type.
+  TypeClaw is an automatic keyboard layout switcher for macOS and Windows 11.<br>
+  It corrects the word and switches layouts as you type, entirely offline.
 </p>
 
 <p align="center">
