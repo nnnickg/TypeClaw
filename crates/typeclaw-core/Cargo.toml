@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
 fst = "0.4.7"
-toml = "1.1.2"
+toml = "1.1.8"
 
 [lints]
 workspace = true
