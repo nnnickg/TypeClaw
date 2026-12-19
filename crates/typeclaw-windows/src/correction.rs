@@ -113,6 +113,20 @@ mod tests {
     }
 
     #[test]
+    fn comma_can_be_a_letter_or_a_separator() -> Result<(), Box<dyn std::error::Error>> {
+        let mut e = engine()?;
+        let word = correction(&mut e, Layout::English, ",f,f", Some(PhysicalKey::F))
+            .ok_or("missing conversion")?;
+        assert_eq!(word.text, "баба");
+        assert_eq!(word.delete, 4);
+        assert!(correction(&mut e, Layout::English, ",", Some(PhysicalKey::Comma)).is_none());
+        let manual = correction(&mut e, Layout::English, ",", None).ok_or("missing comma")?;
+        assert_eq!(manual.text, "б");
+        assert!(correction(&mut e, Layout::English, "hello,", None).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_mixed_or_oversized_tokens() -> Result<(), Box<dyn std::error::Error>> {
         let mut e = engine()?;
         for text in [

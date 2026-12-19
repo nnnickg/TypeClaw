@@ -53,10 +53,14 @@ executable. Your personal configuration and language packs are separate.
 - The agent waits 35 ms for the original key. Further typing, clicks, changes
   of focus or a stale request can cancel the correction. It only scores the
   whitespace-delimited token at the caret. Backspace cancels pending work.
-- Replacement uses synthetic Backspace and Unicode input. A last-moment
-  focus change or partial input delivery can still cause an incorrect edit.
-  An app can reject the layout request independently. The next observation
-  reads the actual foreground thread layout. Elevated apps are unsupported.
+- TypeClaw selects the token in the focused control and replaces it in one
+  undoable edit. It checks the text before requesting a layout change. An app
+  can still reject the request or receive new input before the change takes
+  effect. The next observation reads the actual foreground thread layout.
+  Elevated apps are unsupported.
+- A comma can be a letter inside a word when the secondary dictionary
+  supports that prefix. A lone comma is below the default automatic switch
+  threshold. Tap Left Alt for an explicit conversion.
 
 ## Configuration
 

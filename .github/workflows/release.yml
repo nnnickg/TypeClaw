@@ -100,7 +100,7 @@ jobs:
     timeout-minutes: 20
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      RELEASE_ZIP: TypeClaw-Windows11-x64-alpha.zip
+      RELEASE_ZIP: TypeClaw-Windows11-x64.zip
 
     steps:
       - name: Checkout Release Tag

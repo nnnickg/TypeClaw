@@ -11,7 +11,8 @@ use windows::{
         Foundation::*,
         System::Threading::*,
         UI::{
-            Accessibility::*, Controls::EM_GETPASSWORDCHAR, Input::KeyboardAndMouse::*,
+            Accessibility::*,
+            Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
             WindowsAndMessaging::*,
         },
     },
@@ -130,30 +131,73 @@ fn caret(ui: &IUIAutomation, hwnd: HWND, limit: i32) -> Option<String> {
     }
 }
 
-fn replacement(plan: &Correction) -> Vec<INPUT> {
-    let mut inputs = Vec::with_capacity(plan.delete * 4);
-    let mut pair = |vk, scan, flags| {
-        for extra in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
-            inputs.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: scan,
-                        dwFlags: flags | extra,
-                        ..Default::default()
-                    },
-                },
-            });
-        }
-    };
-    for _ in 0..plan.delete {
-        pair(VK_BACK, 0, KEYBD_EVENT_FLAGS(0));
+// These edit messages are below WM_USER. Windows marshals the buffers to the
+// target process. A timeout is ambiguous, so never retry a write.
+unsafe fn edit_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<()> {
+    let sent =
+        unsafe { SendMessageTimeoutW(hwnd, msg, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, None) };
+    (sent.0 != 0).then_some(())
+}
+
+fn selection(hwnd: HWND) -> Option<(u32, u32)> {
+    // The packed return value truncates positions in documents over 64K.
+    let mut start = u32::MAX;
+    let mut end = u32::MAX;
+    unsafe {
+        edit_message(
+            hwnd,
+            EM_GETSEL,
+            WPARAM(&raw mut start as usize),
+            LPARAM(&raw mut end as isize),
+        )?;
     }
-    for unit in plan.text.encode_utf16() {
-        pair(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE);
+    (start <= end && end <= i32::MAX as u32).then_some((start, end))
+}
+
+fn select(hwnd: HWND, start: u32, end: u32) -> Option<()> {
+    unsafe {
+        edit_message(
+            hwnd,
+            EM_SETSEL,
+            WPARAM(start as usize),
+            LPARAM(end as isize),
+        )
     }
-    inputs
+}
+
+fn replace(
+    hwnd: HWND,
+    end: u32,
+    plan: &Correction,
+    mut current: impl FnMut() -> bool,
+) -> Option<()> {
+    let start = end.checked_sub(u32::try_from(plan.delete).ok()?)?;
+    let text: Vec<u16> = plan.text.encode_utf16().chain([0]).collect();
+    if text.len() != plan.delete + 1 || text[..plan.delete].contains(&0) {
+        return None;
+    }
+    editable(hwnd)?;
+    if selection(hwnd)? != (end, end) || !current() {
+        return None;
+    }
+    select(hwnd, start, end)?;
+    if selection(hwnd)? != (start, end) {
+        return None;
+    }
+    if !current() {
+        select(hwnd, end, end)?;
+        return None;
+    }
+    // One undoable edit, addressed to the verified control. No VK_PACKET queue.
+    unsafe {
+        edit_message(
+            hwnd,
+            EM_REPLACESEL,
+            WPARAM(1),
+            LPARAM(text.as_ptr() as isize),
+        )?;
+    }
+    (selection(hwnd)? == (end, end)).then_some(())
 }
 
 pub fn apply(
@@ -197,17 +241,26 @@ pub fn apply(
     let result = correction(engine, layout, &before, request.typed);
     engine.reset_layout(layout);
     let plan = result?;
-    let inputs = replacement(&plan);
-    if caret(ui, request.current()?, limit)? != before || layouts.active(thread)? != layout {
+    let (start, end) = selection(hwnd)?;
+    if start != end {
         return None;
     }
-    request.current()?;
-    unsafe {
-        if !inputs.is_empty()
-            && SendInput(&inputs, size_of::<INPUT>() as i32) != inputs.len() as u32
-        {
+    let current = || request.current() == Some(hwnd) && layouts.active(thread) == Some(layout);
+    if caret(ui, request.current()?, limit)? != before || !current() {
+        return None;
+    }
+    if plan.delete != 0 {
+        replace(hwnd, end, &plan, current)?;
+        let after = caret(ui, request.current()?, limit)?;
+        let prefix = after.strip_suffix(&plan.text)?;
+        if before.strip_prefix(prefix)?.encode_utf16().count() != plan.delete {
             return None;
         }
+    }
+    if !current() {
+        return None;
+    }
+    unsafe {
         PostMessageW(
             Some(hwnd),
             WM_INPUTLANGCHANGEREQUEST,
@@ -257,24 +310,51 @@ mod tests {
     }
 
     #[test]
-    fn input_batch_has_balanced_backspaces_and_unicode() {
-        let inputs = replacement(&Correction {
-            target: Layout::Secondary,
-            delete: 2,
-            text: "яі".into(),
-        });
-        assert_eq!(inputs.len(), 8);
-        for (i, pair) in inputs.as_chunks::<2>().0.iter().enumerate() {
-            let (down, up) = unsafe { (pair[0].Anonymous.ki, pair[1].Anonymous.ki) };
-            assert_eq!(up.dwFlags, down.dwFlags | KEYEVENTF_KEYUP);
-            assert_eq!(down.wScan, up.wScan);
-            assert_eq!(down.wVk, up.wVk);
-            if i < 2 {
-                assert_eq!(down.wVk, VK_BACK);
-            } else {
-                assert_eq!(down.dwFlags, KEYEVENTF_UNICODE);
-                assert_eq!(down.wScan, ['я', 'і'][i - 2] as u16);
-            }
+    fn replaces_only_the_verified_range_and_supports_undo() -> windows::core::Result<()> {
+        use windows::Win32::UI::Controls::EM_UNDO;
+        unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!("prefix port suffix"),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                25,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let plan = Correction {
+                target: Layout::Secondary,
+                delete: 4,
+                text: "зщке".into(),
+            };
+            assert!(select(hwnd, 11, 11).is_some());
+            assert!(replace(hwnd, 3, &plan, || true).is_none());
+            assert!(replace(hwnd, 10, &plan, || true).is_none());
+            let mut checks = 0;
+            assert!(
+                replace(hwnd, 11, &plan, || {
+                    checks += 1;
+                    checks == 1
+                })
+                .is_none()
+            );
+            assert_eq!(selection(hwnd), Some((11, 11)));
+            assert!(replace(hwnd, 11, &plan, || true).is_some());
+            let read = || {
+                let mut buf = [0; 64];
+                let len = GetWindowTextW(hwnd, &mut buf);
+                String::from_utf16_lossy(&buf[..len as usize])
+            };
+            assert_eq!(read(), "prefix зщке suffix");
+            SendMessageW(hwnd, EM_UNDO, None, None);
+            assert_eq!(read(), "prefix port suffix");
+            DestroyWindow(hwnd)?;
         }
+        Ok(())
     }
 }
