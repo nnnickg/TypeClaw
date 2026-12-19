@@ -5,8 +5,10 @@ scratch document first. Desktop behavior still needs verification on Windows 11.
 
 ## Run
 
-1. Install the US English and Ukrainian keyboards in Windows. Restart TypeClaw
-   after changing installed layouts. Other languages require a matching local pack.
+1. Enable an English keyboard and a keyboard for the secondary pack (Ukrainian
+   by default). The worker refreshes the enabled list during input. It remembers
+   the exact source per control. See the [layout rules and keyboard checks](layouts.md)
+   for equivalent profiles, UK, Canada, and safe fallback.
 2. Quit any previous build. Extract the zip and start `typeclaw-windows.exe`
    as a regular user. Look for the TypeClaw icon in the notification area,
    including the hidden icons list. There is no main window or console.
@@ -80,6 +82,59 @@ Use lowercase executable names in the shared app exclusion lists.
 disable_bundle_ids = ["example.exe"]
 disable_auto_bundle_ids = ["notepad.exe"]
 ```
+
+## Opt-in diagnostics
+
+Quit the tray agent first. In PowerShell, start a fresh session with a new file.
+
+```powershell
+$env:TYPECLAW_DIAGNOSTICS = Join-Path $env:TEMP ("TypeClaw-" + [guid]::NewGuid() + ".log")
+Start-Process .\typeclaw-windows.exe
+$log = $env:TYPECLAW_DIAGNOSTICS
+Remove-Item Env:TYPECLAW_DIAGNOSTICS
+Get-Content $log -Wait
+```
+
+Diagnostics are off by default. A nonempty value names a file that must not
+already exist. A background writer records each distinct reason, HKL and error
+combination once per run. It records no text, keys, timestamps, event counts,
+window titles or application names. The queue can drop messages under load.
+Quit the tray agent to stop logging. Start normally for a non-diagnostic run.
+
+| Reason | Meaning |
+| --- | --- |
+| `unsupported_active_hkl` | The active thread layout matched neither supported map. |
+| `focus_changed` | Focus changed or was unavailable. |
+| `stale_request` | New input, an expired request, a changed layout or caret, or a full queue prevented the edit. |
+| `editor_rejected` | The control, app policy or UI Automation safety checks blocked processing. |
+| `no_correction_plan` | The engine declined the token. This is expected for many short prefixes. |
+| `edit_failed` | An edit message or verification failed. |
+| `layout_request_failed` | Windows failed to queue the layout request. Successful posting alone does not confirm a switch. |
+| `alt_release_failed` | Windows did not accept the complete menu-suppression batch. |
+
+## Physical Notepad check
+
+With the diagnostic agent running, use the existing Russian pack, `secondary = "ru"`
+and multiple English keyboards. Run the following from a
+second PowerShell window at the repository root.
+
+```powershell
+cargo test --locked -p typeclaw-windows notepad_physical -- --ignored --nocapture
+```
+
+Keep the console visible beside the new scratch Notepad tab. The observer
+checks the focused Notepad control and its thread HKL. It never sets a layout,
+injects typing or invokes the correction path.
+
+1. Clear the scratch tab and use Win+Space until the requested English HKL is
+   active. Wait for `READY`. Type `port`, pause, then tap Left Alt alone when
+   prompted. Expect `зщке` and the Russian HKL. Tap again to verify the original text and exact English HKL.
+2. Clear the tab, reselect the requested English HKL and wait for `READY`.
+   Type `gjxt` and pause. The observer must see `поче` and the Russian HKL
+   before you press physical V and E. Expect `почему` with Russian still active.
+3. Repeat for each matching English HKL. On failure, report the failed stage,
+   observed HKL and first diagnostic reason. An empty log does not prove the
+   hook ran. Close the scratch tab without saving and quit the test agent.
 
 ## Build and check
 

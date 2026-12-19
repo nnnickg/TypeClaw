@@ -52,6 +52,7 @@ public final class TypeClawTextReplacer {
         reason: String,
         deleteCount: Int,
         with text: String,
+        selectVerifiedRange: (() -> Bool)? = nil,
         isStillValid: @escaping () -> Bool,
         didAbandon: @escaping () -> Void = {},
         didPost: @escaping () -> Void = {}
@@ -76,7 +77,7 @@ public final class TypeClawTextReplacer {
             }
             let workStarted = ProcessInfo.processInfo.systemUptime
             guard self.measured("replacement.selectPrevious.\(reason)", {
-                self.poster.selectPreviousCharacters(deleteCount)
+                selectVerifiedRange?() ?? self.poster.selectPreviousCharacters(deleteCount)
             }) else {
                 self.abandon(reason: "selectionPostFailed", didAbandon: didAbandon)
                 return
@@ -92,9 +93,6 @@ public final class TypeClawTextReplacer {
                 return
             }
 
-            self.logger.notice(
-                "replaced token reason=\(reason, privacy: .public) deleteCount=\(deleteCount, privacy: .public) insertedUtf16=\(text.utf16.count, privacy: .public)"
-            )
             self.logPerformance(name: "replacement.work.\(reason)", started: workStarted)
             self.logPerformance(name: "replacement.decisionToPost.\(reason)", started: requestedAt)
             didPost()
@@ -160,6 +158,8 @@ final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
             return false
         }
 
+        keyDown.flags = []
+        keyUp.flags = []
         keyDown.setIntegerValueField(.eventSourceUserData, value: typeClawSyntheticEventMarker)
         keyUp.setIntegerValueField(.eventSourceUserData, value: typeClawSyntheticEventMarker)
         units.withUnsafeBufferPointer { buffer in

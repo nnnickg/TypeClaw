@@ -110,15 +110,16 @@ private let accessibilityObserverCallback: AXObserverCallback = { _, _, notifica
     agent.handleAccessibilityNotification(notification as String)
 }
 
-private let inputSourceChangedCallback: CFNotificationCallback = { _, observer, _, _, _ in
+private let inputSourceChangedCallback: CFNotificationCallback = { _, observer, name, _, _ in
     guard let observer else {
         return
     }
     let agent = Unmanaged<TypeClawAgent>.fromOpaque(observer).takeUnretainedValue()
+    let reload = name?.rawValue == kTISNotifyEnabledKeyboardInputSourcesChanged
     // The distributed notification may arrive on a non-main thread; engine and
-    // syncedInputSourceLayout mutation must stay on main.
+    // source binding must stay on main.
     DispatchQueue.main.async {
-        agent.handleInputSourceChangedNotification()
+        agent.handleInputSourceChangedNotification(reload: reload)
     }
 }
 
@@ -141,9 +142,9 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityDegradedPID: pid_t = 0
     private var accessibilityDegradedUntil: TimeInterval = 0
     private var accessibilityTrustLogged = false
+    private var allowEmptySwitch = true
     private var pendingOptionManualSwitch = false
     private var manualSwitchCancelled = false
-    private var syncedInputSourceLayout: TypeClawLayout?
     /// True while the engine has already flipped its inferred layout for a
     /// `switchFutureLayout` action but the OS input-source selection has not
     /// completed yet. Every path that drops that selection must re-sync the
@@ -165,7 +166,7 @@ private final class TypeClawAgent: NSObject {
     init(hostConfig: TypeClawHostConfig, engine: TypeClawEngine) {
         self.hostConfig = hostConfig
         self.engine = engine
-        sourceSwitcher = InputSourceSwitcher(config: hostConfig)
+        sourceSwitcher = InputSourceSwitcher(config: hostConfig, engine: engine)
         super.init()
 
         logger.notice(
@@ -354,18 +355,19 @@ private final class TypeClawAgent: NSObject {
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
-        let modifiers = ffiModifiers(from: flags, keyCode: keyCode)
+        let modifiers = ffiModifiers(from: flags)
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled {
             engine.resetToken()
             return
         }
-        guard inputSourceStateReady else {
+        guard syncLayoutWithCurrentInputSource() else {
             engine.resetToken()
             return
         }
 
+        allowEmptySwitch = false
         if shouldBypassHost(flags) {
             observeHostBypass(engine: engine, modifiers: modifiers)
             return
@@ -374,6 +376,7 @@ private final class TypeClawAgent: NSObject {
         do {
             switch Int(keyCode) {
             case kVK_Return, kVK_Tab, kVK_Escape, kVK_Space:
+                allowEmptySwitch = true
                 let action = try measured("ffi.endToken", thresholdMs: slowCallThresholdMs) {
                     try engine.endToken()
                 }
@@ -383,6 +386,7 @@ private final class TypeClawAgent: NSObject {
                 }
                 return
             case kVK_Delete:
+                allowEmptySwitch = true
                 let action = try measured("ffi.observeBackspace", thresholdMs: slowCallThresholdMs) {
                     try engine.observeBackspace()
                 }
@@ -436,6 +440,7 @@ private final class TypeClawAgent: NSObject {
             cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
         }
 
+        guard syncLayoutWithCurrentInputSource() else { return }
         let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
         guard isOptionKey else {
             manualReplacementToggle = nil
@@ -477,10 +482,6 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "flagsChanged")
         guard !hostContext.manualSwitchDisabled else {
-            return
-        }
-        guard inputSourceStateReady else {
-            engine.resetToken()
             return
         }
 
@@ -600,7 +601,7 @@ private final class TypeClawAgent: NSObject {
             )
         }
         pendingInputSourceSelectionWorkItem = workItem
-        DispatchQueue.main.async(execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: workItem)
     }
 
     private func completeInputSourceSelection(
@@ -613,64 +614,63 @@ private final class TypeClawAgent: NSObject {
             abandonPendingLayoutSwitch(reason: "selectionGenerationStale")
             return
         }
-        if let replacementPlan,
-           !replacementFocusIsStillValid(replacementPlan.focus)
-        {
-            cancelPendingReplacement(reason: "replacementFocusInvalid")
+        guard let focus = currentReplacementFocus, replacementFocusIsStillValid(focus),
+              let field = sourceSwitcher.field else {
+            abandonPendingLayoutSwitch(reason: "replacementFocusInvalid")
             return
         }
-
-        if let replacementPlan {
-            textReplacer.replaceLastToken(
-                reason: source,
-                deleteCount: replacementPlan.deleteCount,
-                with: replacementPlan.text,
-                isStillValid: { [weak self] in
-                    self?.replacementFocusIsStillValid(replacementPlan.focus) ?? false
-                },
-                didAbandon: { [weak self] in
-                    self?.abandonPendingLayoutSwitch(reason: "replacementValidationFailed")
-                },
-                didPost: { [weak self] in
-                    guard let self else {
-                        return
-                    }
-                    guard capturedReplacementGeneration == self.replacementGeneration,
-                          self.replacementFocusIsStillValid(replacementPlan.focus)
-                    else {
+        guard let plan = replacementPlan else {
+            guard source == "manual", allowEmptySwitch, EditorCaret(field, expecting: "") != nil else {
+                abandonPendingLayoutSwitch(reason: "noValidatedToken")
+                return
+            }
+            selectFutureLayout()
+            return
+        }
+        guard focus == plan.focus, let original = plan.inverseText, !original.isEmpty,
+              original.utf16.count == plan.text.utf16.count,
+              let caret = EditorCaret(field, expecting: original) else {
+            abandonPendingLayoutSwitch(reason: "caretMismatch")
+            return
+        }
+        textReplacer.replaceLastToken(
+            reason: source,
+            deleteCount: plan.deleteCount,
+            with: plan.text,
+            selectVerifiedRange: { caret.select(original) },
+            isStillValid: { [weak self] in
+                guard let self else { return false }
+                return capturedReplacementGeneration == self.replacementGeneration
+                    && self.replacementFocusIsStillValid(focus)
+            },
+            didAbandon: { [weak self] in
+                self?.abandonPendingLayoutSwitch(reason: "replacementValidationFailed")
+            },
+            didPost: { [weak self] in
+                // Event posting is asynchronous. Never retry the write.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                    guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
+                    guard self.replacementFocusIsStillValid(focus), caret.matches(plan.text) else {
                         self.abandonPendingLayoutSwitch(reason: "postGuardFailed")
                         return
                     }
-                    if source == "manual" {
-                        self.updateManualReplacementToggle(
-                            from: replacementPlan,
-                            targetLayout: layout
-                        )
-                    } else {
-                        self.manualReplacementToggle = nil
+                    if self.selectFutureLayout() {
+                        self.updateManualReplacementToggle(from: plan, targetLayout: layout)
                     }
-                    self.selectFutureLayout(layout, source: source)
                 }
-            )
-            return
-        }
-
-        selectFutureLayout(layout, source: source)
+            }
+        )
     }
 
     @discardableResult
-    private func selectFutureLayout(_ layout: TypeClawLayout, source: String) -> Bool {
+    private func selectFutureLayout() -> Bool {
         engineSwitchAwaitingSelection = false
-        let selected = measured("inputSource.selectForFuture.\(source)", thresholdMs: slowCallThresholdMs) {
-            sourceSwitcher.selectForFuture(layout, reason: source)
-        }
-        guard selected else {
-            syncedInputSourceLayout = nil
-            _ = syncLayoutWithCurrentInputSource()
+        guard sourceSwitcher.selectForFuture() else {
+            inputSourceStateReady = false
             cancelPendingReplacement(reason: "inputSourceSelectionFailed")
+            syncLayoutWithCurrentInputSource()
             return false
         }
-        syncedInputSourceLayout = layout
         inputSourceStateReady = true
         return true
     }
@@ -734,7 +734,9 @@ private final class TypeClawAgent: NSObject {
         guard currentReplacementFocus == focus else {
             return false
         }
-        return !cachedHostContext().automaticProcessingDisabled
+        guard !cachedHostContext().automaticProcessingDisabled,
+              let element = focusedEditor() else { return false }
+        return sourceSwitcher.unchanged(element) && sourceSwitcher.canSelect()
     }
 
     private func observeHostBypass(engine: TypeClawEngine, modifiers: UInt8) {
@@ -743,24 +745,24 @@ private final class TypeClawAgent: NSObject {
         }
     }
 
+    private func focusedEditor() -> AXUIElement? {
+        guard let pid = currentReplacementFocus?.pid,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        return EditorCaret.focused(pid: pid)
+    }
+
     @discardableResult
     private func syncLayoutWithCurrentInputSource() -> Bool {
-        guard let layout = sourceSwitcher.currentLayout() else {
-            engineSwitchAwaitingSelection = false
-            inputSourceStateReady = false
-            syncedInputSourceLayout = nil
-            engine.resetToken()
-            logger.debug("current input source is unresolved; key processing is bypassed")
-            return false
-        }
-        inputSourceStateReady = true
-        guard layout != syncedInputSourceLayout else {
-            return true
-        }
+        let element = focusedEditor()
+        if inputSourceStateReady, let element, sourceSwitcher.unchanged(element) { return true }
         engineSwitchAwaitingSelection = false
-        syncedInputSourceLayout = layout
-        engine.resetLayout(layout)
-        return true
+        resetPendingManualSwitch()
+        cancelPendingInputSourceSelection(reason: "contextChanged")
+        cancelPendingReplacement(reason: "contextChanged")
+        engine.resetToken()
+        allowEmptySwitch = true
+        inputSourceStateReady = element.map(sourceSwitcher.bind) ?? false
+        return inputSourceStateReady
     }
 
     /// Called whenever a scheduled `switchFutureLayout` side effect is dropped
@@ -774,17 +776,20 @@ private final class TypeClawAgent: NSObject {
         }
         engineSwitchAwaitingSelection = false
         logger.debug("abandoned pending layout switch reason=\(reason, privacy: .public)")
-        syncedInputSourceLayout = nil
+        inputSourceStateReady = false
         _ = syncLayoutWithCurrentInputSource()
     }
 
-    fileprivate func handleInputSourceChangedNotification() {
+    fileprivate func handleInputSourceChangedNotification(reload: Bool) {
+        if reload { sourceSwitcher.reload() }
         syncLayoutWithCurrentInputSource()
     }
 
     private func handlePotentialFocusChange(reason: String) {
+        allowEmptySwitch = true
         resetPendingManualSwitch()
-        manualReplacementToggle = nil
+        engine.resetToken()
+        cancelPendingReplacement(reason: reason)
         guard accessibilityObserver != nil else {
             return
         }
@@ -805,6 +810,10 @@ private final class TypeClawAgent: NSObject {
             kTISNotifySelectedKeyboardInputSourceChanged,
             nil,
             .deliverImmediately
+        )
+        CFNotificationCenterAddObserver(
+            center, observer, inputSourceChangedCallback,
+            kTISNotifyEnabledKeyboardInputSourcesChanged, nil, .deliverImmediately
         )
         inputSourceObserverRegistered = true
         logger.debug("subscribed to TIS selected keyboard input source notification")
@@ -1468,6 +1477,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func invalidateHostContext(reason: String) {
+        resetPendingManualSwitch()
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
         cancelPendingReplacement(reason: reason)
@@ -1542,13 +1552,10 @@ private final class TypeClawAgent: NSObject {
         }
     }
 
-    private func ffiModifiers(from flags: CGEventFlags, keyCode: UInt16? = nil) -> UInt8 {
+    private func ffiModifiers(from flags: CGEventFlags) -> UInt8 {
         var modifiers: UInt8 = 0
-        let shiftDown = flags.contains(.maskShift)
-        let capsLockAffectsKey = keyCode.map { flags.contains(.maskAlphaShift) && isAnsiLetterKey($0) } ?? false
-        if shiftDown != capsLockAffectsKey {
-            modifiers |= UInt8(TC_MOD_SHIFT)
-        }
+        if flags.contains(.maskAlphaShift) { modifiers |= UInt8(TC_MOD_CAPS) }
+        if flags.contains(.maskShift) { modifiers |= UInt8(TC_MOD_SHIFT) }
         if flags.contains(.maskControl) {
             modifiers |= UInt8(TC_MOD_CONTROL)
         }
@@ -1561,222 +1568,83 @@ private final class TypeClawAgent: NSObject {
         return modifiers
     }
 
-    private func isAnsiLetterKey(_ keyCode: UInt16) -> Bool {
-        switch Int(keyCode) {
-        case kVK_ANSI_A,
-             kVK_ANSI_B,
-             kVK_ANSI_C,
-             kVK_ANSI_D,
-             kVK_ANSI_E,
-             kVK_ANSI_F,
-             kVK_ANSI_G,
-             kVK_ANSI_H,
-             kVK_ANSI_I,
-             kVK_ANSI_J,
-             kVK_ANSI_K,
-             kVK_ANSI_L,
-             kVK_ANSI_M,
-             kVK_ANSI_N,
-             kVK_ANSI_O,
-             kVK_ANSI_P,
-             kVK_ANSI_Q,
-             kVK_ANSI_R,
-             kVK_ANSI_S,
-             kVK_ANSI_T,
-             kVK_ANSI_U,
-             kVK_ANSI_V,
-             kVK_ANSI_W,
-             kVK_ANSI_X,
-             kVK_ANSI_Y,
-             kVK_ANSI_Z:
-            return true
-        default:
-            return false
-        }
-    }
 }
 
 private final class InputSourceSwitcher {
-    private let logger = Logger(
-        subsystem: "io.github.nnnickg.typeclaw.agent",
-        category: "InputSource"
-    )
-    private let englishInputSourceID: String?
-    private let secondaryInputSourceID: String?
+    private let config: TypeClawHostConfig
+    private let engine: TypeClawEngine
+    private var ids: [String: UInt64] = [:]
+    private var sources: [UInt64: TISInputSource] = [:]
+    private var active: UInt64 = 0
+    private var target: UInt64 = 0
+    private var contexts: [(AXUIElement, UInt64)] = []
+    private var nextContext: UInt64 = 0
+    private(set) var field: AXUIElement?
 
-    init(config: TypeClawHostConfig) {
-        let currentID = Self.currentInputSourceID()
-        let englishID = config.macOSEnglishInputSourceID
-            ?? Self.currentASCIICapableInputSourceID()
-            ?? currentID
-        let secondaryID = config.macOSSecondaryInputSourceID
-            ?? Self.findInputSourceID(
-                language: config.secondaryLanguage,
-                excluding: englishID
-            )
-
-        englishInputSourceID = englishID
-        secondaryInputSourceID = secondaryID
-
-        logger.notice(
-            "inputSources english=\(englishID ?? "unresolved", privacy: .public) secondary=\(secondaryID ?? "unresolved", privacy: .public)"
-        )
+    init(config: TypeClawHostConfig, engine: TypeClawEngine) {
+        self.config = config
+        self.engine = engine
+        reload()
     }
 
-    func currentLayout() -> TypeClawLayout? {
-        guard let currentID = Self.currentInputSourceID() else {
-            return nil
+    func reload() {
+        engine.clearSources()
+        sources.removeAll()
+        active = 0
+        target = 0
+        let list = KeyboardSource.available().compactMap { source in
+            KeyboardSource.id(source).map { ($0, source) }
+        }.sorted { $0.0 < $1.0 }
+        for (name, source) in list {
+            guard let map = KeyboardSource.map(source) else { continue }
+            let id = ids[name] ?? UInt64(ids.count + 1)
+            ids[name] = id
+            sources[id] = source
+            engine.addSource(id: id, map: map)
         }
-        if currentID == secondaryInputSourceID {
-            return .secondary
-        }
-        if currentID == englishInputSourceID {
-            return .english
-        }
-        return nil
     }
 
-    func selectForFuture(_ layout: TypeClawLayout, reason: String) -> Bool {
-        guard let targetID = inputSourceID(for: layout) else {
-            logger.error("cannot switch to \(String(describing: layout), privacy: .public): input source unresolved")
-            return false
-        }
+    private var current: UInt64 {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let name = KeyboardSource.id(source) else { return 0 }
+        return ids[name] ?? 0
+    }
 
-        let scheduledAt = ProcessInfo.processInfo.systemUptime
-        defer {
-            logPerformance(
-                name: "inputSource.selectFuture.\(reason)",
-                started: scheduledAt,
-                thresholdMs: slowCallThresholdMs
-            )
-        }
-
-        guard Self.currentInputSourceID() != targetID else {
-            logPerformance(
-                name: "inputSource.alreadySelected.\(reason)",
-                started: scheduledAt,
-                thresholdMs: slowCallThresholdMs
-            )
-            return true
-        }
-        let source = measured(
-            "inputSource.find.\(reason)",
-            thresholdMs: slowCallThresholdMs
-        ) {
-            Self.findInputSource(id: targetID)
-        }
-        guard let source else {
-            logger.error("input source not found: \(targetID, privacy: .public)")
-            return false
-        }
-        let enableStatus = measured(
-            "inputSource.enable.\(reason)",
-            thresholdMs: slowCallThresholdMs
-        ) {
-            TISEnableInputSource(source)
-        }
-        if enableStatus != noErr {
-            logger.debug("TISEnableInputSource status=\(enableStatus, privacy: .public) id=\(targetID, privacy: .public)")
-        }
-        let selectStatus = measured(
-            "inputSource.select.\(reason)",
-            thresholdMs: slowCallThresholdMs
-        ) {
-            TISSelectInputSource(source)
-        }
-        if selectStatus == noErr {
-            logger.notice("selected input source reason=\(reason, privacy: .public) id=\(targetID, privacy: .public)")
-            return true
+    func bind(_ element: AXUIElement) -> Bool {
+        let id = current
+        let previous = contexts.firstIndex { CFEqual($0.0, element) }
+        let context: UInt64
+        if let previous {
+            context = contexts.remove(at: previous).1
         } else {
-            logger.error("TISSelectInputSource failed status=\(selectStatus, privacy: .public) id=\(targetID, privacy: .public)")
-            return false
+            nextContext &+= 1
+            context = nextContext
+            if contexts.count == 32 { contexts.removeFirst() }
         }
+        contexts.append((element, context))
+        field = element
+        active = id
+        target = engine.bindSource(context: context, active: active,
+            english: ids[config.macOSEnglishInputSourceID ?? ""] ?? 0,
+            secondary: ids[config.macOSSecondaryInputSourceID ?? ""] ?? 0)
+        return target != 0
     }
 
-    private func inputSourceID(for layout: TypeClawLayout) -> String? {
-        switch layout {
-        case .english:
-            return englishInputSourceID
-        case .secondary:
-            return secondaryInputSourceID
-        }
+    func unchanged(_ element: AXUIElement) -> Bool {
+        guard let field else { return false }
+        return CFEqual(field, element) && current == active && target != 0
     }
 
-    private static func currentInputSourceID() -> String? {
-        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
-            return nil
-        }
-        return stringProperty(source, kTISPropertyInputSourceID)
-    }
-
-    private static func currentASCIICapableInputSourceID() -> String? {
-        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else {
-            return nil
-        }
-        return stringProperty(source, kTISPropertyInputSourceID)
-    }
-
-    private static func findInputSource(id targetID: String) -> TISInputSource? {
-        inputSources(includeAllInstalled: true).first { source in
-            stringProperty(source, kTISPropertyInputSourceID) == targetID
-        }
-    }
-
-    private static func findInputSourceID(language: String, excluding excludedID: String?) -> String? {
-        let normalizedLanguage = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalizedLanguage.isEmpty else {
-            return nil
-        }
-
-        return inputSources(includeAllInstalled: true).first { source in
-            guard isSelectableKeyboardSource(source),
-                  let sourceID = stringProperty(source, kTISPropertyInputSourceID),
-                  sourceID != excludedID,
-                  !sourceID.localizedCaseInsensitiveContains("typeclaw")
-            else {
-                return false
-            }
-            let languages = stringArrayProperty(source, kTISPropertyInputSourceLanguages)
-            return languages.contains { language in
-                let value = language.lowercased()
-                return value == normalizedLanguage || value.hasPrefix("\(normalizedLanguage)-")
-            }
-        }.flatMap {
-            stringProperty($0, kTISPropertyInputSourceID)
-        }
-    }
-
-    private static func inputSources(includeAllInstalled: Bool) -> [TISInputSource] {
-        TISCreateInputSourceList(nil, includeAllInstalled)?.takeRetainedValue() as? [TISInputSource] ?? []
-    }
-
-    private static func isSelectableKeyboardSource(_ source: TISInputSource) -> Bool {
-        let category = stringProperty(source, kTISPropertyInputSourceCategory)
-        guard category == (kTISCategoryKeyboardInputSource as String) else {
-            return false
-        }
-        return boolProperty(source, kTISPropertyInputSourceIsSelectCapable) ?? false
-    }
-
-    private static func stringProperty(_ source: TISInputSource, _ key: CFString) -> String? {
-        guard let value = TISGetInputSourceProperty(source, key) else {
-            return nil
-        }
-        return Unmanaged<CFString>.fromOpaque(value).takeUnretainedValue() as String
-    }
-
-    private static func stringArrayProperty(_ source: TISInputSource, _ key: CFString) -> [String] {
-        guard let value = TISGetInputSourceProperty(source, key) else {
-            return []
-        }
-        return Unmanaged<CFArray>.fromOpaque(value).takeUnretainedValue() as? [String] ?? []
-    }
-
-    private static func boolProperty(_ source: TISInputSource, _ key: CFString) -> Bool? {
-        guard let value = TISGetInputSourceProperty(source, key) else {
-            return nil
-        }
+    func canSelect() -> Bool {
+        guard active == current, let source = sources[target],
+              let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else { return false }
         return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(value).takeUnretainedValue())
+    }
+
+    func selectForFuture() -> Bool {
+        guard canSelect(), let source = sources[target], let field,
+              TISSelectInputSource(source) == noErr, current == target else { return false }
+        return bind(field)
     }
 }
 

@@ -14,6 +14,8 @@
 
 #define TC_EVENT_LITERAL 3
 
+#define TC_MOD_CAPS 16
+
 #define TC_MOD_SHIFT 1
 
 #define TC_MOD_CONTROL 2
@@ -113,6 +115,34 @@ extern "C" {
 #endif // __cplusplus
 
 const char *typeclaw_last_error_message(void);
+
+/**
+ * Start replacing the enabled set. Keep return history across list changes.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+void typeclaw_sources_clear(TcEngine *engine);
+
+/**
+ * Register four native rows in physical position order.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed. Values must point to len readable scalars.
+ */
+void typeclaw_sources_add(TcEngine *engine, uint64_t id, const uint32_t *values, size_t len);
+
+/**
+ * Bind a focused source and return its safe destination, or zero.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint64_t typeclaw_sources_bind(TcEngine *engine,
+                               uint64_t context,
+                               uint64_t active,
+                               uint64_t english,
+                               uint64_t secondary);
 
 /**
  * Allocates a new engine using the language bundle embedded into the library.

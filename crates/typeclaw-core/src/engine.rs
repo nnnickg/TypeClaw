@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::data::{LanguageBundle, LanguageModel};
 use crate::score::{NgramTotals, has_dictionary_evidence, score_layout, score_layout_with_ngrams};
+use crate::sources::{Pair, Stroke};
 use crate::{
     Decision, EngineConfig, EngineConfigError, HostContext, InputEvent, Layout, LayoutCandidates,
     LetterEvent, MAX_CONFIG_TOKEN_LEN, ObservationAction, ObservationOutput, ScoreAnalysis,
@@ -231,6 +232,23 @@ impl Engine {
         self.snapshot(action, decision)
     }
 
+    /// Use native output on both sides of the same physical stroke. An unsafe
+    /// slot breaks the token instead of looking up a default US character.
+    pub fn observe_stroke(&mut self, pair: &Pair, stroke: Stroke) -> ObservationOutput<'_> {
+        let Some((english, secondary)) = pair.render(stroke) else {
+            return self.observe(InputEvent::HostBypass);
+        };
+        if self.host_context.bypasses_engine() || self.layout != pair.active.layout {
+            return self.observe(InputEvent::HostBypass);
+        }
+        let event = LetterEvent {
+            physical_key: stroke.key,
+            shift: secondary.is_uppercase(),
+        };
+        let (action, decision) = self.step_letter(event, english, secondary);
+        self.snapshot(action, decision)
+    }
+
     pub fn force_switch_layout(&mut self) -> ObservationOutput<'_> {
         if self.host_context.bypasses_engine() {
             let action = self.reset_action();
@@ -258,7 +276,11 @@ impl Engine {
         }
 
         match event {
-            InputEvent::Letter(letter) => self.step_letter(letter),
+            InputEvent::Letter(letter) => self.step_letter(
+                letter,
+                self.bundle.render(letter, Layout::English),
+                self.bundle.render(letter, Layout::Secondary),
+            ),
             InputEvent::Literal(character) => self.step_literal(character),
             InputEvent::Backspace => self.step_backspace(),
             InputEvent::EndToken => self.step_end_token(),
@@ -270,9 +292,15 @@ impl Engine {
         }
     }
 
-    fn step_letter(&mut self, event: LetterEvent) -> (ObservationAction, Decision) {
+    fn step_letter(
+        &mut self,
+        event: LetterEvent,
+        english: char,
+        secondary: char,
+    ) -> (ObservationAction, Decision) {
+        let punctuation = !english.is_ascii_alphabetic() && secondary.is_alphabetic();
         if self.bypass_until_boundary {
-            if self.is_english_punctuation_letter_key(event) {
+            if punctuation {
                 let action = self.reset_action();
                 self.reset_token();
                 return (action, Decision::Bypass);
@@ -293,9 +321,9 @@ impl Engine {
 
         let had_token_before_event = !self.token.is_empty();
         self.token.push(event);
-        self.push_candidate_chars(event);
+        self.push_candidate_chars(english, secondary, punctuation);
 
-        if self.should_reset_on_separator(event) {
+        if self.should_reset_on_separator(punctuation) {
             self.reset_token();
             let action = if had_token_before_event {
                 ObservationAction::ResetToken
@@ -340,10 +368,15 @@ impl Engine {
             return (ObservationAction::None, Decision::Bypass);
         }
 
-        let Some(event) = self.token.pop() else {
+        let Some(_) = self.token.pop() else {
             return (ObservationAction::None, Decision::Bypass);
         };
-        if self.is_english_punctuation_letter_key(event) {
+        if self
+            .candidates
+            .english
+            .ends_with(|c: char| !c.is_ascii_alphabetic())
+            && self.candidates.secondary.ends_with(char::is_alphabetic)
+        {
             self.english_punctuation_letter_key_count =
                 self.english_punctuation_letter_key_count.saturating_sub(1);
         }
@@ -472,24 +505,12 @@ impl Engine {
             || is_acronym_like(&self.token)
     }
 
-    fn should_reset_on_separator(&mut self, event: LetterEvent) -> bool {
-        if self.layout != Layout::English || !self.is_english_punctuation_letter_key(event) {
+    fn should_reset_on_separator(&mut self, punctuation: bool) -> bool {
+        if self.layout != Layout::English || !punctuation {
             return false;
         }
 
         !has_dictionary_evidence(self.score_current().secondary)
-    }
-
-    fn is_english_punctuation_letter_key(&self, event: LetterEvent) -> bool {
-        let english = self.bundle.render(event, Layout::English);
-        self.is_english_punctuation_letter_char(english)
-    }
-
-    fn is_english_punctuation_letter_char(&self, english: char) -> bool {
-        self.bundle
-            .secondary
-            .punctuation_letter_keys
-            .contains(english)
     }
 
     fn reset_action(&self) -> ObservationAction {
@@ -519,10 +540,8 @@ impl Engine {
         }
     }
 
-    fn push_candidate_chars(&mut self, event: LetterEvent) {
-        let english = self.bundle.render(event, Layout::English);
-        let secondary = self.bundle.render(event, Layout::Secondary);
-        if self.is_english_punctuation_letter_char(english) {
+    fn push_candidate_chars(&mut self, english: char, secondary: char, punctuation: bool) {
+        if punctuation {
             self.english_punctuation_letter_key_count += 1;
         }
         self.ngrams

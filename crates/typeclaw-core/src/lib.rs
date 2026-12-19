@@ -4,6 +4,7 @@ pub mod data;
 mod engine;
 mod keyboard;
 mod score;
+pub mod sources;
 mod types;
 
 pub use engine::{Engine, is_literal_bypass_char};

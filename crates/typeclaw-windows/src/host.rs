@@ -1,5 +1,6 @@
 use crate::{
     alt::AltTap,
+    diagnostics::{self, Reason, record},
     editor,
     layouts::{self, Layouts},
 };
@@ -11,7 +12,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use typeclaw_core::{Engine, PhysicalKey, data::LanguageBundle};
+use typeclaw_core::{Engine, data::LanguageBundle, sources::Stroke};
 use typeclaw_host_config::{HostEnvironment, ResolvedHostConfig};
 use windows::{
     Win32::{
@@ -25,24 +26,64 @@ use windows::{
 static WORK: OnceLock<SyncSender<Request>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-pub struct Request {
-    generation: u64,
-    focus: usize,
-    created: Instant,
-    pub typed: Option<PhysicalKey>,
-}
+static BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
-impl Request {
-    pub fn current(&self) -> Option<HWND> {
-        let hwnd = focus()?;
-        (hwnd.0 as usize == self.focus
-            && GENERATION.load(Ordering::Acquire) == self.generation
-            && self.created.elapsed() < Duration::from_millis(500))
-        .then_some(hwnd)
+fn source(hwnd: HWND) -> usize {
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        if thread == 0 {
+            return 0;
+        }
+        GetKeyboardLayout(thread).0 as usize
     }
 }
 
-fn focus() -> Option<HWND> {
+pub struct Request {
+    boundary: u64,
+    pub hkl: usize,
+    generation: u64,
+    focus: usize,
+    created: Instant,
+    pub typed: Option<Stroke>,
+}
+
+impl Request {
+    fn same_context(&self) -> Result<HWND, Reason> {
+        let hwnd = focus().ok_or(Reason::FocusChanged)?;
+        if hwnd.0 as usize != self.focus {
+            return Err(Reason::FocusChanged);
+        }
+        if source(hwnd) != self.hkl
+            || BOUNDARY.load(Ordering::Acquire) != self.boundary
+            || self.created.elapsed() >= Duration::from_millis(500)
+        {
+            return Err(Reason::StaleRequest);
+        }
+        Ok(hwnd)
+    }
+
+    pub fn current(&self) -> Result<HWND, Reason> {
+        let hwnd = self.same_context()?;
+        if GENERATION.load(Ordering::Acquire) != self.generation {
+            return Err(Reason::StaleRequest);
+        }
+        Ok(hwnd)
+    }
+
+    fn wait_for_input(&self) -> Result<(), Reason> {
+        // Allow the original key to reach the editor and manual modifiers to lift.
+        thread::sleep(Duration::from_millis(35).saturating_sub(self.created.elapsed()));
+        loop {
+            self.current()?;
+            if !shortcut() && !held(&[VK_SHIFT]) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+pub(crate) fn focus() -> Option<HWND> {
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -54,15 +95,22 @@ fn focus() -> Option<HWND> {
         .then_some(info.hwndFocus)
 }
 
-fn schedule(hwnd: HWND, typed: Option<PhysicalKey>) {
+fn schedule(hwnd: HWND, typed: Option<Stroke>) {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    if let Some(sender) = WORK.get() {
-        let _ = sender.try_send(Request {
-            generation,
-            focus: hwnd.0 as usize,
-            typed,
-            created: Instant::now(),
-        });
+    if let Some(sender) = WORK.get()
+        && sender
+            .try_send(Request {
+                generation,
+                hkl: source(hwnd),
+                boundary: BOUNDARY.load(Ordering::Acquire),
+                focus: hwnd.0 as usize,
+                typed,
+                created: Instant::now(),
+            })
+            .is_err()
+    {
+        BOUNDARY.fetch_add(1, Ordering::AcqRel);
+        record(Reason::StaleRequest);
     }
 }
 
@@ -80,7 +128,15 @@ thread_local! {
 }
 
 fn eligible_focus() -> Option<HWND> {
-    focus().filter(|&hwnd| editor::check_native(hwnd).is_some())
+    let Some(hwnd) = focus() else {
+        record(Reason::FocusChanged);
+        return None;
+    };
+    if editor::check_native(hwnd).is_none() {
+        record(Reason::EditorRejected);
+        return None;
+    }
+    Some(hwnd)
 }
 
 const MENU_MASK: usize = 0x54434c57;
@@ -105,7 +161,14 @@ fn release_without_menu() -> bool {
         event(VIRTUAL_KEY(0xe8), KEYEVENTF_KEYUP),
         event(VK_LMENU, KEYEVENTF_KEYUP),
     ];
-    unsafe { SendInput(&batch, size_of::<INPUT>() as i32) == batch.len() as u32 }
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        if SendInput(&batch, size_of::<INPUT>() as i32) != batch.len() as u32 {
+            record(Reason::AltReleaseFailed(GetLastError().0));
+            return false;
+        }
+    }
+    true
 }
 
 fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
@@ -122,7 +185,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         } else {
             eligible_focus()
         };
-        let id = hwnd.map(|h| h.0 as usize);
+        let id = hwnd.map(|h| (h.0 as usize, source(h)));
         if down {
             GENERATION.fetch_add(1, Ordering::AcqRel);
             ALT.with_borrow_mut(|tap| tap.press(id));
@@ -142,8 +205,20 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
             && let Some(key) = layouts::physical(key.scanCode)
             && let Some(hwnd) = eligible_focus()
         {
-            schedule(hwnd, Some(key));
+            schedule(
+                hwnd,
+                Some(Stroke {
+                    key,
+                    shift: held(&[VK_SHIFT]),
+                    caps: unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 },
+                }),
+            );
         } else if down {
+            if ![VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CAPITAL]
+                .contains(&VIRTUAL_KEY(key.vkCode as u16))
+            {
+                BOUNDARY.fetch_add(1, Ordering::AcqRel);
+            }
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -164,6 +239,7 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && w.0 as u32 != WM_MOUSEMOVE {
         ALT.with_borrow_mut(AltTap::cancel);
+        BOUNDARY.fetch_add(1, Ordering::AcqRel);
         GENERATION.fetch_add(1, Ordering::AcqRel);
     }
     unsafe { CallNextHookEx(None, code, w, l) }
@@ -174,13 +250,13 @@ fn worker(
     rx: mpsc::Receiver<Request>,
     ready: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
-    let mut bundle = if config.secondary_language == "uk" && config.data_directory.is_none() {
+    let bundle = if config.secondary_language == "uk" && config.data_directory.is_none() {
         LanguageBundle::embedded().map_err(|e| e.to_string())?
     } else {
         Arc::try_unwrap(config.load_language_bundle()?)
             .map_err(|_| "Expected an owned language pack")?
     };
-    let layouts = Layouts::detect(&mut bundle)?;
+    let mut layouts = Layouts::default();
     let mut engine = Engine::new(config.engine, bundle).map_err(|e| e.to_string())?;
     let ui: IUIAutomation = unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
@@ -189,14 +265,41 @@ fn worker(
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?
     };
     ready.send(Ok(())).map_err(|e| e.to_string())?;
+    let mut context = None;
+    let mut strokes = Vec::with_capacity(config.engine.max_token_len + 1);
     for request in rx {
-        // Allow the original key to reach the editor and manual modifiers to lift.
-        thread::sleep(Duration::from_millis(35).saturating_sub(request.created.elapsed()));
-        while request.current().is_some() && (shortcut() || held(&[VK_SHIFT])) {
-            thread::sleep(Duration::from_millis(10));
+        // Coalesced positions may outlive an individual request, but must
+        // never outlive the verified field, source or token boundary.
+        let verified = request
+            .same_context()
+            .and_then(|hwnd| editor::verified_field(&ui, hwnd).ok_or(Reason::EditorRejected));
+        if let Err(reason) = verified {
+            strokes.clear();
+            record(reason);
+            continue;
         }
-        if request.current().is_some() {
-            editor::apply(&request, &ui, &config, &layouts, &mut engine);
+        let identity = (request.focus, request.hkl, request.boundary);
+        if context != Some(identity) {
+            strokes.clear();
+            context = Some(identity);
+        }
+        if let Some(stroke) = request.typed
+            && strokes.len() <= config.engine.max_token_len
+        {
+            strokes.push(stroke);
+        }
+        let result = request.wait_for_input().and_then(|()| {
+            layouts.refresh(engine.bundle());
+            editor::apply(&request, &ui, &config, &mut layouts, &mut engine, &strokes)
+        });
+        match result {
+            Ok(target) => context = Some((request.focus, target, request.boundary)),
+            Err(reason) => {
+                if !matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_)) {
+                    strokes.clear();
+                }
+                record(reason);
+            }
         }
     }
     Ok(())
@@ -231,6 +334,7 @@ pub fn run() -> Result<(), String> {
             return Ok(());
         }
     }
+    diagnostics::init().map_err(|e| format!("Cannot create diagnostics file. {e}"))?;
     let mut env = HostEnvironment::from_process();
     env.home = std::env::var_os("USERPROFILE").map(Into::into).or(env.home);
     let config = ResolvedHostConfig::load_with_environment(None, &env)?;

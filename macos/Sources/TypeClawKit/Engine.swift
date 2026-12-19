@@ -72,6 +72,18 @@ public final class TypeClawEngine {
         typeclaw_engine_free(raw)
     }
 
+    public func clearSources() {
+        typeclaw_sources_clear(raw)
+    }
+
+    public func addSource(id: UInt64, map: [UInt32]) {
+        typeclaw_sources_add(raw, id, map, map.count)
+    }
+
+    public func bindSource(context: UInt64, active: UInt64, english: UInt64 = 0, secondary: UInt64 = 0) -> UInt64 {
+        typeclaw_sources_bind(raw, context, active, english, secondary)
+    }
+
     public var currentLayout: TypeClawLayout {
         get throws {
             let layout = typeclaw_engine_current_layout(raw)

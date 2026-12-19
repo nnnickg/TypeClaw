@@ -1,5 +1,6 @@
 use typeclaw_core::{
-    Decision, Engine, HostContext, InputEvent, Layout, ObservationAction, PhysicalKey,
+    Decision, Engine, HostContext, Layout,
+    sources::{Pair, Stroke},
 };
 
 pub struct Correction {
@@ -8,63 +9,38 @@ pub struct Correction {
     pub text: String,
 }
 
-// The worker may coalesce several keystrokes. Score just the final caret token,
-// never a prefix which has already been superseded.
+// Score the final caret token after coalescing. Never guess a physical key by
+// reverse lookup. Several positions or layers can produce the same character.
 pub fn correction(
     engine: &mut Engine,
-    layout: Layout,
+    pair: &Pair,
     before: &str,
-    typed: Option<PhysicalKey>,
+    strokes: &[Stroke],
+    automatic: bool,
 ) -> Option<Correction> {
-    engine.reset_layout(layout);
+    let token = before.rsplit(char::is_whitespace).next()?;
+    if token.chars().count() != strokes.len() || (automatic && strokes.is_empty()) {
+        return None;
+    }
+    engine.reset_layout(pair.active.layout);
     engine.set_host_context(HostContext {
         automatic_switching_disabled: true,
         ..Default::default()
     });
-    let token = before.rsplit(char::is_whitespace).next()?;
-    let keyboard = &engine.bundle().pack(layout).keyboard;
-    if let Some(key) = typed {
-        let last = token.chars().next_back()?;
-        if keyboard.letter_event_from_char(last)?.physical_key != key {
-            return None;
-        }
+    for &stroke in strokes {
+        engine.observe_stroke(pair, stroke);
     }
-    for ch in token.chars() {
-        let event = engine
-            .bundle()
-            .pack(layout)
-            .keyboard
-            .letter_event_from_char(ch)?;
-        if !ch.is_alphabetic()
-            && !engine
-                .bundle()
-                .secondary
-                .punctuation_letter_keys
-                .contains(ch)
-        {
-            return None;
-        }
-        engine.observe(InputEvent::Letter(event));
-    }
-    if engine.token_candidates().get(layout) != token {
-        return None;
-    }
-    let target = match layout {
-        Layout::English => Layout::Secondary,
-        Layout::Secondary => Layout::English,
-    };
-    if typed.is_some() && engine.token_decision() != Decision::Use(target) {
-        return None;
-    }
-    let text = engine.token_candidates().get(target).to_owned();
-    let delete = engine.token_len();
-    if engine.force_switch_layout().action != ObservationAction::SwitchFutureLayout(target) {
+    let target = pair.target.layout;
+    if engine.token_len() != strokes.len()
+        || engine.token_candidates().get(pair.active.layout) != token
+        || (automatic && engine.token_decision() != Decision::Use(target))
+    {
         return None;
     }
     Some(Correction {
         target,
-        delete,
-        text,
+        delete: strokes.len(),
+        text: engine.token_candidates().get(target).to_owned(),
     })
 }
 
@@ -73,6 +49,63 @@ mod tests {
     use super::*;
     use typeclaw_core::EngineConfig;
     use typeclaw_core::data::LanguageBundle;
+
+    use typeclaw_core::{
+        PhysicalKey,
+        sources::{MAP_LEN, Source, WIDTH},
+    };
+
+    fn correction(
+        e: &mut Engine,
+        layout: Layout,
+        before: &str,
+        typed: Option<PhysicalKey>,
+    ) -> Option<Correction> {
+        let source = |layout| {
+            let kb = &e.bundle().pack(layout).keyboard;
+            let mut map = [0; MAP_LEN];
+            for i in 0..PhysicalKey::COUNT {
+                let key = PhysicalKey::from_index(i as u8)?;
+                map[i] = kb.render(key, false) as u32;
+                map[WIDTH + i] = kb.render(key, true) as u32;
+            }
+            Source::probe(
+                if layout == Layout::English { 1 } else { 2 },
+                map,
+                e.bundle(),
+            )
+        };
+        let other = if layout == Layout::English {
+            Layout::Secondary
+        } else {
+            Layout::English
+        };
+        let pair = Pair {
+            active: source(layout)?,
+            target: source(other)?,
+        };
+        let mut strokes: Vec<_> = before
+            .rsplit(char::is_whitespace)
+            .next()?
+            .chars()
+            .filter_map(|ch| {
+                let letter = e
+                    .bundle()
+                    .pack(layout)
+                    .keyboard
+                    .letter_event_from_char(ch)?;
+                Some(Stroke {
+                    key: letter.physical_key,
+                    shift: letter.shift,
+                    caps: false,
+                })
+            })
+            .collect();
+        if let Some(key) = typed {
+            strokes.last_mut()?.key = key;
+        }
+        super::correction(e, &pair, before, &strokes, typed.is_some())
+    }
 
     fn engine() -> Result<Engine, Box<dyn std::error::Error>> {
         Ok(Engine::with_shared_bundle(
@@ -138,6 +171,32 @@ mod tests {
         ] {
             assert!(correction(&mut e, Layout::English, text, None).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires TYPECLAW_TEST_RU with a local ru/ pack"]
+    fn russian_fixtures() -> Result<(), Box<dyn std::error::Error>> {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("TYPECLAW_TEST_RU").ok_or("missing pack")?)
+                .join("ru");
+        let mut e = Engine::new(
+            EngineConfig::default(),
+            LanguageBundle::from_secondary_pack_dir(&path)?,
+        )?;
+        for (input, typed, expected) in [
+            ("port", None, "зщке"),
+            ("Port", None, "Зщке"),
+            ("gjxt", Some(PhysicalKey::T), "поче"),
+            ("gjxtve", Some(PhysicalKey::E), "почему"),
+            ("hf,jnf", Some(PhysicalKey::F), "работа"),
+            (",", None, "б"),
+        ] {
+            let result = correction(&mut e, Layout::English, input, typed).ok_or("missing plan")?;
+            assert_eq!(result.text, expected);
+            assert_eq!(result.delete, expected.encode_utf16().count());
+        }
+        assert!(correction(&mut e, Layout::English, "port", Some(PhysicalKey::T)).is_none());
         Ok(())
     }
 }

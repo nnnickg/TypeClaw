@@ -1,0 +1,110 @@
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+    sync::{OnceLock, mpsc},
+};
+
+// Only these codes and numeric OS data can cross into the log writer.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Reason {
+    UnsupportedHkl(usize),
+    FocusChanged,
+    StaleRequest,
+    EditorRejected,
+    NoCorrectionPlan(usize),
+    EditFailed(u32),
+    LayoutRequestFailed(usize, u32),
+    AltReleaseFailed(u32),
+}
+
+fn write_reasons(
+    out: &mut impl Write,
+    reasons: impl IntoIterator<Item = Reason>,
+) -> io::Result<()> {
+    let mut seen = HashSet::new();
+    for reason in reasons {
+        // Keep the first occurrence only, without timestamps or event counts.
+        if !seen.insert(reason) {
+            continue;
+        }
+        let (code, hkl, error) = match reason {
+            Reason::UnsupportedHkl(id) => ("unsupported_active_hkl", Some(id), 0),
+            Reason::FocusChanged => ("focus_changed", None, 0),
+            Reason::StaleRequest => ("stale_request", None, 0),
+            Reason::EditorRejected => ("editor_rejected", None, 0),
+            Reason::NoCorrectionPlan(id) => ("no_correction_plan", Some(id), 0),
+            Reason::EditFailed(error) => ("edit_failed", None, error),
+            Reason::LayoutRequestFailed(id, error) => ("layout_request_failed", Some(id), error),
+            Reason::AltReleaseFailed(error) => ("alt_release_failed", None, error),
+        };
+        write!(out, "{code}")?;
+        if let Some(id) = hkl {
+            write!(out, " hkl=0x{id:08X}")?;
+        }
+        if error != 0 {
+            write!(out, " error=0x{error:08X}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+static LOG: OnceLock<mpsc::SyncSender<Reason>> = OnceLock::new();
+
+#[cfg(windows)]
+pub fn init() -> io::Result<()> {
+    let Some(path) = std::env::var_os("TYPECLAW_DIAGNOSTICS").filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let mut file = std::fs::File::create_new(path)?;
+    let (tx, rx) = mpsc::sync_channel(32);
+    std::thread::Builder::new().spawn(move || write_reasons(&mut file, rx))?;
+    let _ = LOG.set(tx);
+    Ok(())
+}
+
+pub fn record(reason: Reason) {
+    if let Some(tx) = LOG.get() {
+        let _ = tx.try_send(reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reason::*, *};
+
+    #[test]
+    fn only_unique_codes_ids_and_os_errors() -> io::Result<()> {
+        let mut out = Vec::new();
+        write_reasons(
+            &mut out,
+            [
+                EditorRejected,
+                EditorRejected,
+                UnsupportedHkl(42),
+                FocusChanged,
+                StaleRequest,
+                NoCorrectionPlan(42),
+                StaleRequest,
+                NoCorrectionPlan(42),
+                EditFailed(0),
+                EditFailed(5),
+                LayoutRequestFailed(33, 5),
+                AltReleaseFailed(0),
+            ],
+        )?;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            concat!(
+                "editor_rejected\n",
+                "unsupported_active_hkl hkl=0x0000002A\n",
+                "focus_changed\nstale_request\n",
+                "no_correction_plan hkl=0x0000002A\n",
+                "edit_failed\nedit_failed error=0x00000005\n",
+                "layout_request_failed hkl=0x00000021 error=0x00000005\n",
+                "alt_release_failed\n",
+            )
+        );
+        Ok(())
+    }
+}

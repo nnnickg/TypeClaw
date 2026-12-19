@@ -11,6 +11,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use typeclaw_core::data::LanguageBundle;
+use typeclaw_core::sources::{MAP_LEN, Pair, Source, Sources, Stroke};
 use typeclaw_core::{
     Engine, EngineConfig, InputEvent, Layout, LetterEvent, ObservationAction, PhysicalKey,
 };
@@ -24,6 +25,7 @@ pub const TC_EVENT_BACKSPACE: u8 = 1;
 pub const TC_EVENT_END_TOKEN: u8 = 2;
 pub const TC_EVENT_LITERAL: u8 = 3;
 
+pub const TC_MOD_CAPS: u8 = 0x10;
 pub const TC_MOD_SHIFT: u8 = 0x01;
 pub const TC_MOD_CONTROL: u8 = 0x02;
 pub const TC_MOD_OPTION: u8 = 0x04;
@@ -108,6 +110,9 @@ pub struct TcHostInputPolicy {
 }
 
 pub struct TcEngine {
+    sources: Sources,
+    pair: Option<(u64, Pair)>,
+    native: bool,
     engine: Engine,
     pending_replacement: Option<PendingReplacement>,
 }
@@ -288,6 +293,80 @@ fn opposite_layout(layout: Layout) -> Layout {
     }
 }
 
+/// Start replacing the enabled set. Keep return history across list changes.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_sources_clear(engine: *mut TcEngine) {
+    ffi_guard_void(|| {
+        if let Some(e) = unsafe { engine.as_mut() } {
+            e.native = true;
+            e.sources.installed.clear();
+            e.pair = None;
+            e.engine.reset_token();
+            e.clear_pending_replacement();
+        }
+    });
+}
+
+/// Register four native rows in physical position order.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed. Values must point to len readable scalars.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_sources_add(
+    engine: *mut TcEngine,
+    id: u64,
+    values: *const u32,
+    len: usize,
+) {
+    ffi_guard_void(|| {
+        if values.is_null() || len != MAP_LEN {
+            return;
+        }
+        if let Some(e) = unsafe { engine.as_mut() } {
+            let map = unsafe { values.cast::<[u32; MAP_LEN]>().read() };
+            if let Some(source) = Source::probe(id, map, e.engine.bundle()) {
+                e.sources.installed.push(source);
+            }
+        }
+    });
+}
+
+/// Bind a focused source and return its safe destination, or zero.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_sources_bind(
+    engine: *mut TcEngine,
+    context: u64,
+    active: u64,
+    english: u64,
+    secondary: u64,
+) -> u64 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        let pair = e
+            .sources
+            .resolve(context, active, [english, secondary])
+            .map(|p| (context, p));
+        if pair != e.pair {
+            e.clear_pending_replacement();
+            e.engine.reset_token();
+            e.pair = pair;
+        }
+        let Some((_, pair)) = &e.pair else { return 0 };
+        if e.engine.current_layout() != pair.active.layout {
+            e.engine.reset_layout(pair.active.layout);
+        }
+        pair.target.id
+    })
+}
+
 impl TcEngine {
     fn capture_replacement(&self, layout: Layout) -> Option<PendingReplacement> {
         let delete_count = self.engine.token_len();
@@ -383,6 +462,9 @@ fn new_engine(bundle: Arc<LanguageBundle>, config: TcEngineConfig) -> *mut TcEng
         return std::ptr::null_mut();
     };
     Box::into_raw(Box::new(TcEngine {
+        sources: Sources::default(),
+        pair: None,
+        native: false,
         engine,
         pending_replacement: None,
     }))
@@ -1382,7 +1464,20 @@ pub unsafe extern "C" fn typeclaw_engine_observe(
         match decode_event(event) {
             Some(input) => {
                 let action = {
-                    let output = engine.engine.observe(input);
+                    let output = match (engine.native, &engine.pair, input) {
+                        (true, None, _) => engine.engine.observe(InputEvent::HostBypass),
+                        (true, Some((_, pair)), InputEvent::Letter(letter)) => {
+                            engine.engine.observe_stroke(
+                                pair,
+                                Stroke {
+                                    key: letter.physical_key,
+                                    shift: letter.shift,
+                                    caps: event.modifiers & TC_MOD_CAPS != 0,
+                                },
+                            )
+                        }
+                        (_, _, event) => engine.engine.observe(event),
+                    };
                     let action = output.action.clone();
                     out.write(action.clone());
                     action

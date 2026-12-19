@@ -1,5 +1,6 @@
 use crate::{
     correction::{Correction, correction},
+    diagnostics::Reason,
     host::Request,
     layouts::Layouts,
 };
@@ -13,6 +14,7 @@ use windows::{
         UI::{
             Accessibility::*,
             Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
+            Input::KeyboardAndMouse::GetKeyboardLayout,
             WindowsAndMessaging::*,
         },
     },
@@ -80,7 +82,7 @@ fn editable(hwnd: HWND) -> Option<()> {
     }
 }
 
-fn caret(ui: &IUIAutomation, hwnd: HWND, limit: i32) -> Option<String> {
+pub fn verified_field(ui: &IUIAutomation, hwnd: HWND) -> Option<IUIAutomationElement> {
     editable(hwnd)?;
     unsafe {
         let field = ui.GetFocusedElement().ok()?;
@@ -93,6 +95,13 @@ fn caret(ui: &IUIAutomation, hwnd: HWND, limit: i32) -> Option<String> {
         {
             return None;
         }
+        Some(field)
+    }
+}
+
+fn caret(ui: &IUIAutomation, hwnd: HWND, limit: i32) -> Option<String> {
+    let field = verified_field(ui, hwnd)?;
+    unsafe {
         let pattern: IUIAutomationTextPattern =
             field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
         let ranges = pattern.GetSelection().ok()?;
@@ -133,13 +142,17 @@ fn caret(ui: &IUIAutomation, hwnd: HWND, limit: i32) -> Option<String> {
 
 // These edit messages are below WM_USER. Windows marshals the buffers to the
 // target process. A timeout is ambiguous, so never retry a write.
-unsafe fn edit_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<()> {
+unsafe fn edit_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Result<(), Reason> {
+    unsafe { SetLastError(ERROR_SUCCESS) };
     let sent =
         unsafe { SendMessageTimeoutW(hwnd, msg, w, l, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, None) };
-    (sent.0 != 0).then_some(())
+    if sent.0 == 0 {
+        return Err(Reason::EditFailed(unsafe { GetLastError().0 }));
+    }
+    Ok(())
 }
 
-fn selection(hwnd: HWND) -> Option<(u32, u32)> {
+fn selection(hwnd: HWND) -> Result<(u32, u32), Reason> {
     // The packed return value truncates positions in documents over 64K.
     let mut start = u32::MAX;
     let mut end = u32::MAX;
@@ -151,10 +164,12 @@ fn selection(hwnd: HWND) -> Option<(u32, u32)> {
             LPARAM(&raw mut end as isize),
         )?;
     }
-    (start <= end && end <= i32::MAX as u32).then_some((start, end))
+    (start <= end && end <= i32::MAX as u32)
+        .then_some((start, end))
+        .ok_or(Reason::EditFailed(0))
 }
 
-fn select(hwnd: HWND, start: u32, end: u32) -> Option<()> {
+fn select(hwnd: HWND, start: u32, end: u32) -> Result<(), Reason> {
     unsafe {
         edit_message(
             hwnd,
@@ -169,24 +184,28 @@ fn replace(
     hwnd: HWND,
     end: u32,
     plan: &Correction,
-    mut current: impl FnMut() -> bool,
-) -> Option<()> {
-    let start = end.checked_sub(u32::try_from(plan.delete).ok()?)?;
+    mut current: impl FnMut() -> Result<(), Reason>,
+) -> Result<(), Reason> {
+    let start = u32::try_from(plan.delete)
+        .ok()
+        .and_then(|n| end.checked_sub(n))
+        .ok_or(Reason::EditFailed(0))?;
     let text: Vec<u16> = plan.text.encode_utf16().chain([0]).collect();
     if text.len() != plan.delete + 1 || text[..plan.delete].contains(&0) {
-        return None;
+        return Err(Reason::EditFailed(0));
     }
-    editable(hwnd)?;
-    if selection(hwnd)? != (end, end) || !current() {
-        return None;
+    editable(hwnd).ok_or(Reason::EditorRejected)?;
+    if selection(hwnd)? != (end, end) {
+        return Err(Reason::StaleRequest);
     }
+    current()?;
     select(hwnd, start, end)?;
     if selection(hwnd)? != (start, end) {
-        return None;
+        return Err(Reason::EditFailed(0));
     }
-    if !current() {
+    if let Err(reason) = current() {
         select(hwnd, end, end)?;
-        return None;
+        return Err(reason);
     }
     // One undoable edit, addressed to the verified control. No VK_PACKET queue.
     unsafe {
@@ -197,24 +216,39 @@ fn replace(
             LPARAM(text.as_ptr() as isize),
         )?;
     }
-    (selection(hwnd)? == (end, end)).then_some(())
+    (selection(hwnd)? == (end, end))
+        .then_some(())
+        .ok_or(Reason::EditFailed(0))
 }
 
 pub fn apply(
     request: &Request,
     ui: &IUIAutomation,
     config: &ResolvedHostConfig,
-    layouts: &Layouts,
+    layouts: &mut Layouts,
     engine: &mut Engine,
-) -> Option<()> {
+    strokes: &[typeclaw_core::sources::Stroke],
+) -> Result<usize, Reason> {
     let hwnd = request.current()?;
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if thread == 0 {
-        return None;
+        return Err(Reason::EditorRejected);
     }
-    let layout = layouts.active(thread)?;
-    let exe = executable(pid)?;
+    let active = || unsafe { GetKeyboardLayout(thread).0 as usize };
+    let initial = active();
+    if initial != request.hkl {
+        return Err(Reason::StaleRequest);
+    }
+    if !layouts
+        .sources
+        .installed
+        .iter()
+        .any(|s| s.id == initial as u64)
+    {
+        return Err(Reason::UnsupportedHkl(initial));
+    }
+    let exe = executable(pid).ok_or(Reason::EditorRejected)?;
     if matches!(
         exe.as_str(),
         "windowsterminal.exe"
@@ -225,7 +259,7 @@ pub fn apply(
             | "alacritty.exe"
             | "putty.exe"
     ) {
-        return None;
+        return Err(Reason::EditorRejected);
     }
     let policy = config.resolve_input_policy_view(&HostSurfaceFactsView {
         bundle_id: Some(&exe),
@@ -234,42 +268,62 @@ pub fn apply(
     if policy.disable_manual_switch
         || (request.typed.is_some() && policy.disable_automatic_processing)
     {
-        return None;
+        return Err(Reason::EditorRejected);
     }
     let limit = config.engine.max_token_len as i32 + 1;
-    let before = caret(ui, hwnd, limit)?;
-    let result = correction(engine, layout, &before, request.typed);
-    engine.reset_layout(layout);
-    let plan = result?;
+    let before = caret(ui, hwnd, limit).ok_or(Reason::EditorRejected)?;
+    let context = ((pid as u64) << 32) | hwnd.0 as u32 as u64;
+    let pair = layouts
+        .sources
+        .resolve(context, initial as u64, [0, 0])
+        .ok_or(Reason::NoCorrectionPlan(initial))?;
+    let result = correction(engine, &pair, &before, strokes, request.typed.is_some());
+    engine.reset_layout(pair.active.layout);
+    let plan = result.ok_or(Reason::NoCorrectionPlan(initial))?;
     let (start, end) = selection(hwnd)?;
     if start != end {
-        return None;
+        return Err(Reason::EditorRejected);
     }
-    let current = || request.current() == Some(hwnd) && layouts.active(thread) == Some(layout);
-    if caret(ui, request.current()?, limit)? != before || !current() {
-        return None;
+    let current = || {
+        request.current()?;
+        if !layouts.unchanged() {
+            return Err(Reason::StaleRequest);
+        }
+        Ok(())
+    };
+    if caret(ui, request.current()?, limit).ok_or(Reason::EditorRejected)? != before {
+        return Err(Reason::StaleRequest);
     }
+    current()?;
     if plan.delete != 0 {
         replace(hwnd, end, &plan, current)?;
-        let after = caret(ui, request.current()?, limit)?;
-        let prefix = after.strip_suffix(&plan.text)?;
-        if before.strip_prefix(prefix)?.encode_utf16().count() != plan.delete {
-            return None;
+        let after = caret(ui, request.current()?, limit).ok_or(Reason::EditorRejected)?;
+        let prefix = after
+            .strip_suffix(&plan.text)
+            .ok_or(Reason::EditFailed(0))?;
+        if before
+            .strip_prefix(prefix)
+            .ok_or(Reason::EditFailed(0))?
+            .encode_utf16()
+            .count()
+            != plan.delete
+        {
+            return Err(Reason::EditFailed(0));
         }
     }
-    if !current() {
-        return None;
-    }
+    current()?;
+    debug_assert_eq!(plan.target, pair.target.layout);
+    let target = pair.target.id as usize;
     unsafe {
         PostMessageW(
             Some(hwnd),
             WM_INPUTLANGCHANGEREQUEST,
             WPARAM(0),
-            LPARAM(layouts.handle(plan.target).0 as isize),
+            LPARAM(target as isize),
         )
-        .ok()?;
+        .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
     }
-    Some(())
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -332,19 +386,25 @@ mod tests {
                 delete: 4,
                 text: "зщке".into(),
             };
-            assert!(select(hwnd, 11, 11).is_some());
-            assert!(replace(hwnd, 3, &plan, || true).is_none());
-            assert!(replace(hwnd, 10, &plan, || true).is_none());
+            assert!(select(hwnd, 11, 11).is_ok());
+            assert_eq!(
+                replace(hwnd, 3, &plan, || Ok(())),
+                Err(Reason::EditFailed(0))
+            );
+            assert_eq!(
+                replace(hwnd, 10, &plan, || Ok(())),
+                Err(Reason::StaleRequest)
+            );
             let mut checks = 0;
-            assert!(
+            assert_eq!(
                 replace(hwnd, 11, &plan, || {
                     checks += 1;
-                    checks == 1
-                })
-                .is_none()
+                    (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
+                }),
+                Err(Reason::FocusChanged)
             );
-            assert_eq!(selection(hwnd), Some((11, 11)));
-            assert!(replace(hwnd, 11, &plan, || true).is_some());
+            assert_eq!(selection(hwnd), Ok((11, 11)));
+            assert!(replace(hwnd, 11, &plan, || Ok(())).is_ok());
             let read = || {
                 let mut buf = [0; 64];
                 let len = GetWindowTextW(hwnd, &mut buf);
@@ -358,3 +418,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod physical;
