@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/typeclaw-icon.png" width="96" alt="">
+  <img src="macos/Resources/TypeClaw.png" width="96" alt="">
 </p>
 
 <h1 align="center">TypeClaw</h1>
