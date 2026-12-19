@@ -38,31 +38,30 @@ executable. Your personal configuration and language packs are separate.
 
 ## Limits and privacy
 
-- A standalone Left Alt release in a native editable control sends an
-  unassigned key and Alt release to prevent menu activation. This happens
-  before the asynchronous checks, so a tap may suppress the menu even if the
-  field or app is later skipped. Other Alt combinations pass through.
-- The agent observes keyboard and mouse events locally. It filters native
-  control classes and styles before queuing work. It checks the password
-  character and UI Automation password flag before reading text.
-- UI Automation reads up to the configured maximum token length plus one
-  character before the caret and checks the next character for a boundary.
-  This can include existing text. No clipboard, text logs or network calls.
-- Only Unicode Edit, RichEdit20W, RichEdit50W, RichEditD2D and RichEditD2DPT
-  controls with a usable UI Automation text selection are eligible. Browsers,
-  Electron editors, terminals, password fields, read-only controls, selections
-  and unsupported layouts are outside the supported scope.
-- The agent waits 35 ms for the original key. Further typing, clicks, changes
-  of focus or a stale request can cancel the correction. It only scores the
-  whitespace-delimited token at the caret. Backspace cancels pending work.
-- TypeClaw selects the token in the focused control and replaces it in one
-  undoable edit. It checks the text before requesting a layout change. An app
-  can still reject the request or receive new input before the change takes
-  effect. The next observation reads the actual foreground thread layout.
-  Elevated apps are unsupported.
-- A comma can be a letter inside a word when the secondary dictionary
-  supports that prefix. A lone comma is below the default automatic switch
-  threshold. Tap Left Alt for an explicit conversion.
+- The hook queues physical positions and deletion events. A worker checks the
+  focused window, executable policy, privilege level, UI Automation element,
+  password status, composition, editability and caret. Left Alt is intercepted
+  only after the worker verifies a field on key down. A slow provider can miss
+  a fast tap. Chords and injected input never request a correction.
+- The worker samples up to the token limit plus one character on each side.
+  Manual correction after deletion uses the entire current word, including
+  any suffix following the caret. All possible positions for a character must
+  agree when physical history is incomplete. Automatic correction needs the
+  entire matching stroke sequence. A lone comma needs a tap.
+- Native controls use one undoable EM_REPLACESEL. Word document panes use
+  [Office's window object](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromwindow)
+  and [Range.Text](https://learn.microsoft.com/en-us/office/vba/api/word.range.text).
+  Other editors must expose a writable, selectable
+  [UI Automation text range](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-about-text-and-textrange-patterns).
+  TypeClaw selects that range and delivers WM_CHAR directly to the focused
+  Unicode window, verifying each prefix. No clipboard, whole-document rewrite,
+  global text injection or retry. The editor controls Undo grouping.
+- The worker waits at least 35 ms for input. New input, focus changes or
+  stale ranges cancel pending work. A rejected or interrupted edit can leave
+  a selection or partial text. Only verified text and caret restoration allow
+  a layout request. Its actual thread HKL is checked separately.
+- Test in scratch documents only. See the [physical results and checklist](windows-acceptance.md)
+  for unverified fields and expected exclusions.
 
 ## Configuration
 
@@ -106,11 +105,28 @@ Quit the tray agent to stop logging. Start normally for a non-diagnostic run.
 | `unsupported_active_hkl` | The active thread layout matched neither supported map. |
 | `focus_changed` | Focus changed or was unavailable. |
 | `stale_request` | New input, an expired request, a changed layout or caret, or a full queue prevented the edit. |
+| `protected_or_read_only` | Password, read-only, protected or elevated context, or safety state unavailable. |
+| `excluded_surface` | App exclusion or terminal. |
+| `ime_or_composition` | IME or active or unverifiable composition. |
+| `unverified_text_range` | Missing writable range, unreliable caret, selection or oversized token. |
+| `alt_not_verified` | The worker could not confirm the field before Alt release. |
 | `editor_rejected` | The control, app policy or UI Automation safety checks blocked processing. |
 | `no_correction_plan` | The engine declined the token. This is expected for many short prefixes. |
 | `edit_failed` | An edit message or verification failed. |
-| `layout_request_failed` | Windows failed to queue the layout request. Successful posting alone does not confirm a switch. |
+| `layout_request_failed` | The request failed or the target HKL was not observed within 250 ms. |
 | `alt_release_failed` | Windows did not accept the complete menu-suppression batch. |
+
+## Timing
+
+Set `TYPECLAW_TIMINGS` to a fresh file path before launching. Right-click the
+tray icon to flush aggregate counts, conservative p95 bounds and maxima in
+microseconds. Hook time covers TypeClaw handling through the interception
+decision, excluding other hooks. The target is p95 below 1,000 µs.
+Confirmed time runs from the triggering key down or Alt release through queue
+delay, readback, caret restoration and the observed HKL. Empty toggles are
+excluded. Failed attempts are also included in rejected or stale requests.
+Overflows count hook samples at least 1 ms or worker samples at least 1 s.
+Queue drops are separate. No per-event timing is stored.
 
 ## Physical Notepad check
 
@@ -126,15 +142,9 @@ Keep the console visible beside the new scratch Notepad tab. The observer
 checks the focused Notepad control and its thread HKL. It never sets a layout,
 injects typing or invokes the correction path.
 
-1. Clear the scratch tab and use Win+Space until the requested English HKL is
-   active. Wait for `READY`. Type `port`, pause, then tap Left Alt alone when
-   prompted. Expect `зщке` and the Russian HKL. Tap again to verify the original text and exact English HKL.
-2. Clear the tab, reselect the requested English HKL and wait for `READY`.
-   Type `gjxt` and pause. The observer must see `поче` and the Russian HKL
-   before you press physical V and E. Expect `почему` with Russian still active.
-3. Repeat for each matching English HKL. On failure, report the failed stage,
-   observed HKL and first diagnostic reason. An empty log does not prove the
-   hook ran. Close the scratch tab without saving and quit the test agent.
+Start with `port`, Backspace and a standalone Left Alt. Expect `зщк` and
+Russian, then `por` on the exact starting source after another tap.
+Follow [the full checklist](windows-acceptance.md) for the remaining rows.
 
 ## Build and check
 

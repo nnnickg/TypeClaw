@@ -11,6 +11,11 @@ pub enum Reason {
     FocusChanged,
     StaleRequest,
     EditorRejected,
+    Protected,
+    Composition,
+    Excluded,
+    NoRange,
+    AltUnverified,
     NoCorrectionPlan(usize),
     EditFailed(u32),
     LayoutRequestFailed(usize, u32),
@@ -31,6 +36,11 @@ fn write_reasons(
             Reason::UnsupportedHkl(id) => ("unsupported_active_hkl", Some(id), 0),
             Reason::FocusChanged => ("focus_changed", None, 0),
             Reason::StaleRequest => ("stale_request", None, 0),
+            Reason::Protected => ("protected_or_read_only", None, 0),
+            Reason::Composition => ("ime_or_composition", None, 0),
+            Reason::Excluded => ("excluded_surface", None, 0),
+            Reason::NoRange => ("unverified_text_range", None, 0),
+            Reason::AltUnverified => ("alt_not_verified", None, 0),
             Reason::EditorRejected => ("editor_rejected", None, 0),
             Reason::NoCorrectionPlan(id) => ("no_correction_plan", Some(id), 0),
             Reason::EditFailed(error) => ("edit_failed", None, error),
@@ -91,6 +101,11 @@ mod tests {
                 EditFailed(5),
                 LayoutRequestFailed(33, 5),
                 AltReleaseFailed(0),
+                Protected,
+                Composition,
+                Excluded,
+                NoRange,
+                AltUnverified,
             ],
         )?;
         assert_eq!(
@@ -103,6 +118,8 @@ mod tests {
                 "edit_failed\nedit_failed error=0x00000005\n",
                 "layout_request_failed hkl=0x00000021 error=0x00000005\n",
                 "alt_release_failed\n",
+                "protected_or_read_only\nime_or_composition\nexcluded_surface\n",
+                "unverified_text_range\nalt_not_verified\n",
             )
         );
         Ok(())

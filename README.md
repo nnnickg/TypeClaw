@@ -39,9 +39,9 @@ After a space, the tap changes only the layout.
 **macOS** uses an ad-hoc signature. The app is not notarized, so macOS may
 require approval on first launch. See the [macOS troubleshooting guide](docs/operator-runbook.md).
 
-**Windows** supports native Edit and RichEdit fields with accessible text
-selections. Browser and Electron editors are currently unsupported. The
-executable is unsigned. See [Windows setup and limitations](docs/windows.md).
+**Windows** uses native Edit and RichEdit controls where available. The
+[Windows test build](docs/windows-acceptance.md) also probes accessible text
+ranges in other editors. Physical checks are pending. The executable is unsigned. See [Windows setup and limitations](docs/windows.md).
 
 ## Privacy
 

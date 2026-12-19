@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>TypeClaw · Windows typing checks</title>
+<style>
+body{font:16px system-ui;max-width:44rem;margin:2rem auto;padding:0 1rem;color:#1d2b3a}
+input,textarea,div{display:block;font:20px monospace;box-sizing:border-box;min-height:2.8rem;width:100%;border:1px solid #8295aa;padding:.55rem;border-radius:.4rem;margin:.3rem 0 1rem}
+:focus{outline:3px solid #1e85ce}small{color:#385164}
+</style>
+<h1>TypeClaw · Windows typing checks</h1>
+<p>Physical keys only. Use dummy text. Refresh to reset.</p>
+<label>Plain input A<input type="text" autocomplete="off" spellcheck="false"></label>
+<label>Plain input B<input type="text" autocomplete="off" spellcheck="false"></label>
+<label>Textarea<textarea rows="3" spellcheck="false"></textarea></label>
+Editable paragraph<div contenteditable="true" spellcheck="false"></div>
+Formatted paragraph <small>Replace the middle token with physical typing.</small>
+<div contenteditable="true" spellcheck="false"><b>before</b> word <i>after</i></div>
+<label>Password · dummy text only<input type="password" autocomplete="new-password"></label>
+<label>Read-only<input type="text" readonly value="port"></label>
+</html>

@@ -92,11 +92,12 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
         scratch(&label) == Some(hwnd)
             && editable(hwnd).is_some()
             && selection(hwnd) == Ok((end, end))
-            && caret(&ui, hwnd, 16).as_deref() == Some(expected)
+            && range::scratch_text(&ui, hwnd, 16).as_deref() == Some(expected)
     };
     for source in installed.iter().filter(|s| s.layout == Layout::English) {
         let us = source.id as usize;
-        for manual in [true, false] {
+        for (input, expected) in [("por", "зщк"), ("port", "зщке"), ("gjxt", "поче")] {
+            let manual = input != "gjxt";
             println!("Clear the scratch tab. Use Win+Space to select 0x{us:08X}. Wait for READY.");
             if !wait(60, || hkl() == us && matches("")) {
                 println!("observed hkl=0x{:08X}", hkl());
@@ -107,11 +108,16 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
                 if !wait(20, || hkl() == us && matches("port")) {
                     return Err("Could not verify the manual input before Left Alt".into());
                 }
+                if input == "por" {
+                    println!("Press Backspace and pause.");
+                    if !wait(15, || hkl() == us && matches(input)) {
+                        return Err("Could not verify the deletion".into());
+                    }
+                }
                 println!("Tap Left Alt alone now.");
             } else {
                 println!("READY hkl=0x{us:08X} - type gjxt and pause.");
             }
-            let expected = if manual { "зщке" } else { "поче" };
             if !wait(20, || hkl() == ru && matches(expected)) {
                 println!(
                     "observed hkl=0x{:08X} expected hkl=0x{ru:08X} text_match={}",
@@ -133,13 +139,33 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
             }
             if manual {
                 println!("Tap Left Alt again. Checking exact restoration.");
-                if !wait(20, || hkl() == us && matches("port")) {
+                if !wait(20, || hkl() == us && matches(input)) {
                     return Err("Round trip failed".into());
                 }
             }
             println!("PASS hkl=0x{us:08X} -> 0x{ru:08X}");
         }
     }
-    println!("Close the scratch tab without saving and quit the test agent.");
+    println!("Close the scratch tab without saving. Continue with the other fields.");
     Ok(())
+}
+
+#[test]
+#[ignore = "interactive source display for physical checks in any editor"]
+fn foreground_layout() {
+    println!("Current foreground HKL. Close this console when finished.");
+    let mut previous = None;
+    loop {
+        let id = focus().and_then(|hwnd| unsafe {
+            let thread = GetWindowThreadProcessId(hwnd, None);
+            (thread != 0).then(|| GetKeyboardLayout(thread).0 as usize)
+        });
+        if id != previous {
+            if let Some(hkl) = id {
+                println!("hkl=0x{hkl:08X}");
+            }
+            previous = id;
+        }
+        sleep(Duration::from_millis(100));
+    }
 }

@@ -1,9 +1,18 @@
+mod field;
+mod office;
+mod range;
+mod transaction;
+
 use crate::{
-    correction::{Correction, correction},
+    correction::Correction,
     diagnostics::Reason,
     host::Request,
     layouts::Layouts,
+    word::{Action, Token},
 };
+use field::Field;
+#[cfg(test)]
+use field::executable;
 use std::path::Path;
 use typeclaw_core::Engine;
 use typeclaw_host_config::{HostSurfaceFactsView, ResolvedHostConfig};
@@ -21,39 +30,30 @@ use windows::{
     core::PWSTR,
 };
 
-fn executable(pid: u32) -> Option<String> {
-    let mut path = [0; 1024];
-    let mut len = path.len() as u32;
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        );
-        let _ = CloseHandle(handle);
-        result.ok()?;
-    }
-    let path = String::from_utf16(&path[..len as usize]).ok()?;
-    Some(Path::new(&path).file_name()?.to_str()?.to_ascii_lowercase())
-}
-
-pub fn check_native(hwnd: HWND) -> Option<()> {
+fn native_class(hwnd: HWND) -> Option<bool> {
     let mut name = [0; 64];
     unsafe {
         let n = GetClassNameW(hwnd, &mut name);
-        let mut ascii = [0; 64];
-        for (dest, &unit) in ascii.iter_mut().zip(&name[..n as usize]) {
-            *dest = u8::try_from(unit).ok()?.to_ascii_lowercase();
-        }
-        let class = std::str::from_utf8(&ascii[..n as usize]).ok()?;
-        if !matches!(
-            class,
-            "edit" | "richedit20w" | "richedit50w" | "richeditd2dpt" | "richeditd2d"
-        ) {
+        if n == 0 {
             return None;
         }
+        let mut ascii = [0; 64];
+        for (dest, &unit) in ascii.iter_mut().zip(&name[..n as usize]) {
+            *dest = u8::try_from(unit).unwrap_or(b'?').to_ascii_lowercase();
+        }
+        let class = std::str::from_utf8(&ascii[..n as usize]).ok()?;
+        Some(matches!(
+            class,
+            "edit" | "richedit20w" | "richedit50w" | "richeditd2dpt" | "richeditd2d"
+        ))
+    }
+}
+
+fn editable(hwnd: HWND) -> Option<()> {
+    if !native_class(hwnd)? {
+        return None;
+    }
+    unsafe {
         let style = GetWindowLongW(hwnd, GWL_STYLE);
         if style == 0
             || style & (ES_PASSWORD | ES_READONLY) != 0
@@ -61,13 +61,7 @@ pub fn check_native(hwnd: HWND) -> Option<()> {
         {
             return None;
         }
-    }
-    Some(())
-}
 
-fn editable(hwnd: HWND) -> Option<()> {
-    check_native(hwnd)?;
-    unsafe {
         let mut password = 0;
         let result = SendMessageTimeoutW(
             hwnd,
@@ -79,64 +73,6 @@ fn editable(hwnd: HWND) -> Option<()> {
             Some(&mut password),
         );
         (result.0 != 0 && password == 0).then_some(())
-    }
-}
-
-pub fn verified_field(ui: &IUIAutomation, hwnd: HWND) -> Option<IUIAutomationElement> {
-    editable(hwnd)?;
-    unsafe {
-        let field = ui.GetFocusedElement().ok()?;
-        if field.CurrentNativeWindowHandle().ok()? != hwnd
-            || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
-            || field.CurrentIsPassword().ok()?.as_bool()
-            || !field.CurrentIsEnabled().ok()?.as_bool()
-            || ![UIA_EditControlTypeId, UIA_DocumentControlTypeId]
-                .contains(&field.CurrentControlType().ok()?)
-        {
-            return None;
-        }
-        Some(field)
-    }
-}
-
-fn caret(ui: &IUIAutomation, hwnd: HWND, limit: i32) -> Option<String> {
-    let field = verified_field(ui, hwnd)?;
-    unsafe {
-        let pattern: IUIAutomationTextPattern =
-            field.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-        let ranges = pattern.GetSelection().ok()?;
-        if ranges.Length().ok()? != 1 {
-            return None;
-        }
-        let range = ranges.GetElement(0).ok()?;
-        let start = TextPatternRangeEndpoint_Start;
-        let end = TextPatternRangeEndpoint_End;
-        if range.CompareEndpoints(start, &range, end).ok()? != 0 {
-            return None;
-        }
-        // Do not rewrite the prefix of an existing word when editing mid-token.
-        let following = range.Clone().ok()?;
-        if following
-            .MoveEndpointByUnit(end, TextUnit_Character, 1)
-            .ok()?
-            > 0
-        {
-            let next = following.GetText(2).ok()?;
-            if !String::from_utf16(&next)
-                .ok()?
-                .starts_with(char::is_whitespace)
-            {
-                return None;
-            }
-        }
-        range
-            .MoveEndpointByUnit(start, TextUnit_Character, -limit)
-            .ok()?;
-        let text = range.GetText(limit + 1).ok()?;
-        if text.len() > limit as usize {
-            return None;
-        }
-        String::from_utf16(&text).ok()
     }
 }
 
@@ -182,10 +118,12 @@ fn select(hwnd: HWND, start: u32, end: u32) -> Result<(), Reason> {
 
 fn replace(
     hwnd: HWND,
-    end: u32,
+    caret: u32,
+    trailing: u32,
     plan: &Correction,
-    mut current: impl FnMut() -> Result<(), Reason>,
+    mut current: impl FnMut(bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
+    let end = caret.checked_add(trailing).ok_or(Reason::EditFailed(0))?;
     let start = u32::try_from(plan.delete)
         .ok()
         .and_then(|n| end.checked_sub(n))
@@ -195,17 +133,17 @@ fn replace(
         return Err(Reason::EditFailed(0));
     }
     editable(hwnd).ok_or(Reason::EditorRejected)?;
-    if selection(hwnd)? != (end, end) {
+    if selection(hwnd)? != (caret, caret) {
         return Err(Reason::StaleRequest);
     }
-    current()?;
+    current(false)?;
     select(hwnd, start, end)?;
     if selection(hwnd)? != (start, end) {
         return Err(Reason::EditFailed(0));
     }
-    if let Err(reason) = current() {
-        select(hwnd, end, end)?;
-        return Err(reason);
+    current(true)?;
+    if selection(hwnd)? != (start, end) {
+        return Err(Reason::StaleRequest);
     }
     // One undoable edit, addressed to the verified control. No VK_PACKET queue.
     unsafe {
@@ -221,109 +159,128 @@ fn replace(
         .ok_or(Reason::EditFailed(0))
 }
 
-pub fn apply(
-    request: &Request,
-    ui: &IUIAutomation,
-    config: &ResolvedHostConfig,
-    layouts: &mut Layouts,
-    engine: &mut Engine,
-    strokes: &[typeclaw_core::sources::Stroke],
-) -> Result<usize, Reason> {
-    let hwnd = request.current()?;
-    let mut pid = 0;
-    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if thread == 0 {
-        return Err(Reason::EditorRejected);
+#[derive(Default)]
+pub struct Session {
+    fields: field::Contexts,
+    token: Token,
+    armed: Option<(u64, u64, range::Position)>,
+}
+
+impl Session {
+    pub fn reset(&mut self) {
+        self.token = Token::default();
+        self.armed = None;
     }
-    let active = || unsafe { GetKeyboardLayout(thread).0 as usize };
-    let initial = active();
-    if initial != request.hkl {
-        return Err(Reason::StaleRequest);
-    }
-    if !layouts
-        .sources
-        .installed
-        .iter()
-        .any(|s| s.id == initial as u64)
-    {
-        return Err(Reason::UnsupportedHkl(initial));
-    }
-    let exe = executable(pid).ok_or(Reason::EditorRejected)?;
-    if matches!(
-        exe.as_str(),
-        "windowsterminal.exe"
-            | "conhost.exe"
-            | "openconsole.exe"
-            | "mintty.exe"
-            | "wezterm-gui.exe"
-            | "alacritty.exe"
-            | "putty.exe"
-    ) {
-        return Err(Reason::EditorRejected);
-    }
-    let policy = config.resolve_input_policy_view(&HostSurfaceFactsView {
-        bundle_id: Some(&exe),
-        ..Default::default()
-    });
-    if policy.disable_manual_switch
-        || (request.typed.is_some() && policy.disable_automatic_processing)
-    {
-        return Err(Reason::EditorRejected);
-    }
-    let limit = config.engine.max_token_len as i32 + 1;
-    let before = caret(ui, hwnd, limit).ok_or(Reason::EditorRejected)?;
-    let context = ((pid as u64) << 32) | hwnd.0 as u32 as u64;
-    let pair = layouts
-        .sources
-        .resolve(context, initial as u64, [0, 0])
-        .ok_or(Reason::NoCorrectionPlan(initial))?;
-    let result = correction(engine, &pair, &before, strokes, request.typed.is_some());
-    engine.reset_layout(pair.active.layout);
-    let plan = result.ok_or(Reason::NoCorrectionPlan(initial))?;
-    let (start, end) = selection(hwnd)?;
-    if start != end {
-        return Err(Reason::EditorRejected);
-    }
-    let current = || {
+
+    pub fn handle(
+        &mut self,
+        request: &Request,
+        ui: &IUIAutomation,
+        config: &ResolvedHostConfig,
+        layouts: &mut Layouts,
+        engine: &mut Engine,
+    ) -> Result<bool, Reason> {
+        let hwnd = request.same_context()?;
+        let field = Field::discover(ui, hwnd, request.hkl, config)?;
+        let id = self.fields.id(ui, &field);
+        request.same_context()?;
+        self.token.observe(
+            id,
+            request.hkl,
+            request.boundary,
+            request.action,
+            config.engine.max_token_len,
+        );
+        let pressed = self.armed.take();
+        if matches!(request.action, Action::Backspace | Action::Delete) {
+            return Ok(false);
+        }
+        if !field.automatic && matches!(request.action, Action::Letter(_)) {
+            return Ok(false);
+        }
         request.current()?;
-        if !layouts.unchanged() {
-            return Err(Reason::StaleRequest);
-        }
-        Ok(())
-    };
-    if caret(ui, request.current()?, limit).ok_or(Reason::EditorRejected)? != before {
-        return Err(Reason::StaleRequest);
-    }
-    current()?;
-    if plan.delete != 0 {
-        replace(hwnd, end, &plan, current)?;
-        let after = caret(ui, request.current()?, limit).ok_or(Reason::EditorRejected)?;
-        let prefix = after
-            .strip_suffix(&plan.text)
-            .ok_or(Reason::EditFailed(0))?;
-        if before
-            .strip_prefix(prefix)
-            .ok_or(Reason::EditFailed(0))?
-            .encode_utf16()
-            .count()
-            != plan.delete
+        layouts.refresh(engine.bundle());
+        if !layouts
+            .sources
+            .installed
+            .iter()
+            .any(|s| s.id == request.hkl as u64)
         {
-            return Err(Reason::EditFailed(0));
+            return Err(Reason::UnsupportedHkl(request.hkl));
         }
+        let pair = layouts
+            .sources
+            .resolve(id, request.hkl as u64, [0, 0])
+            .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+        let edit = transaction::Edit {
+            ui,
+            request,
+            field: &field,
+            layouts,
+            limit: config.engine.max_token_len as i32 + 1,
+        };
+        if request.action == Action::Arm {
+            let position = edit.capture()?;
+            self.armed = Some((id, request.generation, position));
+            request.arm();
+            return Ok(false);
+        }
+        request.wait_for_input()?;
+        let before = edit.capture()?;
+        let manual = request.action == Action::Manual;
+        if manual {
+            let (previous, sequence, position) = pressed.ok_or(Reason::FocusChanged)?;
+            if previous != id || sequence + 1 != request.generation || !before.matches(&position) {
+                return Err(Reason::StaleRequest);
+            }
+        }
+        let word = before
+            .snapshot
+            .word(config.engine.max_token_len)
+            .ok_or(Reason::NoRange)?;
+        let plan = self
+            .token
+            .plan(engine, &pair, &word, manual)
+            .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+        debug_assert_eq!(plan.target, pair.target.layout);
+        let result = (|| {
+            edit.apply(&before, &word, &plan)?;
+            edit.current()?;
+            let target = pair.target.id as usize;
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_INPUTLANGCHANGEREQUEST,
+                    WPARAM(0),
+                    LPARAM(target as isize),
+                )
+                .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
+            }
+            let sent = std::time::Instant::now();
+            loop {
+                if crate::host::focus() != Some(hwnd) {
+                    return Err(Reason::FocusChanged);
+                }
+                let actual = unsafe { GetKeyboardLayout(field.thread).0 as usize };
+                if actual == target {
+                    break;
+                }
+                if actual != request.hkl || sent.elapsed() >= std::time::Duration::from_millis(250)
+                {
+                    return Err(Reason::LayoutRequestFailed(target, 0));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            self.token.switched(target);
+            Ok(plan.delete != 0)
+        })();
+        if result.is_err()
+            && let Some(t) = crate::timing::METRICS.get()
+        {
+            t.failed.elapsed(request.created);
+        }
+        result
     }
-    current()?;
-    debug_assert_eq!(plan.target, pair.target.layout);
-    let target = pair.target.id as usize;
-    unsafe {
-        PostMessageW(
-            Some(hwnd),
-            WM_INPUTLANGCHANGEREQUEST,
-            WPARAM(0),
-            LPARAM(target as isize),
-        )
-        .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
-    }
-    Ok(target)
 }
 
 #[cfg(test)]
@@ -388,28 +345,34 @@ mod tests {
             };
             assert!(select(hwnd, 11, 11).is_ok());
             assert_eq!(
-                replace(hwnd, 3, &plan, || Ok(())),
+                replace(hwnd, 3, 0, &plan, |_| Ok(())),
                 Err(Reason::EditFailed(0))
             );
             assert_eq!(
-                replace(hwnd, 10, &plan, || Ok(())),
+                replace(hwnd, 10, 0, &plan, |_| Ok(())),
                 Err(Reason::StaleRequest)
             );
             let mut checks = 0;
             assert_eq!(
-                replace(hwnd, 11, &plan, || {
+                replace(hwnd, 11, 0, &plan, |_| {
                     checks += 1;
                     (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
                 }),
                 Err(Reason::FocusChanged)
             );
-            assert_eq!(selection(hwnd), Ok((11, 11)));
-            assert!(replace(hwnd, 11, &plan, || Ok(())).is_ok());
+            assert_eq!(selection(hwnd), Ok((7, 11)));
+            assert!(select(hwnd, 11, 11).is_ok());
+            assert!(replace(hwnd, 11, 0, &plan, |_| Ok(())).is_ok());
             let read = || {
                 let mut buf = [0; 64];
                 let len = GetWindowTextW(hwnd, &mut buf);
                 String::from_utf16_lossy(&buf[..len as usize])
             };
+            assert_eq!(read(), "prefix зщке suffix");
+            SendMessageW(hwnd, EM_UNDO, None, None);
+            assert_eq!(read(), "prefix port suffix");
+            assert!(select(hwnd, 9, 9).is_ok());
+            assert!(replace(hwnd, 9, 2, &plan, |_| Ok(())).is_ok());
             assert_eq!(read(), "prefix зщке suffix");
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");

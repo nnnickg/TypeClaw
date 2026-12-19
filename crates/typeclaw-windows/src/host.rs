@@ -3,6 +3,8 @@ use crate::{
     diagnostics::{self, Reason, record},
     editor,
     layouts::{self, Layouts},
+    timing::{self, METRICS},
+    word::Action,
 };
 use std::cell::RefCell;
 use std::sync::{
@@ -26,6 +28,7 @@ use windows::{
 static WORK: OnceLock<SyncSender<Request>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+static ARMED: AtomicU64 = AtomicU64::new(0);
 static BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
 fn source(hwnd: HWND) -> usize {
@@ -39,16 +42,20 @@ fn source(hwnd: HWND) -> usize {
 }
 
 pub struct Request {
-    boundary: u64,
+    pub boundary: u64,
     pub hkl: usize,
-    generation: u64,
+    pub generation: u64,
     focus: usize,
-    created: Instant,
-    pub typed: Option<Stroke>,
+    pub created: Instant,
+    pub action: Action,
 }
 
 impl Request {
-    fn same_context(&self) -> Result<HWND, Reason> {
+    pub fn arm(&self) {
+        ARMED.store(self.generation, Ordering::Release);
+    }
+
+    pub fn same_context(&self) -> Result<HWND, Reason> {
         let hwnd = focus().ok_or(Reason::FocusChanged)?;
         if hwnd.0 as usize != self.focus {
             return Err(Reason::FocusChanged);
@@ -70,7 +77,7 @@ impl Request {
         Ok(hwnd)
     }
 
-    fn wait_for_input(&self) -> Result<(), Reason> {
+    pub fn wait_for_input(&self) -> Result<(), Reason> {
         // Allow the original key to reach the editor and manual modifiers to lift.
         thread::sleep(Duration::from_millis(35).saturating_sub(self.created.elapsed()));
         loop {
@@ -95,7 +102,7 @@ pub(crate) fn focus() -> Option<HWND> {
         .then_some(info.hwndFocus)
 }
 
-fn schedule(hwnd: HWND, typed: Option<Stroke>) {
+fn schedule(hwnd: HWND, action: Action, created: Instant) {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     if let Some(sender) = WORK.get()
         && sender
@@ -104,12 +111,15 @@ fn schedule(hwnd: HWND, typed: Option<Stroke>) {
                 hkl: source(hwnd),
                 boundary: BOUNDARY.load(Ordering::Acquire),
                 focus: hwnd.0 as usize,
-                typed,
-                created: Instant::now(),
+                action,
+                created,
             })
             .is_err()
     {
         BOUNDARY.fetch_add(1, Ordering::AcqRel);
+        if let Some(t) = METRICS.get() {
+            t.dropped.fetch_add(1, Ordering::Relaxed);
+        }
         record(Reason::StaleRequest);
     }
 }
@@ -132,10 +142,6 @@ fn eligible_focus() -> Option<HWND> {
         record(Reason::FocusChanged);
         return None;
     };
-    if editor::check_native(hwnd).is_none() {
-        record(Reason::EditorRejected);
-        return None;
-    }
     Some(hwnd)
 }
 
@@ -171,7 +177,20 @@ fn release_without_menu() -> bool {
     true
 }
 
-fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
+fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
+    match VIRTUAL_KEY(key.vkCode as u16) {
+        VK_BACK => Some(Action::Backspace),
+        VK_DELETE => Some(Action::Delete),
+        _ if extended => None,
+        _ => Some(Action::Letter(Stroke {
+            key: layouts::physical(key.scanCode)?,
+            shift: held(&[VK_SHIFT]),
+            caps: unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 },
+        })),
+    }
+}
+
+fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     let injected = key.flags.contains(LLKHF_INJECTED);
     if injected && key.dwExtraInfo == MENU_MASK {
         return false;
@@ -187,32 +206,33 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
         };
         let id = hwnd.map(|h| (h.0 as usize, source(h)));
         if down {
-            GENERATION.fetch_add(1, Ordering::AcqRel);
             ALT.with_borrow_mut(|tap| tap.press(id));
+            ARMED.store(0, Ordering::Release);
+            if let Some(hwnd) = hwnd {
+                schedule(hwnd, Action::Arm, started);
+            } else {
+                GENERATION.fetch_add(1, Ordering::AcqRel);
+            }
         } else if ALT.with_borrow_mut(|tap| tap.release(id))
             && let Some(hwnd) = hwnd
-            && release_without_menu()
         {
-            schedule(hwnd, None);
-            return true;
+            let armed = ARMED.swap(0, Ordering::AcqRel);
+            if armed == 0 || armed != GENERATION.load(Ordering::Acquire) {
+                record(Reason::AltUnverified);
+            } else if release_without_menu() {
+                schedule(hwnd, Action::Manual, started);
+                return true;
+            }
         }
     } else {
         ALT.with_borrow_mut(AltTap::cancel);
         if down
             && !injected
-            && !extended
             && !shortcut()
-            && let Some(key) = layouts::physical(key.scanCode)
+            && let Some(action) = action(key, extended)
             && let Some(hwnd) = eligible_focus()
         {
-            schedule(
-                hwnd,
-                Some(Stroke {
-                    key,
-                    shift: held(&[VK_SHIFT]),
-                    caps: unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 },
-                }),
-            );
+            schedule(hwnd, action, started);
         } else if down {
             if ![VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CAPITAL]
                 .contains(&VIRTUAL_KEY(key.vkCode as u16))
@@ -228,8 +248,17 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool) -> bool {
 // Never block the keyboard on UI Automation or editor calls.
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
+        let started = Instant::now();
         let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        if handle_key(key, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+        let handled = handle_key(
+            key,
+            matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
+            started,
+        );
+        if let Some(t) = METRICS.get() {
+            t.hook.elapsed(started);
+        }
+        if handled {
             return LRESULT(1);
         }
     }
@@ -265,41 +294,21 @@ fn worker(
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?
     };
     ready.send(Ok(())).map_err(|e| e.to_string())?;
-    let mut context = None;
-    let mut strokes = Vec::with_capacity(config.engine.max_token_len + 1);
+    let mut session = editor::Session::default();
     for request in rx {
-        // Coalesced positions may outlive an individual request, but must
-        // never outlive the verified field, source or token boundary.
-        let verified = request
-            .same_context()
-            .and_then(|hwnd| editor::verified_field(&ui, hwnd).ok_or(Reason::EditorRejected));
-        if let Err(reason) = verified {
-            strokes.clear();
-            record(reason);
-            continue;
-        }
-        let identity = (request.focus, request.hkl, request.boundary);
-        if context != Some(identity) {
-            strokes.clear();
-            context = Some(identity);
-        }
-        if let Some(stroke) = request.typed
-            && strokes.len() <= config.engine.max_token_len
-        {
-            strokes.push(stroke);
-        }
-        let result = request.wait_for_input().and_then(|()| {
-            layouts.refresh(engine.bundle());
-            editor::apply(&request, &ui, &config, &mut layouts, &mut engine, &strokes)
-        });
-        match result {
-            Ok(target) => context = Some((request.focus, target, request.boundary)),
-            Err(reason) => {
-                if !matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_)) {
-                    strokes.clear();
-                }
-                record(reason);
+        let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine);
+        if let Some(t) = METRICS.get() {
+            match result {
+                Ok(true) => t.corrected.elapsed(request.created),
+                Err(_) => t.rejected.elapsed(request.created),
+                Ok(false) => {}
             }
+        }
+        if let Err(reason) = result {
+            if !matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_)) {
+                session.reset();
+            }
+            record(reason);
         }
     }
     Ok(())
@@ -347,7 +356,10 @@ pub fn run() -> Result<(), String> {
     });
     status.recv().map_err(|e| e.to_string())??;
     WORK.set(tx).map_err(|_| "Agent already initialized")?;
-    message_loop().map_err(|e| format!("Cannot start TypeClaw. {e}"))
+    let file = timing::init().map_err(|e| format!("Cannot create timings file. {e}"))?;
+    let result = message_loop();
+    timing::finish(file).map_err(|e| format!("Cannot save timings. {e}"))?;
+    result.map_err(|e| format!("Cannot start TypeClaw. {e}"))
 }
 
 fn message_loop() -> windows::core::Result<()> {
