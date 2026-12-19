@@ -127,7 +127,7 @@ jobs:
             'target/release/typeclaw-windows.exe',
             'crates/typeclaw-windows/install-user.cmd',
             'crates/typeclaw-windows/config.toml',
-            'docs/windows.md', 'LICENSE-MIT', 'NOTICE.md', 'DATA-LICENSE.md'
+            'docs/windows.md', 'docs/layouts.md', 'LICENSE-MIT', 'NOTICE.md', 'DATA-LICENSE.md'
           )
           Compress-Archive -LiteralPath $files -DestinationPath $env:RELEASE_ZIP
           Expand-Archive -LiteralPath $env:RELEASE_ZIP -DestinationPath verify
