@@ -84,6 +84,52 @@ fn composing(element: &IUIAutomationElement) -> Option<bool> {
     }
 }
 
+// Some accessibility providers expose focus before publishing text ranges.
+// Ask UIA for the window provider, but never edit the window or an ancestor
+// as a substitute for the original focused element.
+fn delayed_pattern(
+    ui: &IUIAutomation,
+    hwnd: HWND,
+    element: &IUIAutomationElement,
+    request: &Request,
+) -> Result<IUIAutomationTextPattern, Reason> {
+    unsafe {
+        let role = element.CurrentControlType().map_err(|_| Reason::NoRange)?;
+        if ![UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&role) {
+            return Err(Reason::NoRange);
+        }
+        request.current()?;
+        let _provider = ui.ElementFromHandle(hwnd).map_err(|_| Reason::NoRange)?;
+        crate::readback::wait(
+            Reason::NoRange,
+            || {
+                request.current()?;
+                let now = ui.GetFocusedElement().map_err(|_| Reason::FocusChanged)?;
+                if !ui
+                    .CompareElements(element, &now)
+                    .map_err(|_| Reason::FocusChanged)?
+                    .as_bool()
+                {
+                    return Err(Reason::FocusChanged);
+                }
+                check_focus(&now)?;
+                let available = now
+                    .GetCurrentPropertyValue(UIA_IsTextPatternAvailablePropertyId)
+                    .ok()
+                    .and_then(boolean)
+                    .ok_or(Reason::NoRange)?;
+                if !available {
+                    return Ok(None);
+                }
+                now.GetCurrentPatternAs(UIA_TextPatternId)
+                    .map(Some)
+                    .map_err(|_| Reason::NoRange)
+            },
+            std::thread::sleep,
+        )
+    }
+}
+
 pub(super) struct Field {
     pub element: IUIAutomationElement,
     pub hwnd: HWND,
@@ -99,13 +145,13 @@ impl Field {
     pub fn discover(
         ui: &IUIAutomation,
         hwnd: HWND,
-        hkl: usize,
+        request: &Request,
         config: &ResolvedHostConfig,
     ) -> Result<Self, Reason> {
         unsafe {
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if thread == 0 || ImmIsIME(HKL(hkl as *mut _)).as_bool() {
+            if thread == 0 || ImmIsIME(HKL(request.hkl as *mut _)).as_bool() {
                 return Err(Reason::Composition);
             }
             let exe = executable(pid).ok_or(Reason::Protected)?;
@@ -165,9 +211,12 @@ impl Field {
             if !native {
                 check_ancestry(ui, &element, hwnd, config)?;
             }
-            let pattern: IUIAutomationTextPattern = element
-                .GetCurrentPatternAs(UIA_TextPatternId)
-                .map_err(|_| Reason::NoRange)?;
+            let pattern: IUIAutomationTextPattern =
+                match element.GetCurrentPatternAs(UIA_TextPatternId) {
+                    Ok(pattern) => pattern,
+                    Err(_) if !native => delayed_pattern(ui, hwnd, &element, request)?,
+                    Err(_) => return Err(Reason::NoRange),
+                };
             if pattern
                 .SupportedTextSelection()
                 .map_err(|_| Reason::NoRange)?

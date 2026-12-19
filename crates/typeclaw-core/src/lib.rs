@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
 
 pub mod data;
+pub mod edit;
 mod engine;
 mod keyboard;
 mod score;
@@ -178,6 +179,24 @@ mod tests {
         let candidates = engine.token_candidates();
         assert_eq!(candidates.english, "ghsdbn");
         assert_eq!(candidates.secondary, "привіт");
+    }
+
+    #[test]
+    fn only_an_uncommitted_switch_on_the_same_source_can_resume() {
+        let mut engine = engine();
+        assert!(!engine.resume_uncommitted_token(Layout::English));
+        for ch in "ghsdbn".chars() {
+            engine.observe(input_event_for_char(&engine, ch));
+        }
+        assert_eq!(engine.current_layout(), Layout::Secondary);
+        assert!(!engine.resume_uncommitted_token(Layout::Secondary));
+        assert!(engine.resume_uncommitted_token(Layout::English));
+        assert_eq!(engine.current_layout(), Layout::English);
+        assert_eq!(engine.token_candidates().secondary, "привіт");
+        assert!(!engine.resume_uncommitted_token(Layout::English));
+        engine.force_switch_layout();
+        assert!(!engine.resume_uncommitted_token(Layout::English));
+        assert_eq!(engine.token_len(), 0);
     }
 
     #[test]

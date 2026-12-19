@@ -1,7 +1,7 @@
 # TypeClaw for Windows 11 x64
 
-Experimental native tray agent. The portable executable is unsigned. Test in a
-scratch document first. Desktop behavior still needs verification on Windows 11.
+The portable executable is unsigned. Test in a scratch document first.
+See the [physical keyboard checks](windows-acceptance.md) for editor coverage.
 
 ## Run
 
@@ -55,9 +55,14 @@ executable. Your personal configuration and language packs are separate.
   [UI Automation text range](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-about-text-and-textrange-patterns).
   TypeClaw selects that range and delivers WM_CHAR directly to the focused
   Unicode window, verifying each prefix. No clipboard, whole-document rewrite,
-  global text injection or retry. The editor controls Undo grouping.
-- The worker waits at least 35 ms for input. New input, focus changes or
-  stale ranges cancel pending work. A rejected or interrupted edit can leave
+  global text injection or duplicate writes. The editor controls Undo grouping.
+- Both hosts schedule corrections after 15 ms, or 80 ms for automatic
+  correction when keys arrive less than 60 ms apart. New input interrupts
+  the wait. UI Automation runs on the worker. If a text provider starts
+  late, the worker can recheck the same focused element. After selection,
+  insertion or caret restoration, it can repeat a read only while the exact
+  previous state remains visible. A focus change or unexpected range cancels
+  the remaining steps. A rejected or interrupted edit can leave
   a selection or partial text. Only verified text and caret restoration allow
   a layout request. Its actual thread HKL is checked separately.
 - Test in scratch documents only. See the [physical results and checklist](windows-acceptance.md)

@@ -51,6 +51,35 @@ fn same_range(first: &IUIAutomationTextRange, second: &IUIAutomationTextRange) -
     }
 }
 
+pub(super) enum Observation {
+    Caret(Position),
+    Selected(String),
+}
+
+// Read one selection snapshot. A non-collapsed range is allowed only
+// during the edit and only if it is the exact range we requested.
+pub(super) fn observe(
+    field: &Field,
+    limit: i32,
+    expected: &IUIAutomationTextRange,
+) -> Result<Observation, Reason> {
+    let point = selected(&field.pattern)?;
+    if !collapsed(&point)? {
+        if !same_range(expected, &point) {
+            return Err(Reason::StaleRequest);
+        }
+        field.writable(&point)?;
+        return Ok(Observation::Selected(read(&point, limit)?));
+    }
+    Position::from_point(field, limit, point).map(Observation::Caret)
+}
+
+fn collapsed(point: &IUIAutomationTextRange) -> Result<bool, Reason> {
+    unsafe { point.CompareEndpoints(START, point, END) }
+        .map(|n| n == 0)
+        .map_err(|_| Reason::NoRange)
+}
+
 pub(super) struct Position {
     pub snapshot: Snapshot,
     pub native: Option<u32>,
@@ -59,9 +88,16 @@ pub(super) struct Position {
 
 impl Position {
     pub fn capture(field: &Field, limit: i32) -> Result<Self, Reason> {
-        let point = selected(&field.pattern)?;
+        Self::from_point(field, limit, selected(&field.pattern)?)
+    }
+
+    fn from_point(
+        field: &Field,
+        limit: i32,
+        point: IUIAutomationTextRange,
+    ) -> Result<Self, Reason> {
         unsafe {
-            if point.CompareEndpoints(START, &point, END).ok() != Some(0) {
+            if !collapsed(&point)? {
                 return Err(Reason::NoRange);
             }
             field.writable(&point)?;
@@ -120,9 +156,35 @@ impl Position {
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        self.native == other.native
-            && self.snapshot == other.snapshot
-            && same_range(&self.point, &other.point)
+        self.native == other.native && self.same_ui_position(other)
+    }
+
+    pub fn same_ui_position(&self, other: &Self) -> bool {
+        self.snapshot == other.snapshot && self.at(&other.point)
+    }
+
+    pub fn at(&self, expected: &IUIAutomationTextRange) -> bool {
+        same_range(&self.point, expected)
+    }
+
+    pub fn selection_ready(
+        &self,
+        field: &Field,
+        expected: &IUIAutomationTextRange,
+        original: &str,
+    ) -> Result<Option<()>, Reason> {
+        let actual = selected(&field.pattern)?;
+        field.writable(&actual)?;
+        if read(expected, original.encode_utf16().count() as i32)? != original {
+            return Err(Reason::StaleRequest);
+        }
+        if same_range(expected, &actual) {
+            return Ok(Some(()));
+        }
+        if self.at(&actual) && collapsed(&actual)? {
+            return Ok(None);
+        }
+        Err(Reason::StaleRequest)
     }
 
     pub fn word_range(&self, word: &Word, field: &Field) -> Result<IUIAutomationTextRange, Reason> {
@@ -139,10 +201,11 @@ impl Position {
         Ok(range)
     }
 
-    pub fn restore(&self, field: &Field, trailing: usize) -> Result<(), Reason> {
-        if trailing == 0 {
-            return Ok(());
-        }
+    pub fn restore(
+        &self,
+        field: &Field,
+        trailing: usize,
+    ) -> Result<IUIAutomationTextRange, Reason> {
         let point = moved(&self.point, trailing as i32, 0)?;
         unsafe {
             point
@@ -162,10 +225,7 @@ impl Position {
                     .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
             }
         }
-        if !same_range(&point, &selected(&field.pattern)?) {
-            return Err(Reason::EditFailed(0));
-        }
-        Ok(())
+        Ok(point)
     }
 }
 
@@ -176,24 +236,20 @@ pub(super) fn collapse_replaced(
     expected: &IUIAutomationTextRange,
     text: &str,
 ) -> Result<(), Reason> {
-    let point = selected(&field.pattern)?;
+    let point = confirm_selection(field, expected, text)?;
     unsafe {
-        if point.CompareEndpoints(START, &point, END).ok() != Some(0) {
-            confirm_selection(field, expected, text)?;
-            point
-                .MoveEndpointByRange(START, &point, END)
-                .map_err(|_| Reason::NoRange)?;
-            point.Select().map_err(|_| Reason::EditFailed(0))?;
-        }
+        point
+            .MoveEndpointByRange(START, &point, END)
+            .map_err(|_| Reason::NoRange)?;
+        point.Select().map_err(|_| Reason::EditFailed(0))
     }
-    Ok(())
 }
 
 pub(super) fn confirm_selection(
     field: &Field,
     expected: &IUIAutomationTextRange,
     original: &str,
-) -> Result<(), Reason> {
+) -> Result<IUIAutomationTextRange, Reason> {
     let actual = selected(&field.pattern)?;
     field.writable(&actual)?;
     if !same_range(expected, &actual)
@@ -201,7 +257,7 @@ pub(super) fn confirm_selection(
     {
         return Err(Reason::StaleRequest);
     }
-    Ok(())
+    Ok(actual)
 }
 
 #[cfg(test)]

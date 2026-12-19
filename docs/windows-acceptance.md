@@ -1,4 +1,4 @@
-# Windows 11 physical keyboard check · v2.0.0 candidate
+# Windows 11 physical keyboard check
 
 Use disposable documents. The generic editor path can leave a selection or a
 partial word if a provider stops accepting input. Stop on the first lost,
@@ -7,11 +7,14 @@ repeated or misplaced character. Do not test with sensitive data.
 1. Keep the existing Russian pack and `secondary = "ru"`. Enable one Russian
    keyboard plus English US, English Canada with the US keyboard, United Kingdom
    and Canadian Multilingual Standard together. Quit the old tray agent.
-2. Extract the **test** ZIP. Run `run-check.cmd` as a regular user. It starts a
+2. With the **release** ZIP, start `typeclaw-windows.exe` and open a blank
+   Notepad document. Run all rows manually. Use the input menu for visible
+   layout names and mark indistinguishable handles unverified.
+   With the separate **test** ZIP, run `run-check.cmd` instead. It starts a
    temporary agent, displays the focused thread's keyboard handle (HKL) in a
    second console and opens a scratch Notepad tab. Leave both consoles visible.
    It leaves the installation, configuration, packs and startup shortcut alone.
-3. Use Win+Space to identify each starting HKL. **EN** below means that exact
+3. In the test build, use Win+Space to identify each starting HKL. **EN** below means that exact
    handle, even when two entries produce the same characters. **RU** means the
    Russian HKL. Follow the Notepad prompts first. The observer checks rows 1–3
    for every recognized English source. Record a missing source as a failure.
@@ -43,6 +46,8 @@ repeated or misplaced character. Do not test with sensitive data.
 | 18 | Alt+Tab away and back, Alt+F, Esc, Right Alt, Alt+click | Native shortcuts, no TypeClaw edits or layout switch |
 | 19 | Type G J X T V E continuously ten times in fresh fields | Exactly `почему` RU each time. Record any mixed, dropped or repeated characters. |
 | 20 | In rich text, type P O R T between bold and italic words separated by spaces, tap, then Ctrl+Z | `зщке` RU, neighbors and styles unchanged, one Undo restores `port` |
+| 21 | Type `port` 3, 8 and 12 times without spaces in separate fields, then tap twice | Exactly 3, 8 and 12 copies of `зщке` RU, then the full original EN. Check both ends and the caret. |
+| 22 | Type G J X T rapidly, immediately continue V E, then pause. Repeat with a click in field B during the pause | First run gives `почему` RU. On focus change, B stays untouched. |
 
 ## Physical results
 
@@ -57,6 +62,7 @@ Use [windows-fields.html](windows-fields.html) directly in each browser.
 | Chrome | Input A/B · textarea · contenteditable · formatted paragraph | Unverified for all four |
 | Edge | Input A/B · textarea · contenteditable · formatted paragraph | Unverified for all four |
 | Firefox | Input A/B · textarea · contenteditable · formatted paragraph | Unverified for all four |
+| Slack (Electron) | Empty self-DM composer, clear without sending | Unverified |
 | VS Code (Electron) | Untitled plain text **editor buffer** | Unverified |
 | VS Code | Find box | Unverified separately |
 | Each browser | Dummy password and read-only | Expected skip, unverified |

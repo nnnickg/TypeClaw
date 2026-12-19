@@ -114,6 +114,12 @@ typedef struct {
 extern "C" {
 #endif // __cplusplus
 
+uint32_t typeclaw_readback_timeout_ms(void);
+
+uint32_t typeclaw_correction_delay_ms(uint8_t manual, uint64_t interval_us);
+
+uint32_t typeclaw_readback_delay_ms(uint32_t attempt);
+
 const char *typeclaw_last_error_message(void);
 
 /**
@@ -143,6 +149,14 @@ uint64_t typeclaw_sources_bind(TcEngine *engine,
                                uint64_t active,
                                uint64_t english,
                                uint64_t secondary);
+
+/**
+ * Continue a pending native token only before the host has started editing.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_engine_resume_uncommitted_token(TcEngine *engine);
 
 /**
  * Convert a scalar from an edited word with the bound maps. Zero means unsafe.

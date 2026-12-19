@@ -207,6 +207,22 @@ mod tests {
                 .text,
             "поче"
         );
+        // If more keys arrive before selection, rescore the full burst.
+        let mut burst = Token::default();
+        for key in [G, J, X, T, V, E] {
+            burst.observe(1, 1, 0, stroke(key), 12);
+        }
+        let whole = Snapshot::new("gjxtve".into(), "");
+        let word = whole.word(12).ok_or("word")?;
+        assert_eq!(
+            burst
+                .plan(&mut engine, &pair, &word, false)
+                .ok_or("burst")?
+                .text,
+            "почему"
+        );
+        burst.observe(2, 1, 0, stroke(E), 12);
+        assert!(burst.plan(&mut engine, &pair, &word, false).is_none());
         token.switched(2);
         std::mem::swap(&mut pair.active, &mut pair.target);
         for action in [stroke(V), stroke(E), Action::Backspace] {

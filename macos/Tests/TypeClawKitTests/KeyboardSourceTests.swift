@@ -94,6 +94,24 @@ final class KeyboardSourceTests: XCTestCase {
             engine.clearSources()
             engine.addSource(id: 1, map: try native(name))
             engine.addSource(id: 2, map: russian)
+            XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+            for key: UInt8 in [6, 9, 23, 19, 21, 4] {
+                if try engine.observe(physicalKey: key) == .switchFutureLayout(.secondary) {
+                    let plan = try XCTUnwrap(engine.takePendingReplacement())
+                    if engine.tokenLength == 6 {
+                        XCTAssertEqual(plan.inverseText, "gjxtve")
+                        XCTAssertEqual(plan.text, "почему")
+                    } else {
+                        XCTAssertTrue(engine.resumeUncommittedToken())
+                        XCTAssertFalse(engine.resumeUncommittedToken())
+                    }
+                }
+            }
+            XCTAssertEqual(engine.tokenLength, 6)
+            XCTAssertEqual(try engine.currentLayout, .secondary)
+            XCTAssertEqual(engine.bindSource(context: 2, active: 1), 2)
+            XCTAssertFalse(engine.resumeUncommittedToken())
+            XCTAssertEqual(engine.tokenLength, 0)
             for (keys, original, output, manual): ([UInt8], String, String, Bool) in [
                 ([15,14,17,19], "port", "зщке", true),
                 ([6,9,23,19], "gjxt", "поче", false),

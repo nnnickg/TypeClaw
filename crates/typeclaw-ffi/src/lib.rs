@@ -20,6 +20,21 @@ use typeclaw_host_config::{
     HostSurfaceFactsView, ResolvedHostConfig,
 };
 
+#[unsafe(no_mangle)]
+pub extern "C" fn typeclaw_readback_timeout_ms() -> u32 {
+    typeclaw_core::edit::READBACK_TIMEOUT_MS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn typeclaw_correction_delay_ms(manual: u8, interval_us: u64) -> u32 {
+    typeclaw_core::edit::correction_delay_ms(manual != 0, interval_us)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn typeclaw_readback_delay_ms(attempt: u32) -> u32 {
+    typeclaw_core::edit::readback_delay_ms(attempt)
+}
+
 pub const TC_EVENT_LETTER: u8 = 0;
 pub const TC_EVENT_BACKSPACE: u8 = 1;
 pub const TC_EVENT_END_TOKEN: u8 = 2;
@@ -364,6 +379,25 @@ pub unsafe extern "C" fn typeclaw_sources_bind(
             e.engine.reset_layout(pair.active.layout);
         }
         pair.target.id
+    })
+}
+
+/// Continue a pending native token only before the host has started editing.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_resume_uncommitted_token(engine: *mut TcEngine) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        let Some((_, pair)) = &e.pair else { return 0 };
+        if !e.engine.resume_uncommitted_token(pair.active.layout) {
+            return 0;
+        }
+        e.clear_pending_replacement();
+        1
     })
 }
 

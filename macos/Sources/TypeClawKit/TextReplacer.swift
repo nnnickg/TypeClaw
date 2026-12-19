@@ -1,17 +1,31 @@
 import ApplicationServices
-import Carbon
 import Foundation
 import os
+import TypeClawFFI
 
 private let typeClawSyntheticEventMarker: Int64 = 0x5459464c4f57
 
 protocol TypeClawTextEventPosting: AnyObject {
-    func selectPreviousCharacters(_ count: Int) -> Bool
     func postUnicode(_ text: String) -> Bool
 }
 
+enum EditReadback {
+    case pending, confirmed, invalid
+}
+
+protocol VerifiedEditRange {
+    func requestSelection() -> Bool
+    func selectionState() -> EditReadback
+    func insertionState(_ text: String) -> EditReadback
+    var needsRestoration: Bool { get }
+    func restore(_ text: String) -> Bool
+    func restoredState(_ text: String) -> EditReadback
+}
+
+extension EditorCaret: VerifiedEditRange {}
+
 public final class TypeClawTextReplacer {
-    typealias Scheduler = (DispatchWorkItem) -> Void
+    typealias Scheduler = (Int, DispatchWorkItem) -> Void
 
     private let logger = Logger(
         subsystem: "io.github.nnnickg.typeclaw.agent",
@@ -29,7 +43,7 @@ public final class TypeClawTextReplacer {
     public convenience init() {
         self.init(
             poster: TypeClawCGTextEventPoster(),
-            scheduler: { DispatchQueue.main.async(execute: $0) }
+            scheduler: { delay, work in DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay), execute: work) }
         )
     }
 
@@ -50,58 +64,93 @@ public final class TypeClawTextReplacer {
 
     public func replaceLastToken(
         reason: String,
-        deleteCount: Int,
+        caret: EditorCaret,
         with text: String,
-        selectVerifiedRange: (() -> Bool)? = nil,
+        isStillValid: @escaping () -> Bool,
+        didAbandon: @escaping () -> Void,
+        didPost: @escaping () -> Void
+    ) {
+        replace(reason: reason, range: caret, with: text, isStillValid: isStillValid,
+                didAbandon: didAbandon, didPost: didPost)
+    }
+
+    func replace(
+        reason: String,
+        range: VerifiedEditRange,
+        with text: String,
         isStillValid: @escaping () -> Bool,
         didAbandon: @escaping () -> Void = {},
         didPost: @escaping () -> Void = {}
     ) {
-        guard deleteCount > 0, !text.isEmpty else {
-            return
-        }
-
         cancelPending(reason: "superseded")
         generation &+= 1
         let scheduledGeneration = generation
-        let requestedAt = ProcessInfo.processInfo.systemUptime
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self,
-                  self.generation == scheduledGeneration
-            else {
+        let started = ProcessInfo.processInfo.systemUptime
+        let deadline = started + Double(typeclaw_readback_timeout_ms()) / 1000
+        enum Step { case select, selected, inserted, restored }
+
+        func advance(_ step: Step, attempt: Int = 0) {
+            guard generation == scheduledGeneration else { return }
+            guard isStillValid(), ProcessInfo.processInfo.systemUptime < deadline else {
+                abandon(reason: "stale", didAbandon: didAbandon)
                 return
             }
-            guard isStillValid() else {
-                self.abandon(reason: "validationFailed", didAbandon: didAbandon)
+            let state: EditReadback
+            switch step {
+            case .select:
+                guard !text.isEmpty, range.requestSelection() else {
+                    abandon(reason: "selectionFailed", didAbandon: didAbandon)
+                    return
+                }
+                advance(.selected)
                 return
-            }
-            let workStarted = ProcessInfo.processInfo.systemUptime
-            guard self.measured("replacement.selectPrevious.\(reason)", {
-                selectVerifiedRange?() ?? self.poster.selectPreviousCharacters(deleteCount)
-            }) else {
-                self.abandon(reason: "selectionPostFailed", didAbandon: didAbandon)
-                return
-            }
-            guard isStillValid() else {
-                self.abandon(reason: "postValidationFailed", didAbandon: didAbandon)
-                return
-            }
-            guard self.measured("replacement.postUnicode.\(reason)", {
-                self.poster.postUnicode(text)
-            }) else {
-                self.abandon(reason: "unicodePostFailed", didAbandon: didAbandon)
-                return
+            case .selected: state = range.selectionState()
+            case .inserted: state = range.insertionState(text)
+            case .restored: state = range.restoredState(text)
             }
 
-            self.logPerformance(name: "replacement.work.\(reason)", started: workStarted)
-            self.logPerformance(name: "replacement.decisionToPost.\(reason)", started: requestedAt)
-            didPost()
-            if self.generation == scheduledGeneration {
-                self.pendingWorkItem = nil
+            switch state {
+            case .pending:
+                let delay = typeclaw_readback_delay_ms(UInt32(attempt))
+                guard delay > 0 else {
+                    abandon(reason: "readbackTimeout", didAbandon: didAbandon)
+                    return
+                }
+                enqueue(step, attempt + 1, delay: Int(delay))
+            case .invalid:
+                abandon(reason: "unverifiedRange", didAbandon: didAbandon)
+            case .confirmed:
+                guard generation == scheduledGeneration, isStillValid(), ProcessInfo.processInfo.systemUptime < deadline else {
+                    abandon(reason: "focusChanged", didAbandon: didAbandon)
+                    return
+                }
+                switch step {
+                case .selected:
+                    guard measured("replacement.postUnicode.\(reason)", { poster.postUnicode(text) }) else {
+                        abandon(reason: "unicodePostFailed", didAbandon: didAbandon)
+                        return
+                    }
+                    enqueue(.inserted, 0, delay: 2)
+                case .inserted where range.needsRestoration:
+                    guard range.restore(text) else {
+                        abandon(reason: "restoreFailed", didAbandon: didAbandon)
+                        return
+                    }
+                    advance(.restored)
+                case .inserted, .restored:
+                    pendingWorkItem = nil
+                    logPerformance(name: "replacement.confirmed.\(reason)", started: started)
+                    didPost()
+                case .select: break
+                }
             }
         }
-        pendingWorkItem = workItem
-        scheduler(workItem)
+        func enqueue(_ step: Step, _ attempt: Int, delay: Int) {
+            let item = DispatchWorkItem { advance(step, attempt: attempt) }
+            pendingWorkItem = item
+            scheduler(delay, item)
+        }
+        enqueue(.select, 0, delay: 0)
     }
 
     private func abandon(reason: String, didAbandon: () -> Void) {
@@ -131,24 +180,6 @@ final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
 
     init() {}
 
-    func selectPreviousCharacters(_ count: Int) -> Bool {
-        for _ in 0..<count {
-            guard postKey(
-                virtualKey: CGKeyCode(kVK_LeftArrow),
-                keyDown: true,
-                flags: .maskShift
-            ),
-            postKey(
-                virtualKey: CGKeyCode(kVK_LeftArrow),
-                keyDown: false,
-                flags: .maskShift
-            ) else {
-                return false
-            }
-        }
-        return true
-    }
-
     func postUnicode(_ text: String) -> Bool {
         let units = Array(text.utf16)
         guard !units.isEmpty,
@@ -177,24 +208,6 @@ final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
         }
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
-        return true
-    }
-
-    private func postKey(
-        virtualKey: CGKeyCode,
-        keyDown: Bool,
-        flags: CGEventFlags = []
-    ) -> Bool {
-        guard let event = CGEvent(
-            keyboardEventSource: source,
-            virtualKey: virtualKey,
-            keyDown: keyDown
-        ) else {
-            return false
-        }
-        event.flags = flags
-        event.setIntegerValueField(.eventSourceUserData, value: typeClawSyntheticEventMarker)
-        event.post(tap: .cghidEventTap)
         return true
     }
 }

@@ -13,6 +13,12 @@ Assumptions:
 - The tested app is not listed in `apps.disable_bundle_ids` or
   `apps.disable_auto_bundle_ids`, except for explicit policy checks.
 
+For the Russian pack, run the [same keyboard scenarios](windows-acceptance.md)
+in each applicable field below. Use Option for Left Alt, Command+Z for
+Ctrl+Z and Fn+Delete for Forward Delete on a compact keyboard. Use the
+[Mac source and punctuation fixtures](layouts.md) for your installed maps.
+After a round trip, check the exact input source in the input menu.
+
 Core cases for every normal text field:
 
 | Input | Expected visible text | Purpose |
@@ -43,8 +49,8 @@ Expected host behavior:
   inline ownership UI, no overlay.
 - When Rust returns `SwitchFutureLayout`, TypeClaw replaces the current token
   once and changes the real macOS keyboard source for future keys.
-- Token replacement is posted as synthetic selection plus synthetic Unicode
-  events. If focus changes between decision and post, TypeClaw must cancel the
+- TypeClaw requests an Accessibility selection, checks the range and posts
+  Unicode once. If focus changes between decision and post, TypeClaw must cancel the
   replacement. If focus changes after selection but before Unicode insertion,
   the selected text can remain selected and the token may be left unchanged.
   Treat any wrong-field replacement or wrong-field selection as a release

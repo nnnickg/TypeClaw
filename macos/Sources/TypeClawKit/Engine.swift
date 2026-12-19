@@ -152,6 +152,10 @@ public final class TypeClawEngine {
         return config
     }
 
+    public func resumeUncommittedToken() -> Bool {
+        typeclaw_engine_resume_uncommitted_token(raw) != 0
+    }
+
     public func resetToken() {
         typeclaw_engine_reset_token(raw)
     }

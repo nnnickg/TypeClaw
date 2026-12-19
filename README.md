@@ -23,26 +23,64 @@
 
 ## Getting started
 
-Install both keyboard layouts in your OS. TypeClaw includes **English and Ukrainian**
-and supports one secondary language at a time. You can add another language
-with a [local pack](docs/pack-spec.md).
+Enable **English** and **Ukrainian** in your keyboard settings. Both are built in.
+For Russian or another secondary language, [install a local pack](#configuration)
+and enable the corresponding keyboard instead.
 
-| Platform | Setup | Manual switch |
-| --- | --- | --- |
-| **macOS** | Unzip, move `TypeClaw.app` to Applications and open it. Allow Accessibility and Input Monitoring. | Tap <kbd>Option</kbd> |
-| **Windows 11 x64** | Extract the ZIP and run `typeclaw-windows.exe`. For launch at sign-in, use `install-user.cmd`. | Tap <kbd>Left Alt</kbd> |
+TypeClaw runs in the background. With Ukrainian active, type `руддщ` and pause.
+When TypeClaw recognizes `hello`, it replaces the word and switches to English.
 
-TypeClaw runs in the background. Try typing `руддщ` with Ukrainian active.
-When TypeClaw recognizes the word, it changes it to `hello` and switches to
-English for the next key. To switch manually, tap the key above on its own.
-After a space, the tap changes only the layout.
+**To switch manually**, tap <kbd>Option</kbd> on macOS or <kbd>Left Alt</kbd>
+on Windows by itself. The shortcut converts the current word, even after a
+deletion. Tap again to switch back. After a space, only the layout changes.
+[How TypeClaw remembers your keyboard](docs/layouts.md)
 
-**macOS** uses an ad-hoc signature. The app is not notarized, so macOS may
-require approval on first launch. See the [macOS troubleshooting guide](docs/operator-runbook.md).
+### macOS
 
-**Windows** uses native Edit and RichEdit controls where available. The
-[Windows test build](docs/windows-acceptance.md) also probes accessible text
-ranges in other editors. Physical checks are pending. The executable is unsigned. See [Windows setup and limitations](docs/windows.md).
+1. Unzip the download. Move `TypeClaw.app` to `/Applications` or
+   `~/Applications` and open it from there.
+2. Allow **Accessibility** and **Input Monitoring** when prompted.
+   Check both permissions under **System Settings → Privacy & Security**.
+3. Quit and reopen TypeClaw after granting access. [Permission help](docs/operator-runbook.md#permissions)
+
+**If macOS blocks the first launch**, try [Open Anyway](https://support.apple.com/en-us/102445)
+under **Privacy & Security** after opening the app once. TypeClaw is ad-hoc
+signed and has no Apple notarization.
+
+If the download is still quarantined, compare the ZIP's SHA-256 with the
+[release checksum](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-macos-universal.zip.sha256).
+
+```sh
+shasum -a 256 "$HOME/Downloads/TypeClaw-macos-universal.zip"
+```
+
+Only if the hash matches and you trust this copy, remove the quarantine
+attribute from that app alone. For a system-wide install, use
+`app="/Applications/TypeClaw.app"` on the first line.
+
+```sh
+app="$HOME/Applications/TypeClaw.app"
+xattr -d com.apple.quarantine "$app"
+open "$app"
+```
+
+### Windows 11
+
+Extract the ZIP. Run **one** of these as your regular user.
+
+- **Start at sign-in** — run `install-user.cmd`. It keeps your existing configuration.
+- **Portable** — run `typeclaw-windows.exe` from the extracted folder.
+
+The app is unsigned. Check the [release checksum](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-Windows11-x64.zip.sha256)
+before running it. Right-click the tray icon to quit.
+[Windows setup and removal](docs/windows.md)
+
+### Editor support
+
+TypeClaw checks the focused field, word and caret before editing. Support
+depends on the text ranges the editor exposes. Undo grouping varies by editor.
+See the [macOS field checks](docs/host-test-matrix.md) and
+[Windows field checks](docs/windows-acceptance.md) for coverage and limitations.
 
 ## Privacy
 
@@ -53,9 +91,17 @@ and [Windows text access](docs/windows.md#limits-and-privacy).
 
 ## Configuration
 
-Edit `~/.config/typeclaw/config.toml` on macOS or
-`%USERPROFILE%\.config\typeclaw\config.toml` on Windows, then restart TypeClaw.
-Use bundle IDs on macOS and lowercase executable names on Windows.
+| Platform | Config file | Local packs |
+| --- | --- | --- |
+| macOS | `~/.config/typeclaw/config.toml` | `~/Library/Application Support/TypeClaw/packs/` |
+| Windows | `%USERPROFILE%\.config\typeclaw\config.toml` | `%USERPROFILE%\.local\share\typeclaw\packs\` |
+
+**For Russian**, install the [language pack](docs/pack-spec.md) in the `ru`
+subfolder of the packs directory. Change `secondary = "uk"` to `secondary = "ru"`
+under `[language]` and restart TypeClaw. One secondary language can be active at a time.
+
+Create the config file if needed. Both apps use the same TOML settings for
+languages and exclusions. Use bundle IDs on macOS and lowercase executable names on Windows.
 
 ```toml
 [language]

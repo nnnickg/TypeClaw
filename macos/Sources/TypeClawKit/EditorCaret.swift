@@ -5,6 +5,7 @@ import Foundation
 /// Validate a bounded range, never fetch the field's full value.
 public struct EditorCaret {
     public let element: AXUIElement
+    private let original: String
     private let end: Int
     private let position: Int
 
@@ -62,6 +63,7 @@ public struct EditorCaret {
     public init?(_ element: AXUIElement, expecting text: String, trailing: Int = 0) {
         guard let range = Self.selection(element), range.length == 0 else { return nil }
         self.element = element
+        original = text
         guard (0...text.utf16.count).contains(trailing) else { return nil }
         position = range.location
         end = position + trailing
@@ -94,16 +96,32 @@ public struct EditorCaret {
         return text.isEmpty || Self.string(element, start, length)?.utf16.elementsEqual(text.utf16) == true
     }
 
-    public func select(_ text: String) -> Bool {
-        guard !text.isEmpty, matches(text) else { return false }
-        let start = end - text.utf16.count
-        return setSelection(start, text.utf16.count) && matches(text, location: start, selected: true)
+    func requestSelection() -> Bool {
+        let length = original.utf16.count
+        return length > 0 && matches(original) && setSelection(end - length, length)
     }
 
-    public func confirmReplacement(_ text: String) -> Bool {
-        guard matches(text, location: end) else { return false }
-        if position == end { return true }
-        return setSelection(position, 0) && matches(text)
+    // A successful setter only acknowledges the request. Chromium may
+    // continue to report the exact previous state for several milliseconds.
+    func selectionState() -> EditReadback {
+        if matches(original) { return .pending }
+        return matches(original, location: end - original.utf16.count, selected: true) ? .confirmed : .invalid
+    }
+
+    func insertionState(_ text: String) -> EditReadback {
+        if matches(original, location: end - original.utf16.count, selected: true) { return .pending }
+        return matches(text, location: end) ? .confirmed : .invalid
+    }
+
+    var needsRestoration: Bool { position != end }
+
+    func restore(_ text: String) -> Bool {
+        matches(text, location: end) && setSelection(position, 0)
+    }
+
+    func restoredState(_ text: String) -> EditReadback {
+        if matches(text, location: end) { return .pending }
+        return matches(text) ? .confirmed : .invalid
     }
 
     private func setSelection(_ location: Int, _ length: Int) -> Bool {

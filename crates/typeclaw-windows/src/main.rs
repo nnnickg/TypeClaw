@@ -13,6 +13,8 @@ mod host;
 #[cfg(windows)]
 mod layouts;
 #[cfg(any(windows, test))]
+mod readback;
+#[cfg(any(windows, test))]
 mod timing;
 #[cfg(any(windows, test))]
 mod word;

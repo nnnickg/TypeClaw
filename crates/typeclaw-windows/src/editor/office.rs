@@ -57,20 +57,20 @@ impl Window {
         old: &str,
         new: &str,
         current: impl FnOnce() -> Result<(), Reason>,
+        validate: impl Fn() -> Result<(), Reason>,
     ) -> Result<(), Reason> {
         self.writable()?;
         let selection = object(&self.0, w!("Selection"))?;
         let range = object(&selection, w!("Range"))?;
-        let matches = |expected: &str| -> Result<bool, Reason> {
+        let contents = || -> Result<String, Reason> {
             let text = get(&range, w!("Text"))?;
             let value = unsafe { &text.Anonymous.Anonymous };
-            Ok(value.vt == VT_BSTR
-                && unsafe { &value.Anonymous.bstrVal }
-                    .iter()
-                    .copied()
-                    .eq(expected.encode_utf16()))
+            if value.vt != VT_BSTR {
+                return Err(Reason::NoRange);
+            }
+            String::from_utf16(unsafe { &value.Anonymous.bstrVal }).map_err(|_| Reason::NoRange)
         };
-        if !matches(old)? {
+        if contents()? != old {
             return Err(Reason::StaleRequest);
         }
         let id = member(&range, w!("Text"))?;
@@ -97,11 +97,18 @@ impl Window {
                 )
                 .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
         }
-        if matches(new)? {
-            Ok(())
-        } else {
-            Err(Reason::EditFailed(0))
-        }
+        crate::readback::wait(
+            Reason::EditFailed(0),
+            || {
+                validate()?;
+                match contents()?.as_str() {
+                    value if value == new => Ok(Some(())),
+                    value if value == old => Ok(None),
+                    _ => Err(Reason::EditFailed(0)),
+                }
+            },
+            std::thread::sleep,
+        )
     }
 }
 

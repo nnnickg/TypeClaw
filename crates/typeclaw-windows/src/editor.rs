@@ -163,12 +163,14 @@ fn replace(
 pub struct Session {
     fields: field::Contexts,
     token: Token,
+    last_key: Option<(u64, usize, std::time::Instant)>,
     armed: Option<(u64, u64, range::Position)>,
 }
 
 impl Session {
     pub fn reset(&mut self) {
         self.token = Token::default();
+        self.last_key = None;
         self.armed = None;
     }
 
@@ -179,9 +181,10 @@ impl Session {
         config: &ResolvedHostConfig,
         layouts: &mut Layouts,
         engine: &mut Engine,
+        wait: impl FnOnce(u32) -> Result<(), Reason>,
     ) -> Result<bool, Reason> {
         let hwnd = request.same_context()?;
-        let field = Field::discover(ui, hwnd, request.hkl, config)?;
+        let field = Field::discover(ui, hwnd, request, config)?;
         let id = self.fields.id(ui, &field);
         request.same_context()?;
         self.token.observe(
@@ -192,10 +195,16 @@ impl Session {
             config.engine.max_token_len,
         );
         let pressed = self.armed.take();
-        if matches!(request.action, Action::Backspace | Action::Delete) {
-            return Ok(false);
-        }
-        if !field.automatic && matches!(request.action, Action::Letter(_)) {
+        let interval_us = self
+            .last_key
+            .replace((id, request.hkl, request.created))
+            .filter(|&(previous, layout, _)| previous == id && layout == request.hkl)
+            .map_or(u64::MAX, |(_, _, at)| {
+                request.created.saturating_duration_since(at).as_micros() as u64
+            });
+        if request.action == Action::Delete
+            || (!field.automatic && matches!(request.action, Action::Letter(_) | Action::Backspace))
+        {
             return Ok(false);
         }
         request.current()?;
@@ -225,9 +234,12 @@ impl Session {
             request.arm();
             return Ok(false);
         }
-        request.wait_for_input()?;
-        let before = edit.capture()?;
         let manual = request.action == Action::Manual;
+        wait(typeclaw_core::edit::correction_delay_ms(
+            manual,
+            interval_us,
+        ))?;
+        let before = edit.capture()?;
         if manual {
             let (previous, sequence, position) = pressed.ok_or(Reason::FocusChanged)?;
             if previous != id || sequence + 1 != request.generation || !before.matches(&position) {

@@ -180,6 +180,16 @@ impl Engine {
         self.token_start_layout = self.layout;
     }
 
+    /// More input arrived before the host started the edit. Keep scoring the
+    /// same token on its original map until the editor actually changes.
+    pub fn resume_uncommitted_token(&mut self, active: Layout) -> bool {
+        if self.token.is_empty() || self.token_start_layout != active || self.layout == active {
+            return false;
+        }
+        self.layout = active;
+        true
+    }
+
     pub fn reset_layout(&mut self, layout: Layout) {
         self.layout = layout;
         self.token.clear();

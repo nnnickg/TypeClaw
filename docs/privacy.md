@@ -10,7 +10,14 @@ What TypeClaw reads:
 - Physical keyboard events from the macOS event tap.
 - The focused app bundle id and a small set of Accessibility fields used to
   avoid secure inputs and terminal-like surfaces.
+- The caret, target word and adjacent boundaries for a correction. After a
+  deletion, an Option tap can examine up to the configured token limit plus
+  one character on each side of the caret.
 - Local config and local language-pack files.
+
+For apps that expose [Electron's accessibility switch](https://www.electronjs.org/docs/latest/tutorial/accessibility),
+TypeClaw requests the editor's accessibility tree when attaching its focus
+observer. This uses the existing macOS Accessibility permission.
 
 What TypeClaw stores:
 

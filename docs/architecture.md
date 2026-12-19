@@ -1,6 +1,26 @@
 # Architecture
 
-## High-Level Shape
+## Shared editor contract
+
+Both hosts use the [Rust timing rules](../crates/typeclaw-core/src/edit.rs).
+A manual request or ordinary typing waits 15 ms. Automatic requests wait
+80 ms when keys are less than 60 ms apart. If another letter arrives before
+selection, both hosts rescore the complete token on the original source.
+The Mac resumes the pending token. Windows retains the ordered physical strokes
+and checks them against the current field.
+
+An edit requires the same focused field, source, caret and word. Request
+selection once, confirm it, write once per operation, verify the result and
+restore a mid-word caret before requesting the destination layout. A delayed
+provider permits bounded reads of the exact previous state. Unexpected text,
+focus changes or stale input stop the transaction. Never repeat a write.
+
+macOS uses Accessibility and Unicode events. Windows uses UI Automation,
+native Edit messages, Word ranges or individually verified Unicode characters.
+The [Windows adapter](windows.md#limits-and-privacy) cannot guarantee an
+atomic replacement across multiple character messages.
+
+## macOS event flow
 
 ```text
 keyDown
@@ -128,9 +148,16 @@ and exits non-zero rather than running as a disabled accessory process.
 7. Rust updates token candidates, scoring cache, current layout, captures a
    pending replacement snapshot for switch actions, and returns an
    `ObservationAction`.
-8. On `SwitchFutureLayout`, Swift consumes the pending replacement snapshot,
-   schedules one token replacement, and schedules `TISSelectInputSource` for the
-   configured real keyboard source.
+8. Swift schedules an automatic correction after 15 ms, or 80 ms when the
+   preceding keys were less than 60 ms apart. A new key before the editor
+   transaction starts can resume the same token on its original layout.
+9. Swift verifies the focused field, whole word and insertion point. It
+   requests selection once, waits for the matching range and posts Unicode
+   once. Some editors acknowledge selection before exposing the new range.
+   Only reads may repeat while the exact prior state remains visible.
+10. The agent checks the inserted text and restores a mid-word caret before
+    selecting the destination input source. A focus change, unexpected range
+    or timeout cancels the remaining steps.
 
 Standalone Option is the exception: Swift treats the modifier-only press/release
 as a TypeClaw command, calls `force_switch_layout()`, consumes the replacement

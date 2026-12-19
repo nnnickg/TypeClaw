@@ -1,6 +1,13 @@
 # Release Verification
 
-These checks verify the optimized Rust artifacts, not debug builds.
+Use optimized builds from the same commit for both hosts. For every change to
+correction behavior, add a shared regression where possible and run matching
+cases on [macOS](host-test-matrix.md) and [Windows](windows-acceptance.md).
+Use the same pack, equivalent physical keys and the native shortcut. Check
+fast typing, exact source restoration, edits after deletion, caret position,
+Undo and focus changes. Record physical results separately from automated
+probes. Keep any unverified field explicit and resolve behavior gaps before
+claiming support on both platforms.
 
 ## Version Contract
 
@@ -296,6 +303,7 @@ nm -gU target/release/libtypeclaw_ffi.dylib
 Expected exported symbols:
 
 ```text
+_typeclaw_correction_delay_ms
 _typeclaw_engine_current_layout
 _typeclaw_engine_copy_pending_replacement_inverse_utf8
 _typeclaw_engine_default_config
@@ -314,6 +322,7 @@ _typeclaw_engine_pending_replacement_inverse_utf8_len
 _typeclaw_engine_pending_replacement_utf8_len
 _typeclaw_engine_reset_layout
 _typeclaw_engine_reset_token
+_typeclaw_engine_resume_uncommitted_token
 _typeclaw_engine_set_host_context
 _typeclaw_engine_take_pending_replacement_utf8
 _typeclaw_engine_token_len
@@ -335,6 +344,8 @@ _typeclaw_host_config_pack_directory
 _typeclaw_host_config_resolve_input_policy
 _typeclaw_host_config_secondary_language
 _typeclaw_host_config_source_path
+_typeclaw_readback_delay_ms
+_typeclaw_readback_timeout_ms
 ```
 
 ## Standalone Dylib Caveat

@@ -9,9 +9,9 @@ final class TextReplacerTests: XCTestCase {
         var didAbandon = false
         let replacer = immediateReplacer(poster: poster)
 
-        replacer.replaceLastToken(
+        replacer.replace(
             reason: "test",
-            deleteCount: 4,
+            range: poster,
             with: "тест",
             isStillValid: {
                 validationCount += 1
@@ -21,8 +21,8 @@ final class TextReplacerTests: XCTestCase {
             didPost: { didPost = true }
         )
 
-        XCTAssertEqual(validationCount, 2)
-        XCTAssertEqual(poster.selectedCounts, [4])
+        XCTAssertEqual(validationCount, 5)
+        XCTAssertEqual(poster.selections, 1)
         XCTAssertEqual(poster.postedText, ["тест"])
         XCTAssertTrue(didPost)
         XCTAssertFalse(didAbandon)
@@ -35,9 +35,9 @@ final class TextReplacerTests: XCTestCase {
         var didAbandon = false
         let replacer = immediateReplacer(poster: poster)
 
-        replacer.replaceLastToken(
+        replacer.replace(
             reason: "test",
-            deleteCount: 4,
+            range: poster,
             with: "тест",
             isStillValid: {
                 validationCount += 1
@@ -47,7 +47,7 @@ final class TextReplacerTests: XCTestCase {
             didPost: { didPost = true }
         )
 
-        XCTAssertEqual(poster.selectedCounts, [4])
+        XCTAssertEqual(poster.selections, 1)
         XCTAssertTrue(poster.postedText.isEmpty)
         XCTAssertFalse(didPost)
         XCTAssertTrue(didAbandon)
@@ -60,9 +60,9 @@ final class TextReplacerTests: XCTestCase {
         var didAbandon = false
         let replacer = immediateReplacer(poster: poster)
 
-        replacer.replaceLastToken(
+        replacer.replace(
             reason: "test",
-            deleteCount: 4,
+            range: poster,
             with: "тест",
             isStillValid: { true },
             didAbandon: { didAbandon = true },
@@ -79,9 +79,9 @@ final class TextReplacerTests: XCTestCase {
         var didAbandon = false
         let replacer = immediateReplacer(poster: poster)
 
-        replacer.replaceLastToken(
+        replacer.replace(
             reason: "test",
-            deleteCount: 4,
+            range: poster,
             with: "тест",
             isStillValid: { true },
             didAbandon: { didAbandon = true }
@@ -96,35 +96,116 @@ final class TextReplacerTests: XCTestCase {
         var scheduled: DispatchWorkItem?
         let replacer = TypeClawTextReplacer(
             poster: poster,
-            scheduler: { scheduled = $0 }
+            scheduler: { _, item in scheduled = item }
         )
 
-        replacer.replaceLastToken(
+        replacer.replace(
             reason: "test",
-            deleteCount: 4,
+            range: poster,
             with: "тест",
             isStillValid: { true }
         )
         replacer.cancelPending(reason: "newInput")
         scheduled?.perform()
 
-        XCTAssertTrue(poster.selectedCounts.isEmpty)
+        XCTAssertTrue(poster.selections == 0)
         XCTAssertTrue(poster.postedText.isEmpty)
     }
 
+    func testDelayedEditorAcknowledgmentsNeverRepeatWrites() {
+        let editor = EventPoster()
+        editor.selectionReads = [.pending, .pending, .confirmed]
+        editor.insertionReads = [.pending, .confirmed]
+        editor.needsRestoration = true
+        editor.restorationReads = [.pending, .confirmed]
+        var queue: [DispatchWorkItem] = []
+        var switches = 0
+        let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
+        replacer.replace(reason: "test", range: editor, with: "зщке",
+                         isStillValid: { true }, didPost: { switches += 1 })
+        while !queue.isEmpty {
+            XCTAssertEqual(switches, 0)
+            queue.removeFirst().perform()
+            if !editor.selectionReads.isEmpty { XCTAssertTrue(editor.postedText.isEmpty) }
+        }
+        XCTAssertEqual(editor.selections, 1)
+        XCTAssertEqual(editor.postedText, ["зщке"])
+        XCTAssertEqual(editor.restores, 1)
+        XCTAssertTrue(editor.restorationReads.isEmpty)
+        XCTAssertEqual(switches, 1)
+    }
+
+    func testChangedOrUnconfirmedSelectionNeverPosts() {
+        for reads in [[EditReadback.pending, .invalid], Array(repeating: .pending, count: 12)] {
+            let editor = EventPoster()
+            editor.selectionReads = reads
+            var failed = false
+            immediateReplacer(poster: editor).replace(
+                reason: "test", range: editor, with: "зщке", isStillValid: { true },
+                didAbandon: { failed = true }, didPost: { XCTFail("switched") })
+            XCTAssertTrue(failed)
+            XCTAssertEqual(editor.selections, 1)
+            XCTAssertTrue(editor.postedText.isEmpty)
+        }
+    }
+
+    func testPartialInsertionAndCaretMismatchNeverSwitch() {
+        for badInsertion in [true, false] {
+            let editor = EventPoster()
+            editor.insertionReads = [.pending, badInsertion ? .invalid : .confirmed]
+            editor.needsRestoration = true
+            editor.restorationReads = [.invalid]
+            var failed = false
+            immediateReplacer(poster: editor).replace(
+                reason: "test", range: editor, with: "зщке", isStillValid: { true },
+                didAbandon: { failed = true }, didPost: { XCTFail("switched") })
+            XCTAssertTrue(failed)
+            XCTAssertEqual(editor.postedText, ["зщке"])
+            XCTAssertEqual(editor.restores, badInsertion ? 0 : 1)
+        }
+    }
+
+    func testNewInputCancelsDelayedSelectionOrInsertion() {
+        for pendingSelection in [true, false] {
+            let editor = EventPoster()
+            if pendingSelection { editor.selectionReads = [.pending, .confirmed] }
+            var queue: [DispatchWorkItem] = []
+            let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
+            replacer.replace(reason: "test", range: editor, with: "зщке", isStillValid: { true },
+                             didPost: { XCTFail("stale switch") })
+            queue.removeFirst().perform()
+            replacer.cancelPending(reason: "newInput")
+            while !queue.isEmpty { queue.removeFirst().perform() }
+            XCTAssertEqual(editor.postedText.count, pendingSelection ? 0 : 1)
+        }
+    }
+
     private func immediateReplacer(poster: EventPoster) -> TypeClawTextReplacer {
-        TypeClawTextReplacer(poster: poster, scheduler: { $0.perform() })
+        TypeClawTextReplacer(poster: poster, scheduler: { _, item in item.perform() })
     }
 }
 
-private final class EventPoster: TypeClawTextEventPosting {
+private final class EventPoster: TypeClawTextEventPosting, VerifiedEditRange {
     var selectionResult = true
     var unicodeResult = true
-    var selectedCounts: [Int] = []
+    var selections = 0
+    var restores = 0
+    var selectionReads: [EditReadback] = [.confirmed]
+    var insertionReads: [EditReadback] = [.confirmed]
+    var restorationReads: [EditReadback] = [.confirmed]
+    var needsRestoration = false
     var postedText: [String] = []
 
-    func selectPreviousCharacters(_ count: Int) -> Bool {
-        selectedCounts.append(count)
+    func selectionState() -> EditReadback { selectionReads.removeFirst() }
+    func insertionState(_ text: String) -> EditReadback { insertionReads.removeFirst() }
+    func restoredState(_ text: String) -> EditReadback { restorationReads.removeFirst() }
+    func restore(_ text: String) -> Bool {
+        restores += 1
+        return true
+    }
+
+    func requestSelection() -> Bool {
+        selections += 1
         return selectionResult
     }
 

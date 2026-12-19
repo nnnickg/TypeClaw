@@ -77,9 +77,26 @@ impl Request {
         Ok(hwnd)
     }
 
-    pub fn wait_for_input(&self) -> Result<(), Reason> {
-        // Allow the original key to reach the editor and manual modifiers to lift.
-        thread::sleep(Duration::from_millis(35).saturating_sub(self.created.elapsed()));
+    fn wait_for_input(
+        &self,
+        delay_ms: u32,
+        rx: &mpsc::Receiver<Request>,
+        next: &mut Option<Request>,
+    ) -> Result<(), Reason> {
+        // A new letter or Alt-down interrupts the delay. Keep it for the
+        // next iteration so the worker observes every stroke in order.
+        let remaining =
+            Duration::from_millis(delay_ms.into()).saturating_sub(self.created.elapsed());
+        if !remaining.is_zero() {
+            match rx.recv_timeout(remaining) {
+                Ok(newer) => {
+                    *next = Some(newer);
+                    return Err(Reason::StaleRequest);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Reason::StaleRequest),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
         loop {
             self.current()?;
             if !shortcut() && !held(&[VK_SHIFT]) {
@@ -88,6 +105,29 @@ impl Request {
             thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[test]
+fn alt_down_preempts_a_pending_burst_without_losing_the_request() -> Result<(), &'static str> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let request = |action, generation| Request {
+        boundary: 0,
+        hkl: 0,
+        generation,
+        focus: 0,
+        created: Instant::now(),
+        action,
+    };
+    let previous = request(Action::Backspace, 1);
+    tx.send(request(Action::Arm, 2)).map_err(|_| "queue")?;
+    let mut next = None;
+    assert_eq!(
+        previous.wait_for_input(500, &rx, &mut next),
+        Err(Reason::StaleRequest)
+    );
+    let next = next.ok_or("lost Alt-down")?;
+    assert_eq!((next.action, next.generation), (Action::Arm, 2));
+    Ok(())
 }
 
 pub(crate) fn focus() -> Option<HWND> {
@@ -295,8 +335,11 @@ fn worker(
     };
     ready.send(Ok(())).map_err(|e| e.to_string())?;
     let mut session = editor::Session::default();
-    for request in rx {
-        let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine);
+    let mut next = None;
+    while let Some(request) = next.take().or_else(|| rx.recv().ok()) {
+        let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine, |delay| {
+            request.wait_for_input(delay, &rx, &mut next)
+        });
         if let Some(t) = METRICS.get() {
             match result {
                 Ok(true) => t.corrected.elapsed(request.created),

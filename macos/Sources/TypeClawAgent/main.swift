@@ -143,6 +143,7 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityDegradedPID: pid_t = 0
     private var accessibilityDegradedUntil: TimeInterval = 0
     private var accessibilityTrustLogged = false
+    private var previousKeyTime: TimeInterval = 0
     private var editedWord = false
     private var allowEmptySwitch = true
     private var pendingOptionManualSwitch = false
@@ -349,9 +350,17 @@ private final class TypeClawAgent: NSObject {
     private func processKey(_ event: CGEvent) {
         let processStarted = ProcessInfo.processInfo.systemUptime
         defer {
+            previousKeyTime = processStarted
             logPerformance(name: "processKey", started: processStarted, thresholdMs: slowProcessThresholdMs)
         }
 
+        // Only coalesce while the plan is still queued. Once a range was
+        // selected, its contents may already have changed.
+        if pendingInputSourceSelectionWorkItem != nil, engineSwitchAwaitingSelection,
+           inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
+            engineSwitchAwaitingSelection = false
+            cancelPendingInputSourceSelection(reason: "continuedTyping")
+        }
         cancelPendingReplacement(reason: "keyDown")
         cancelPendingManualSwitch()
 
@@ -409,7 +418,7 @@ private final class TypeClawAgent: NSObject {
 
             if shouldBypassNonTextKey(keyCode: keyCode) {
                 observeHostBypass(engine: engine, modifiers: modifiers)
-                handlePotentialFocusChange(reason: "navigationKey")
+                handlePotentialFocusChange(reason: "navigationKey", immediate: true)
                 return
             }
 
@@ -613,7 +622,11 @@ private final class TypeClawAgent: NSObject {
             )
         }
         pendingInputSourceSelectionWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015, execute: workItem)
+        // Avoid selecting a prefix during a burst. Leave normal typing and
+        // manual taps on the original short delay.
+        let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
+        let delay = typeclaw_correction_delay_ms(source == "manual" ? 1 : 0, UInt64(gap * 1_000_000))
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: workItem)
     }
 
     private func completeInputSourceSelection(
@@ -659,16 +672,15 @@ private final class TypeClawAgent: NSObject {
             return
         }
         guard focus == plan.focus, let original = plan.inverseText, !original.isEmpty,
-              original.utf16.count == plan.text.utf16.count,
+              original.utf16.count == plan.deleteCount, plan.deleteCount == plan.text.utf16.count,
               let caret = EditorCaret(field, expecting: original, trailing: trailing) else {
             abandonPendingLayoutSwitch(reason: "caretMismatch")
             return
         }
         textReplacer.replaceLastToken(
             reason: source,
-            deleteCount: plan.deleteCount,
+            caret: caret,
             with: plan.text,
-            selectVerifiedRange: { caret.select(original) },
             isStillValid: { [weak self] in
                 guard let self else { return false }
                 return capturedReplacementGeneration == self.replacementGeneration
@@ -678,16 +690,9 @@ private final class TypeClawAgent: NSObject {
                 self?.abandonPendingLayoutSwitch(reason: "replacementValidationFailed")
             },
             didPost: { [weak self] in
-                // Event posting is asynchronous. Never retry the write.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                    guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
-                    guard self.replacementFocusIsStillValid(focus), caret.confirmReplacement(plan.text) else {
-                        self.abandonPendingLayoutSwitch(reason: "postGuardFailed")
-                        return
-                    }
-                    if self.selectFutureLayout() {
-                        self.updateManualReplacementToggle(from: plan, targetLayout: layout)
-                    }
+                guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
+                if self.selectFutureLayout() {
+                    self.updateManualReplacementToggle(from: plan, targetLayout: layout)
                 }
             }
         )
@@ -820,7 +825,7 @@ private final class TypeClawAgent: NSObject {
         syncLayoutWithCurrentInputSource()
     }
 
-    private func handlePotentialFocusChange(reason: String) {
+    private func handlePotentialFocusChange(reason: String, immediate: Bool = false) {
         editedWord = false
         allowEmptySwitch = true
         resetPendingManualSwitch()
@@ -830,7 +835,7 @@ private final class TypeClawAgent: NSObject {
             return
         }
         invalidateHostContext(reason: reason)
-        requestAccessibilityRefresh(reason: reason, force: false)
+        requestAccessibilityRefresh(reason: reason, force: immediate)
     }
 
     private func registerInputSourceChangedObserver() {
@@ -1125,6 +1130,16 @@ private final class TypeClawAgent: NSObject {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
+        // Electron can hide its web editor tree until an accessibility client
+        // requests it. Only opt in on hosts that advertise this capability.
+        let manual = "AXManualAccessibility" as CFString
+        var enabled: CFTypeRef?
+        var writable: DarwinBoolean = false
+        if AXUIElementCopyAttributeValue(appElement, manual, &enabled) == .success,
+           enabled as? Bool == false,
+           AXUIElementIsAttributeSettable(appElement, manual, &writable) == .success, writable.boolValue {
+            _ = AXUIElementSetAttributeValue(appElement, manual, kCFBooleanTrue)
+        }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         var registeredNotification = false
         for notification in [
@@ -1508,6 +1523,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func resetCachedHostState() {
+        previousKeyTime = 0
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
