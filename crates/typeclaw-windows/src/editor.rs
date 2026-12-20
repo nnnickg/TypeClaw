@@ -178,10 +178,19 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn reset(&mut self) {
+    pub fn reject(&mut self, action: Action, reason: Reason) {
+        self.armed = None;
+        // A transient read failure loses this gesture, not the verified
+        // strokes. A new tap must capture and match a fresh position.
+        if matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_))
+            || (matches!(action, Action::Arm | Action::Manual)
+                && reason == Reason::NoRange
+                && matches!(self.trace.stage, Stage::ManualArm | Stage::Caret))
+        {
+            return;
+        }
         self.token = Token::default();
         self.last_key = None;
-        self.armed = None;
     }
 
     pub fn handle(
@@ -222,7 +231,7 @@ impl Session {
                 request.created.saturating_duration_since(at).as_micros() as u64
             });
         if request.action != Action::Manual {
-            request.remember();
+            request.remember(request.hkl, None);
         }
         if request.action == Action::Delete
             || (!field.automatic && matches!(request.action, Action::Letter(_) | Action::Backspace))
@@ -267,7 +276,7 @@ impl Session {
         let before = edit.capture()?;
         if manual {
             trace.stage = Stage::ManualMatch;
-            let (previous, sequence, position) = pressed.ok_or(Reason::FocusChanged)?;
+            let (previous, sequence, position) = pressed.ok_or(Reason::StaleRequest)?;
             if previous != id || sequence != request.generation || !before.matches(&position) {
                 return Err(Reason::StaleRequest);
             }
@@ -290,6 +299,9 @@ impl Session {
             edit.current()?;
             trace.stage = Stage::LayoutRequest;
             let target = pair.target.id as usize;
+            // The OS may change HKL before the worker sees confirmation.
+            // Only the menu hint spans that gap. Edit authorization never does.
+            request.remember(request.hkl, Some(target));
             unsafe {
                 PostMessageW(
                     Some(hwnd),
@@ -316,9 +328,13 @@ impl Session {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             trace.stage = Stage::Confirmed;
+            request.remember(target, None);
             self.token.switched(target);
             Ok(plan.delete != 0)
         })();
+        if result.is_err() && matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
+            request.remember(request.hkl, None);
+        }
         if result.is_err()
             && let Some(t) = crate::timing::METRICS.get()
         {
@@ -333,6 +349,66 @@ mod tests {
     use super::*;
     use typeclaw_core::Layout;
     use windows::core::w;
+
+    #[test]
+    fn repeated_taps_survive_missed_caret_reads_but_not_focus_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::word::Snapshot;
+        use typeclaw_core::{PhysicalKey::*, sources::Stroke};
+        let (mut engine, mut pair) = crate::word::tests::fixture()?;
+        let mut session = Session::default();
+        for key in [P, O, R, T] {
+            session.token.observe(
+                7,
+                1,
+                0,
+                Action::Letter(Stroke {
+                    key,
+                    shift: false,
+                    caps: false,
+                }),
+                12,
+            );
+        }
+        for i in 0..20 {
+            let active = pair.active.id as usize;
+            let (before, expected) = if i % 2 == 0 {
+                ("port", "зщке")
+            } else {
+                ("зщке", "port")
+            };
+            if i == 3 || i == 10 {
+                session.trace.stage = Stage::ManualArm;
+                session.reject(Action::Arm, Reason::NoRange);
+                session.reject(Action::Manual, Reason::StaleRequest);
+            }
+            if i == 6 {
+                session.trace.stage = Stage::Caret;
+                session.reject(Action::Manual, Reason::NoRange);
+            }
+            for action in [Action::Arm, Action::Manual] {
+                session.token.observe(7, active, 0, action, 12);
+            }
+            let snap = Snapshot::new(before.into(), "");
+            let word = snap.word(12).ok_or("word")?;
+            let plan = session
+                .token
+                .plan(&mut engine, &pair, &word, true)
+                .ok_or("tap")?;
+            assert_eq!(plan.text, expected);
+            session.token.switched(pair.target.id as usize);
+            std::mem::swap(&mut pair.active, &mut pair.target);
+        }
+        session.reject(Action::Arm, Reason::FocusChanged);
+        let snap = Snapshot::new("port".into(), "");
+        assert!(
+            session
+                .token
+                .plan(&mut engine, &pair, &snap.word(12).ok_or("word")?, true)
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn native_control_policy() -> windows::core::Result<()> {

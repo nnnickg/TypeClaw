@@ -136,14 +136,14 @@ impl Snapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use typeclaw_core::{
         EngineConfig, Layout, PhysicalKey,
         data::LanguageBundle,
         sources::{MAP_LEN, Source, WIDTH},
     };
-    fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+    pub(crate) fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
         let bundle = LanguageBundle::embedded()?;
         let source = |id, layout| {
             let mut m = [0; MAP_LEN];

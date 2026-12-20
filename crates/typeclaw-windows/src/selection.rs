@@ -56,6 +56,10 @@ impl Coordination {
             .map_err(|_| Reason::StaleRequest)
     }
 
+    pub fn committed(&self) -> bool {
+        matches!(self.0.load(SeqCst), WRITING | SETTING_VALUE)
+    }
+
     pub fn cancelled(&self) -> bool {
         self.0.load(SeqCst) == CANCELLED
     }
@@ -166,7 +170,13 @@ mod tests {
         let key = gate.incoming();
         assert!(gate.begin().is_err());
         drop(key);
-        gate.begin()?.commit()
+        let edit = gate.begin()?;
+        assert!(!gate.committed());
+        edit.commit()?;
+        assert!(gate.committed());
+        drop(edit);
+        assert!(!gate.committed());
+        Ok(())
     }
 }
 

@@ -36,6 +36,7 @@ static VERIFIED: Mutex<Option<Surface>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 struct Surface {
     id: (usize, usize),
+    switching_to: Option<usize>,
     boundary: u64,
     generation: u64,
     at: Instant,
@@ -43,7 +44,8 @@ struct Surface {
 
 impl Surface {
     fn matches(self, id: (usize, usize), boundary: u64, generation: u64, at: Instant) -> bool {
-        self.id == id
+        self.id.0 == id.0
+            && (self.id.1 == id.1 || self.switching_to == Some(id.1))
             && self.boundary == boundary
             && (self.generation == generation || self.generation.wrapping_add(1) == generation)
             && at.saturating_duration_since(self.at) < Duration::from_millis(500)
@@ -85,10 +87,11 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn remember(&self) {
+    pub fn remember(&self, active: usize, switching_to: Option<usize>) {
         if let Ok(mut slot) = VERIFIED.lock() {
             *slot = Some(Surface {
-                id: (self.focus, self.hkl),
+                id: (self.focus, active),
+                switching_to,
                 boundary: self.boundary,
                 generation: self.generation,
                 at: self.created,
@@ -315,8 +318,10 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         let id = hwnd.map(|h| (h.0 as usize, source(h)));
         if down {
             let pending = MANUAL.load(Ordering::Acquire);
-            let duplicate = pending != 0
-                && pending == GENERATION.load(Ordering::Acquire)
+            // A new generation during readback can strand converted
+            // text on the original layout, even for an automatic edit.
+            let duplicate = (crate::selection::EDIT.committed()
+                || (pending != 0 && pending == GENERATION.load(Ordering::Acquire)))
                 && id.is_some_and(|id| verified(id, started));
             if !ALT.with_borrow_mut(|tap| tap.press(id, duplicate)) || duplicate {
                 return false;
@@ -455,9 +460,7 @@ fn worker(
         }
         crate::stages::report(&mut log, &mut attempts, &request, session.trace, result);
         if let Err(reason) = result {
-            if !matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_)) {
-                session.reset();
-            }
+            session.reject(request.action, reason);
             record(reason);
         }
     }
@@ -580,6 +583,7 @@ fn menu_hint_is_bound_to_recent_verified_input() {
     let at = Instant::now();
     let surface = Surface {
         id: (1, 2),
+        switching_to: None,
         boundary: 3,
         generation: 4,
         at,
@@ -590,4 +594,32 @@ fn menu_hint_is_bound_to_recent_verified_input() {
     assert!(!surface.matches((1, 2), 4, 5, at));
     assert!(!surface.matches((1, 2), 3, 6, at));
     assert!(!surface.matches((1, 2), 3, 5, at + Duration::from_secs(1)));
+}
+
+#[test]
+fn quick_second_tap_can_straddle_the_confirmed_layout_change() {
+    let at = Instant::now();
+    let pending = Surface {
+        id: (1, 10),
+        switching_to: Some(20),
+        boundary: 3,
+        generation: 4,
+        at,
+    };
+    let mut tap = AltTap::default();
+    assert!(tap.press(Some((1, 10)), pending.matches((1, 10), 3, 4, at)));
+    assert!(pending.matches((1, 20), 3, 4, at));
+    assert!(!pending.matches((1, 30), 3, 4, at));
+    assert!(!pending.matches((2, 20), 3, 4, at));
+    let confirmed = Surface {
+        id: (1, 20),
+        switching_to: None,
+        ..pending
+    };
+    assert!(tap.release(Some((1, 20))) && tap.duplicate());
+    assert!(confirmed.matches((1, 20), 3, 5, at));
+    assert!(!confirmed.matches((1, 10), 3, 5, at));
+    assert!(!confirmed.matches((1, 20), 4, 5, at));
+    assert!(tap.press(Some((1, 20)), false));
+    assert!(tap.release(Some((1, 20))) && !tap.duplicate());
 }

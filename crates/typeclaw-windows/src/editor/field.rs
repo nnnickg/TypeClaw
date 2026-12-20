@@ -120,12 +120,14 @@ fn delayed_pattern(
         if ![UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&role) {
             return Err(Reason::NoRange);
         }
-        request.current()?;
+        // A newer letter in this field can supersede the write, but
+        // discovery still needs to account for the start of the word.
+        request.same_context()?;
         let _provider = ui.ElementFromHandle(hwnd).map_err(|_| Reason::NoRange)?;
         crate::readback::wait(
             Reason::NoRange,
             || {
-                request.current()?;
+                request.same_context()?;
                 let now = ui.GetFocusedElement().map_err(|_| Reason::FocusChanged)?;
                 if !ui
                     .CompareElements(element, &now)

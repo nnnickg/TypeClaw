@@ -31,6 +31,11 @@ impl AltTap {
         let Some(start) = self.focus.take() else {
             return false;
         };
+        // A coalesced tap can span the previous switch. It can only
+        // mask the menu on a verified layout, never enqueue another edit.
+        if self.duplicate {
+            return focus.is_some_and(|end| end.0 == start.0);
+        }
         if focus.is_some() && focus != Some(start) {
             crate::diagnostics::record(crate::diagnostics::Reason::FocusChanged);
         }
@@ -72,6 +77,8 @@ mod tests {
         assert!(tap.press(id, true));
         tap.cancel();
         assert!(!tap.release(id));
+        assert!(tap.press(id, true));
+        assert!(!tap.release(Some((2, 20))));
         assert!(tap.press(id, false));
         assert!(!tap.duplicate() && tap.release(id));
     }
