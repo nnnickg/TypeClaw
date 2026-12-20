@@ -11,8 +11,9 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use typeclaw_core::data::LanguageBundle;
+use typeclaw_core::edit::Snapshot;
 use typeclaw_core::sources::{MAP_LEN, Source, Sources, Stroke};
-use typeclaw_core::typing::{Action, Replacement, Typing};
+use typeclaw_core::typing::{Action, Check, Replacement, Typing};
 use typeclaw_core::{
     Engine, EngineConfig, InputEvent, Layout, LetterEvent, ObservationAction, PhysicalKey,
 };
@@ -43,6 +44,7 @@ pub const TC_EVENT_LITERAL: u8 = 3;
 pub const TC_EVENT_DELETE: u8 = 4;
 pub const TC_EVENT_LEFT: u8 = 5;
 pub const TC_EVENT_RIGHT: u8 = 6;
+pub const TC_EVENT_SPACE: u8 = 7;
 
 pub const TC_MOD_CAPS: u8 = 0x10;
 pub const TC_MOD_SHIFT: u8 = 0x01;
@@ -363,6 +365,115 @@ pub unsafe extern "C" fn typeclaw_sources_bind(
         };
         let pair = e.sources.resolve(context, active, [english, secondary]);
         e.typing.bind(&mut e.engine, context, pair)
+    })
+}
+
+/// # Safety
+/// The engine must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_queued_automatic(engine: *const TcEngine) -> u8 {
+    u8::from(unsafe { engine.as_ref() }.is_some_and(|e| e.typing.queued_automatic()))
+}
+
+/// # Safety
+/// The engine must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_delay_ms(
+    engine: *const TcEngine,
+    interval_us: u64,
+) -> u32 {
+    unsafe { engine.as_ref() }.map_or(0, |e| e.typing.delay_ms(interval_us))
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct TcEditCheck {
+    pub ready: u8,
+    pub retry_ms: u32,
+    pub trailing: usize,
+}
+
+impl TcEditCheck {
+    fn from_result(result: Result<usize, Check>) -> Self {
+        match result {
+            Ok(trailing) => Self {
+                ready: 1,
+                trailing,
+                retry_ms: 0,
+            },
+            Err(Check::Wait(retry_ms)) => Self {
+                retry_ms,
+                ..Self::default()
+            },
+            Err(Check::Reject) => Self::default(),
+        }
+    }
+}
+
+/// # Safety
+/// The engine must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_sample_radius(engine: *const TcEngine) -> usize {
+    unsafe { engine.as_ref() }.map_or(0, |e| e.typing.sample_radius(&e.engine))
+}
+
+/// Verify the bounded editor sample before taking a native replacement.
+/// # Safety
+/// The engine must be exclusively borrowed and sample readable for count UTF-16 units.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_prepare_edit(
+    engine: *mut TcEngine,
+    sample: *const u16,
+    count: usize,
+    caret: usize,
+    retry: u8,
+) -> TcEditCheck {
+    ffi_guard(TcEditCheck::default(), || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return TcEditCheck::default();
+        };
+        let radius = e.typing.sample_radius(&e.engine);
+        if !e.native
+            || caret > count
+            || caret > radius
+            || count - caret > radius
+            || (count != 0 && sample.is_null())
+        {
+            return TcEditCheck::default();
+        }
+        let units = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(sample, count) }
+        };
+        let Some(snapshot) = Snapshot::from_utf16(units, caret) else {
+            return TcEditCheck::default();
+        };
+        TcEditCheck::from_result(
+            e.typing
+                .prepare(&e.engine, &snapshot, retry != 0)
+                .map(|word| word.trailing),
+        )
+    })
+}
+
+/// # Safety
+/// The engine must be live and exclusively borrowed. Pass the observed OS source.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_check_source(
+    engine: *mut TcEngine,
+    active: u64,
+    elapsed_ms: u64,
+) -> TcEditCheck {
+    ffi_guard(TcEditCheck::default(), || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return TcEditCheck::default();
+        };
+        TcEditCheck::from_result(
+            e.typing
+                .check_source(&mut e.engine, active, elapsed_ms)
+                .map(|()| 0),
+        )
     })
 }
 
@@ -1554,6 +1665,8 @@ pub unsafe extern "C" fn typeclaw_engine_observe(
                     TC_EVENT_DELETE => Action::Delete,
                     TC_EVENT_LEFT => Action::Left,
                     TC_EVENT_RIGHT => Action::Right,
+                    TC_EVENT_SPACE if event.modifiers & TC_MOD_SHIFT == 0 => Action::Space,
+                    TC_EVENT_SPACE => Action::Boundary,
                     _ => match decode_event(event) {
                         Some(InputEvent::Letter(letter)) => Action::Letter(Stroke {
                             key: letter.physical_key,

@@ -315,6 +315,7 @@ fn release_without_menu() -> bool {
 
 fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
     match VIRTUAL_KEY(key.vkCode as u16) {
+        VK_SPACE if !extended && !held(&[VK_SHIFT]) => Some(Action::Space),
         VK_BACK => Some(Action::Backspace),
         VK_DELETE => Some(Action::Delete),
         VK_LEFT if extended && !held(&[VK_SHIFT]) => Some(Action::Left),

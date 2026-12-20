@@ -2,25 +2,29 @@
 
 ## Shared editor contract
 
-Both hosts use the [Rust timing rules](../crates/typeclaw-core/src/edit.rs).
-A manual request or ordinary typing waits 15 ms. Automatic requests wait
-80 ms when keys are less than 60 ms apart. If another letter arrives before
-selection, both hosts rescore the complete token on the original source.
-Both hosts drive the same [Rust typing session](../crates/typeclaw-core/src/typing.rs).
-It binds a field identity to an exact source pair and tracks the pending
-replacement, edits and caret offset. A manual toggle after an edit uses the
-verified full word. Only a confirmed edit and source switch authorize a
-reverse toggle. Changing field or source invalidates the plan.
+Both hosts feed physical actions into the same [Rust typing session](../crates/typeclaw-core/src/typing.rs).
+It tracks the exact source pair, pending correction, edits and caret offset.
+A manual request or ordinary typing waits 15 ms. During a burst the automatic
+delay is 80 ms. Another letter can resume the queued token on its original map.
+An unmodified Space can instead finish the proposal after 8 ms. Rust requires
+the exact word and a single space or nonbreaking space in the editor.
 
-An edit requires the same focused field, source, caret and word. Request
-selection once, confirm it, write once per operation, verify the result and
-restore a mid-word caret before requesting the destination layout. A delayed
-provider permits bounded reads of the exact previous state. Unexpected text,
-focus changes or stale input stop the transaction. Never repeat a write.
+The adapter supplies a bounded [snapshot](../crates/typeclaw-core/src/edit.rs)
+around a collapsed caret. `Typing::prepare` resolves the whole word and the
+caret offset. It permits one delayed read if the provider still shows the
+immediate previous token. The adapter must verify the same field and a one-unit
+caret advance. Never repeat a write.
 
-macOS uses Accessibility and Unicode events. Windows uses UI Automation,
-native Edit messages or Word ranges. The generic [Windows adapter](windows.md#limits-and-privacy)
-requires a writable value whose entire field matches the verified word.
+After verifying the edit and caret, the adapter requests the destination once
+and passes the observed source ID to `Typing::check_source`. An unchanged source
+can take up to 250 ms to settle. A different source cancels confirmation.
+The confirmed destination becomes the active map for subsequent keys.
+Space clears the previous word's toggle history and keeps the active map.
+
+macOS owns Accessibility, Unicode delivery and input-source selection.
+The [Windows adapter](windows.md#limits-and-privacy) owns UI Automation, native
+Edit messages, Word ranges, optional IAccessible2 range edits and HKL changes.
+It uses a whole-value setter only for an exact single-word plain field.
 
 ## macOS event flow
 
@@ -87,6 +91,11 @@ C ABI for the macOS bundle. The hot path is:
 - `typeclaw_engine_set_host_context`
 - `typeclaw_engine_current_layout`
 - `typeclaw_engine_token_len`
+- `typeclaw_engine_queued_automatic`
+- `typeclaw_engine_delay_ms`
+- `typeclaw_engine_sample_radius`
+- `typeclaw_engine_prepare_edit`
+- `typeclaw_engine_check_source`
 - `typeclaw_engine_pending_replacement_delete_count`
 - `typeclaw_engine_pending_replacement_utf8_len`
 - `typeclaw_engine_pending_replacement_inverse_utf8_len`
@@ -145,26 +154,15 @@ and exits non-zero rather than running as a disabled accessory process.
    the key path and publishes a fresh policy when ready.
 4. Secure, terminal, and disabled surfaces reset/bypass the engine.
 5. Printable letters are sent as physical-key `TcEvent`s.
-6. Boundaries such as space, unambiguous punctuation, return, tab, escape,
-   focus loss, and app switch reset the observed token.
-7. Rust updates token candidates, scoring cache, current layout, captures a
-   pending replacement snapshot for switch actions, and returns an
-   `ObservationAction`.
-8. Swift schedules an automatic correction after 15 ms, or 80 ms when the
-   preceding keys were less than 60 ms apart. A new key before the editor
-   transaction starts can resume the same token on its original layout.
-9. Swift verifies the focused field, whole word and insertion point. It
-   requests selection once, waits for the matching range and posts Unicode
-   once. Some editors acknowledge selection before exposing the new range.
-   Only reads may repeat while the exact prior state remains visible.
-10. The agent checks the inserted text and restores a mid-word caret before
-    selecting the destination input source. A focus change, unexpected range
-    or timeout cancels the remaining steps.
-
-Standalone Option is the exception: Swift treats the modifier-only press/release
-as a TypeClaw command, calls `force_switch_layout()`, consumes the replacement
-snapshot captured by that call when one exists, and switches the real input
-source.
+6. Rust handles delimiters, resuming a queued proposal, token scoring and
+   verified manual toggles. Standalone Option requests a manual switch.
+7. Swift schedules the delay returned by Rust and supplies the focused
+   editor sample. Rust checks the word before Swift requests a selection.
+8. Swift verifies the selection, posts Unicode once, checks the inserted
+   text and restores the caret. A focus change or unexpected range stops
+   the operation.
+9. Swift requests the destination and reports the actual source to Rust.
+   The next word starts on that confirmed source.
 
 ## Non-Goals
 

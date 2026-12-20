@@ -16,7 +16,7 @@ use field::executable;
 use std::path::Path;
 use typeclaw_core::{
     Engine, HostContext, ObservationAction,
-    typing::{Action, Replacement, Typing},
+    typing::{Action, Check, Replacement, Typing},
 };
 use typeclaw_host_config::{HostSurfaceFactsView, ResolvedHostConfig};
 use windows::{
@@ -254,12 +254,12 @@ impl Session {
         if target == 0 {
             return Err(Reason::NoCorrectionPlan(request.hkl));
         }
-        // An arriving key supersedes only work still waiting for the editor.
-        self.typing.resume(engine);
         let manual = request.action == Action::Manual;
-        if !manual && request.action != Action::Arm {
+        if !manual {
             let decision = self.typing.observe(engine, request.action);
-            if !matches!(decision, ObservationAction::SwitchFutureLayout(_)) {
+            if request.action != Action::Arm
+                && !matches!(decision, ObservationAction::SwitchFutureLayout(_))
+            {
                 return Ok(false);
             }
         }
@@ -270,7 +270,7 @@ impl Session {
             config,
             field: &mut field,
             layouts,
-            limit: config.engine.max_token_len as i32 + 1,
+            limit: self.typing.sample_radius(engine) as i32,
         };
         if request.action == Action::Arm {
             trace.stage = Stage::ManualArm;
@@ -279,41 +279,46 @@ impl Session {
             return Ok(false);
         }
         trace.stage = Stage::Coalesce;
-        wait(typeclaw_core::edit::correction_delay_ms(
-            manual,
-            interval_us,
-        ))?;
+        wait(self.typing.delay_ms(interval_us))?;
         trace.stage = Stage::Caret;
-        let before = edit.capture()?;
+        let mut before = edit.capture()?;
         if manual {
             trace.stage = Stage::ManualMatch;
             let (previous, sequence, position) = pressed.ok_or(Reason::StaleRequest)?;
             if previous != id || sequence != request.generation || !before.matches(&position) {
                 return Err(Reason::StaleRequest);
             }
-        }
-        trace.stage = Stage::Word;
-        let word = before
-            .snapshot
-            .word(config.engine.max_token_len)
-            .ok_or(Reason::NoRange)?;
-        trace.stage = Stage::Plan;
-        if manual {
             self.typing.observe(engine, Action::Manual);
         }
-        if !self
-            .typing
-            .verify_word(engine, word.text, word.trailing, manual)
-        {
-            self.typing.reset(engine);
-            return Err(Reason::NoCorrectionPlan(request.hkl));
-        }
-        let plan = self
-            .typing
-            .submit()
-            .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
-        let edited = plan.delete != 0;
+        trace.stage = Stage::Plan;
+        let mut retried = false;
+        let word = loop {
+            match self.typing.prepare(engine, &before.snapshot, retried) {
+                Ok(word) => break word,
+                Err(Check::Wait(ms)) => {
+                    trace.stage = Stage::Word;
+                    std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+                    let next = edit.capture()?;
+                    if !next.follows(&before) {
+                        self.typing.reset(engine);
+                        return Err(Reason::StaleRequest);
+                    }
+                    before = next;
+                    trace.stage = Stage::Plan;
+                    retried = true;
+                }
+                Err(Check::Reject) => {
+                    self.typing.reset(engine);
+                    return Err(Reason::NoCorrectionPlan(request.hkl));
+                }
+            }
+        };
         let result = (|| {
+            let plan = self
+                .typing
+                .submit()
+                .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+            let edited = plan.delete != 0;
             trace.stage = Stage::Revalidate;
             let _selection = edit.apply(&before, &word, plan, trace)?;
             trace.stage = Stage::BeforeLayout;
@@ -340,14 +345,17 @@ impl Session {
                     return Err(Reason::FocusChanged);
                 }
                 let actual = unsafe { GetKeyboardLayout(edit.field.thread).0 as usize };
-                if actual == target {
-                    break;
+                match self.typing.check_source(
+                    engine,
+                    actual as u64,
+                    sent.elapsed().as_millis() as u64,
+                ) {
+                    Ok(()) => break,
+                    Err(Check::Wait(ms)) => {
+                        std::thread::sleep(std::time::Duration::from_millis(ms.into()))
+                    }
+                    Err(Check::Reject) => return Err(Reason::LayoutRequestFailed(target, 0)),
                 }
-                if actual != request.hkl || sent.elapsed() >= std::time::Duration::from_millis(250)
-                {
-                    return Err(Reason::LayoutRequestFailed(target, 0));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
             trace.stage = Stage::Confirmed;
             if trace.transition.is_some() {
@@ -356,9 +364,7 @@ impl Session {
             request.remember(target, None);
             Ok(edited)
         })();
-        if result.is_ok() {
-            self.typing.confirm(engine, target as u64);
-        } else {
+        if result.is_err() {
             self.typing.reset(engine);
         }
         if result.is_err() && matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
@@ -420,7 +426,7 @@ mod tests {
                 }),
             );
         }
-        for i in 0..20 {
+        for i in 0..21 {
             let (before, expected, target) = if i % 2 == 0 {
                 ("port", "зщке", 2)
             } else {
@@ -435,11 +441,28 @@ mod tests {
                 session.trace.stage = Stage::Caret;
                 session.reject(Action::Manual, Reason::NoRange);
             }
+            session.typing.observe(&mut engine, Action::Arm);
             session.typing.observe(&mut engine, Action::Manual);
-            assert!(session.typing.verify_word(&engine, before, 0, true));
+            let snapshot = typeclaw_core::edit::Snapshot::new(before.into(), "");
+            assert!(session.typing.prepare(&engine, &snapshot, false).is_ok());
             assert_eq!(session.typing.submit().ok_or("tap")?.text, expected);
-            assert!(session.typing.confirm(&mut engine, target));
+            assert_eq!(session.typing.check_source(&mut engine, target, 0), Ok(()));
         }
+        session.typing.observe(&mut engine, Action::Space);
+        session.typing.observe(
+            &mut engine,
+            Action::Letter(Stroke {
+                key: P,
+                shift: false,
+                caps: false,
+            }),
+        );
+        assert_eq!(engine.current_layout(), Layout::Secondary);
+        session.typing.observe(&mut engine, Action::Manual);
+        assert_eq!(
+            session.typing.pending().ok_or("next key")?.inverse_text,
+            "з"
+        );
         session.reject(Action::Arm, Reason::FocusChanged);
         assert!(session.typing.pair().is_none());
         Ok(())

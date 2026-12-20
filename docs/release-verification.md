@@ -304,6 +304,11 @@ Expected exported symbols:
 
 ```text
 _typeclaw_correction_delay_ms
+_typeclaw_engine_check_source
+_typeclaw_engine_delay_ms
+_typeclaw_engine_prepare_edit
+_typeclaw_engine_queued_automatic
+_typeclaw_engine_sample_radius
 _typeclaw_engine_current_layout
 _typeclaw_engine_copy_pending_replacement_inverse_utf8
 _typeclaw_engine_default_config

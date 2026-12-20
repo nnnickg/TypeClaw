@@ -166,7 +166,7 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
         scratch(&label) == Some(hwnd)
             && editable(hwnd).is_some()
             && selection(hwnd) == Ok((end, end))
-            && range::scratch_text(&ui, hwnd, 16).as_deref() == Some(expected)
+            && range::scratch_text(&ui, hwnd, 18).as_deref() == Some(expected)
     };
     for &us in &fixture.english {
         for (input, manual) in [
@@ -223,7 +223,24 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Round trip failed".into());
                 }
             }
-            println!("PASS hkl=0x{us:08X} -> 0x{secondary:08X}");
+            // One key cannot be rescued by a second automatic conversion.
+            let (next_hkl, next_text) = if manual && input == "por" {
+                (us, format!("{input} p"))
+            } else {
+                if manual {
+                    println!("Tap Left Alt once more. Wait for the next prompt.");
+                    if !wait(20, || hkl() == secondary && matches(&expected)) {
+                        return Err("Third toggle failed".into());
+                    }
+                }
+                let prior = if manual { &expected } else { &complete };
+                (secondary, format!("{prior} {}", fixture.render("p")?))
+            };
+            println!("Press Space then physical P. Stop after the single letter.");
+            if !wait(15, || hkl() == next_hkl && matches(&next_text)) {
+                return Err("Next key or active source did not match the confirmed layout".into());
+            }
+            println!("PASS start=0x{us:08X} next=0x{next_hkl:08X}");
         }
     }
     println!("Close the scratch tab without saving. Continue with the other fields.");

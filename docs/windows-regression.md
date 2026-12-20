@@ -31,6 +31,12 @@ physical keys. Leave the console open. No installation is required.
 | `port`, Left, Backspace, tap Left Alt | Secondary rendering of `po│t`. Repeat with Left twice, Delete. Retyping `r` before the tap converts `por│t`. The bar marks the caret. |
 | `port`, tap Left Alt, wait for the secondary layout, Backspace, tap again | `por` on the original EN source. In a fresh Notepad test Ctrl+Z directly after one conversion should undo that replacement. |
 
+After a correction, press Space then physical P once. Verify the character
+from the destination map and the active input source. Repeat after switching
+back to English and expect `p`. One key makes a missed switch visible before
+another automatic correction can hide it. Also try typing the automatic word,
+Space and P quickly without pausing.
+
 Repeat the three taps with the caret one position left of the end.
 Run each Chrome field separately so a second-tap failure can be tied to
 its provider. If a tap leaves a selection, stop typing and record the stage.

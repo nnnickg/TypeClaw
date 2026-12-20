@@ -155,7 +155,7 @@ private final class TypeClawAgent: NSObject {
     private var inputSourceStateReady = false
     private var inputSourceObserverRegistered = false
     private var inputSourceSelectionGeneration: UInt64 = 0
-    private var pendingSelection: (work: DispatchWorkItem, focus: ReplacementFocus, kind: QueuedCorrection)?
+    private var pendingSelection: (work: DispatchWorkItem, focus: ReplacementFocus)?
     private var replacementGeneration: UInt64 = 0
     private var inputMonitoringProbeTimer: Timer?
     private var inputMonitoringAccessRevoked = false
@@ -352,25 +352,13 @@ private final class TypeClawAgent: NSObject {
         }
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        // A plain space completes the proposed word. Keep the original focus
-        // and wait for the editor to publish the delimiter before selecting.
+        // Supersede only queued work. Rust consumes the next action against
+        // the pending proposal before any range has been selected.
         if let pending = pendingSelection, engineSwitchAwaitingSelection,
-           inputSourceStateReady, sourceSwitcher.sourceUnchanged {
-            let plainSpace = Int(keyCode) == kVK_Space && !shouldBypassHost(event.flags)
-                && !event.flags.contains(.maskShift)
-            if pending.kind.canFinishOnSpace(plainSpace),
-               pending.focus == currentReplacementFocus,
-               !currentHostContext(engine: engine, reason: "wordBoundary").automaticProcessingDisabled {
-                cancelPendingManualSwitch()
-                scheduleInputSourceSelection(
-                    focus: pending.focus, kind: .afterSpace, replacementGeneration: replacementGeneration
-                )
-                return
-            }
-            if pending.kind == .automatic, engine.resumeUncommittedToken() {
-                engineSwitchAwaitingSelection = false
-                cancelPendingInputSourceSelection(reason: "continuedTyping")
-            }
+           pending.focus == currentReplacementFocus, inputSourceStateReady,
+           sourceSwitcher.sourceUnchanged, engine.queuedAutomatic {
+            engineSwitchAwaitingSelection = false
+            cancelPendingInputSourceSelection(reason: "continuedTyping")
         }
         cancelPendingReplacement(reason: "keyDown", clearsManualToggle: false)
         cancelPendingManualSwitch()
@@ -397,7 +385,10 @@ private final class TypeClawAgent: NSObject {
             switch Int(keyCode) {
             case kVK_Return, kVK_Tab, kVK_Escape, kVK_Space:
                 let action = try measured("ffi.endToken", thresholdMs: slowCallThresholdMs) {
-                    try engine.endToken()
+                    if Int(keyCode) == kVK_Space && !flags.contains(.maskShift) {
+                        return try engine.observeSpace()
+                    }
+                    return try engine.endToken()
                 }
                 applyObservation(action, engine: engine, source: "auto")
                 if Int(keyCode) == kVK_Tab || Int(keyCode) == kVK_Escape {
@@ -465,6 +456,12 @@ private final class TypeClawAgent: NSObject {
         let isShiftLikeKey =
             keyCode == kVK_Shift || keyCode == kVK_RightShift || keyCode == kVK_CapsLock
         if !isShiftLikeKey {
+            if (keyCode == kVK_Option || keyCode == kVK_RightOption), event.flags.contains(.maskAlternate),
+               let pending = pendingSelection, pending.focus == currentReplacementFocus,
+               inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
+                engineSwitchAwaitingSelection = false
+                cancelPendingInputSourceSelection(reason: "manualArm")
+            }
             cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
         }
 
@@ -553,7 +550,7 @@ private final class TypeClawAgent: NSObject {
             engineSwitchAwaitingSelection = true
             scheduleInputSourceSelection(
                 focus: focus,
-                kind: source == "manual" ? .manual : .automatic,
+                source: source,
                 replacementGeneration: replacementGeneration
             )
         }
@@ -561,7 +558,7 @@ private final class TypeClawAgent: NSObject {
 
     private func scheduleInputSourceSelection(
         focus: ReplacementFocus,
-        kind: QueuedCorrection,
+        source: String,
         replacementGeneration capturedReplacementGeneration: UInt64
     ) {
         pendingSelection?.work.cancel()
@@ -577,83 +574,64 @@ private final class TypeClawAgent: NSObject {
             self.pendingSelection = nil
             self.completeInputSourceSelection(
                 focus: focus,
-                kind: kind,
+                source: source,
                 replacementGeneration: capturedReplacementGeneration
             )
         }
-        pendingSelection = (workItem, focus, kind)
+        pendingSelection = (workItem, focus)
         // Avoid selecting a prefix during a burst. Leave normal typing and
         // manual taps on the original short delay.
         let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
-        let delay = kind == .afterSpace ? 8 : typeclaw_correction_delay_ms(kind == .manual ? 1 : 0, UInt64(gap * 1_000_000))
+        let delay = engine.correctionDelay(intervalUs: UInt64(gap * 1_000_000))
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: workItem)
     }
 
     private func completeInputSourceSelection(
         focus: ReplacementFocus,
-        kind: QueuedCorrection,
+        source: String,
         replacementGeneration capturedReplacementGeneration: UInt64,
-        pendingRead: (plan: TypeClawReplacement, previous: EditorCaret)? = nil
+        previous: EditorSample? = nil
     ) {
-        guard capturedReplacementGeneration == replacementGeneration else {
-            abandonPendingLayoutSwitch(reason: "selectionGenerationStale")
-            return
-        }
-        guard replacementFocusIsStillValid(focus),
-              let field = sourceSwitcher.field else {
+        guard capturedReplacementGeneration == replacementGeneration else { return }
+        guard replacementFocusIsStillValid(focus), let field = sourceSwitcher.field,
+              let sample = EditorCaret.capture(field, radius: engine.sampleRadius),
+              previous.map({ sample.follows($0) }) ?? true else {
             abandonPendingLayoutSwitch(reason: "replacementFocusInvalid")
             return
         }
-        var trailing = 0
-        if kind == .manual, engine.needsWord {
-            guard let word = EditorCaret.editedWord(field, limit: Int(hostConfig.engine.max_token_len)),
-                  engine.verifyManualWord(word.text, trailing: word.trailing) else {
-                abandonPendingLayoutSwitch(reason: "unverifiedWord")
-                return
+        let check = engine.prepareEdit(sample.units, caret: sample.caret, retry: previous != nil)
+        if check.retry_ms > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) { [weak self] in
+                guard let self, self.engineSwitchAwaitingSelection else { return }
+                self.completeInputSourceSelection(focus: focus, source: source,
+                    replacementGeneration: capturedReplacementGeneration, previous: sample)
             }
-            trailing = word.trailing
+            return
         }
-        let empty = kind == .manual && !engine.hasReplacement &&
-            engine.verifyManualWord("", trailing: 0)
-        guard let plan = pendingRead?.plan ?? engine.takePendingReplacement() else {
-            guard empty, EditorCaret(field, expecting: "") != nil else {
-                abandonPendingLayoutSwitch(reason: "noValidatedToken")
+        guard check.ready != 0 else {
+            abandonPendingLayoutSwitch(reason: "unverifiedWord")
+            return
+        }
+        let layoutOnly = engine.pendingDeleteCount == 0
+        let plan = engine.takePendingReplacement()
+        if layoutOnly {
+            guard EditorCaret(sample, expecting: "", trailing: 0) != nil,
+                  replacementFocusIsStillValid(focus) else {
+                abandonPendingLayoutSwitch(reason: "unverifiedEmpty")
                 return
             }
             selectFutureLayout()
             return
         }
-        guard let original = plan.inverseText, !original.isEmpty,
-              original.utf16.count == plan.deleteCount, plan.deleteCount == plan.text.utf16.count else {
-            abandonPendingLayoutSwitch(reason: "invalidPlan")
-            return
-        }
-        guard let caret = EditorCaret(field, expecting: original, trailing: trailing, afterSpace: kind == .afterSpace) else {
-            // AX can still show the exact state before the last key. Allow
-            // one more read before selection, never a second write.
-            if pendingRead == nil, let prior = kind.previousWord(original),
-               let previous = EditorCaret(field, expecting: prior) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
-                    guard let self, self.engineSwitchAwaitingSelection,
-                          self.replacementGeneration == capturedReplacementGeneration else { return }
-                    self.completeInputSourceSelection(
-                        focus: focus, kind: kind, replacementGeneration: capturedReplacementGeneration,
-                        pendingRead: (plan, previous)
-                    )
-                }
-                return
-            }
-            abandonPendingLayoutSwitch(reason: "caretMismatch")
-            return
-        }
-        if let pendingRead, !caret.follows(pendingRead.previous) {
+        guard let plan, let original = plan.inverseText,
+              let caret = EditorCaret(sample, expecting: original, trailing: check.trailing) else {
             abandonPendingLayoutSwitch(reason: "caretMismatch")
             return
         }
         textReplacer.replaceLastToken(
-            reason: kind == .manual ? "manual" : "auto",
+            reason: source,
             caret: caret,
-            with: plan.text + caret.delimiter,
+            with: plan.text,
             isStillValid: { [weak self] in
                 guard let self else { return false }
                 return capturedReplacementGeneration == self.replacementGeneration
@@ -664,25 +642,38 @@ private final class TypeClawAgent: NSObject {
             },
             didPost: { [weak self] in
                 guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
-                if self.selectFutureLayout(), kind == .afterSpace {
-                    self.engine.resetToken()
-                    self.engine.forgetToggle()
-                }
+                self.selectFutureLayout()
             }
         )
     }
 
-    @discardableResult
-    private func selectFutureLayout() -> Bool {
-        engineSwitchAwaitingSelection = false
-        guard sourceSwitcher.selectForFuture() else {
-            inputSourceStateReady = false
-            cancelPendingReplacement(reason: "inputSourceSelectionFailed")
-            syncLayoutWithCurrentInputSource()
-            return false
+    private func selectFutureLayout() {
+        let generation = replacementGeneration
+        let started = ProcessInfo.processInfo.systemUptime
+        guard sourceSwitcher.requestSelection() else {
+            abandonPendingLayoutSwitch(reason: "inputSourceSelectionFailed")
+            return
         }
-        inputSourceStateReady = true
-        return true
+        func confirm() {
+            guard generation == replacementGeneration, engineSwitchAwaitingSelection else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            let observed = sourceSwitcher.current
+            let check = engine.checkSource(observed, elapsedMs: UInt64(elapsed * 1000))
+            if check.retry_ms > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) {
+                    confirm()
+                }
+                return
+            }
+            guard check.ready != 0, let field = sourceSwitcher.field, sourceSwitcher.bind(field),
+                  sourceSwitcher.current == observed, sourceSwitcher.sourceUnchanged else {
+                abandonPendingLayoutSwitch(reason: "inputSourceUnconfirmed")
+                return
+            }
+            engineSwitchAwaitingSelection = false
+            inputSourceStateReady = true
+        }
+        confirm()
     }
 
     private func replacementFocusIsStillValid(_ focus: ReplacementFocus) -> Bool {
@@ -1575,7 +1566,7 @@ private final class InputSourceSwitcher {
         }
     }
 
-    private var current: UInt64 {
+    var current: UInt64 {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
               let name = KeyboardSource.id(source) else { return 0 }
         return ids[name] ?? 0
@@ -1614,11 +1605,9 @@ private final class InputSourceSwitcher {
         return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(value).takeUnretainedValue())
     }
 
-    func selectForFuture() -> Bool {
-        guard canSelect(), let source = sources[target], let field,
-              TISSelectInputSource(source) == noErr, current == target,
-              engine.confirmSource(target) else { return false }
-        return bind(field)
+    func requestSelection() -> Bool {
+        guard canSelect(), let source = sources[target] else { return false }
+        return TISSelectInputSource(source) == noErr
     }
 }
 

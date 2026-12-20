@@ -377,20 +377,14 @@ impl Edit<'_> {
             if pos.snapshot == before.snapshot {
                 return Ok(None);
             }
-            let actual = pos
+            let trailing = pos
                 .snapshot
-                .word((self.limit - 1) as usize)
-                .ok_or(Reason::NoRange)?;
-            if actual.text != replacement {
-                return Err(Reason::EditFailed(0));
-            }
-            Ok(Some(pos))
+                .whole_trailing(replacement)
+                .ok_or(Reason::EditFailed(0))?;
+            Ok(Some((pos, trailing)))
         })?;
-        let actual = state
-            .snapshot
-            .word((self.limit - 1) as usize)
-            .ok_or(Reason::NoRange)?;
-        let verified = if needs_restore(actual.trailing, word.trailing, text.len())? {
+        let (state, actual) = state;
+        let verified = if needs_restore(actual, word.trailing, text.len())? {
             trace.stage = Stage::RestoreCaret;
             Position::restore_value(self.field, replacement, word.trailing, || {
                 self.current()?;
@@ -406,11 +400,7 @@ impl Edit<'_> {
             })?;
             self.wait(|| {
                 let pos = Position::capture(self.field, self.limit)?;
-                let current = pos
-                    .snapshot
-                    .word((self.limit - 1) as usize)
-                    .ok_or(Reason::NoRange)?;
-                if current.text == replacement && current.trailing == word.trailing {
+                if pos.snapshot.whole_trailing(replacement) == Some(word.trailing) {
                     return Ok(Some(pos));
                 }
                 if pos.matches(&state) {

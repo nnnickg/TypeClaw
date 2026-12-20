@@ -1,6 +1,7 @@
 //! Shared native typing state. Hosts own focus checks, editor I/O and OS switches.
 use crate::{
     Engine, InputEvent, Layout, ObservationAction,
+    edit::{Snapshot, Word, correction_delay_ms},
     sources::{Pair, Stroke},
 };
 
@@ -13,6 +14,7 @@ pub enum Action {
     Right,
     Arm,
     Manual,
+    Space,
     Boundary,
     Bypass,
 }
@@ -43,6 +45,21 @@ impl Replacement {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    #[default]
+    Automatic,
+    AfterSpace,
+    Manual,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Check {
+    /// A provider still shows the exact token before the last key.
+    Wait(u32),
+    Reject,
+}
+
 #[derive(Default)]
 enum Plan {
     #[default]
@@ -56,6 +73,7 @@ enum Plan {
 pub struct Typing {
     binding: Option<(u64, Pair)>,
     plan: Plan,
+    trigger: Trigger,
     edited: bool,
     trailing: usize,
     disallow_empty: bool,
@@ -94,7 +112,30 @@ impl Typing {
         }
     }
 
+    // Include a boundary character beyond the longest token and any
+    // already typed delimiter. Both editor reads use this same radius.
+    pub fn sample_radius(&self, engine: &Engine) -> usize {
+        engine.config().max_token_len
+            + 1
+            + usize::from(self.pending().is_some() && self.trigger == Trigger::AfterSpace)
+    }
+
+    pub fn delay_ms(&self, interval_us: u64) -> u32 {
+        match self.trigger {
+            Trigger::AfterSpace => 8,
+            Trigger::Manual => correction_delay_ms(true, interval_us),
+            Trigger::Automatic => correction_delay_ms(false, interval_us),
+        }
+    }
+
+    pub fn queued_automatic(&self) -> bool {
+        self.trigger == Trigger::Automatic && self.pending().is_some()
+    }
+
     pub fn resume(&mut self, engine: &mut Engine) -> bool {
+        if !self.queued_automatic() {
+            return false;
+        }
         if let Some(pair) = self.pair()
             && engine.resume_uncommitted_token(pair.active.layout)
         {
@@ -110,7 +151,18 @@ impl Typing {
             self.reset(engine);
             return ResetToken;
         }
+        if let Some(plan) = self.pending() {
+            if action == Action::Space && self.trigger == Trigger::Automatic {
+                let target = plan.target;
+                self.trigger = Trigger::AfterSpace;
+                return SwitchFutureLayout(target);
+            }
+            if !self.resume(engine) {
+                self.reset(engine);
+            }
+        }
         if action == Action::Arm {
+            self.trigger = Trigger::Manual;
             return None;
         }
         if action == Action::Manual {
@@ -124,6 +176,7 @@ impl Typing {
                 }
                 _ => Replacement::capture(engine, target),
             };
+            self.trigger = Trigger::Manual;
             plan.trailing = self.trailing;
             self.plan = Plan::Pending(plan);
             return engine.force_switch_layout().action.clone();
@@ -167,9 +220,9 @@ impl Typing {
                 engine.reset_token();
                 return ResetToken;
             }
-            Action::Boundary | Action::Bypass => {
+            Action::Space | Action::Boundary | Action::Bypass => {
                 self.edited = false;
-                engine.observe(if action == Action::Boundary {
+                engine.observe(if action != Action::Bypass {
                     InputEvent::EndToken
                 } else {
                     InputEvent::HostBypass
@@ -179,6 +232,7 @@ impl Typing {
         };
         let action = output.action.clone();
         if let SwitchFutureLayout(target) = action {
+            self.trigger = Trigger::Automatic;
             self.plan = Plan::Pending(Replacement::capture(engine, target));
         }
         action
@@ -194,6 +248,61 @@ impl Typing {
         } else {
             None
         }
+    }
+
+    /// Both adapters must validate the same bounded snapshot before dispatch.
+    /// The caller proves field identity and one UTF-16 unit of caret movement
+    /// on the optional second read. No read retries are allowed after submit.
+    pub fn prepare<'a>(
+        &mut self,
+        engine: &Engine,
+        sample: &'a Snapshot,
+        retry: bool,
+    ) -> Result<Word<'a>, Check> {
+        let limit = engine.config().max_token_len;
+        let plan = self.pending().ok_or(Check::Reject)?;
+        if !retry && self.trigger != Trigger::Manual && !engine.host_context().bypasses_engine() {
+            let original = plan.inverse_text.as_str();
+            let prior = match self.trigger {
+                Trigger::AfterSpace => Some(original),
+                _ => original
+                    .char_indices()
+                    .next_back()
+                    .filter(|(n, c)| *n != 0 && c.len_utf16() == 1)
+                    .map(|(n, _)| &original[..n]),
+            };
+            if let Some(prior) = prior
+                && !prior.is_empty()
+                && sample
+                    .word(limit)
+                    .is_some_and(|w| w.trailing == 0 && w.text == prior)
+            {
+                return Err(Check::Wait(5));
+            }
+        }
+        if self.trigger == Trigger::AfterSpace {
+            let word = sample.through_space(limit).ok_or(Check::Reject)?;
+            let (offset, delimiter) = word.text.char_indices().next_back().ok_or(Check::Reject)?;
+            if !self.verify_word(engine, &word.text[..offset], 0, false) {
+                return Err(Check::Reject);
+            }
+            let Plan::Pending(plan) = &mut self.plan else {
+                return Err(Check::Reject);
+            };
+            plan.text.push(delimiter);
+            plan.inverse_text.push(delimiter);
+            plan.delete += 1;
+            return Ok(word);
+        }
+        let word = sample.word(limit).ok_or(Check::Reject)?;
+        self.verify_word(
+            engine,
+            word.text,
+            word.trailing,
+            self.trigger == Trigger::Manual,
+        )
+        .then_some(word)
+        .ok_or(Check::Reject)
     }
 
     /// A suffix may be stale after deletion. Only a manual request may
@@ -261,6 +370,25 @@ impl Typing {
         }
     }
 
+    /// The OS may acknowledge a switch before publishing the new source.
+    /// Poll only the unchanged original source. A third source wins immediately.
+    pub fn check_source(
+        &mut self,
+        engine: &mut Engine,
+        active: u64,
+        elapsed_ms: u64,
+    ) -> Result<(), Check> {
+        if matches!(self.plan, Plan::Submitted(_))
+            && self.pair().is_some_and(|p| p.active.id == active)
+            && elapsed_ms < 250
+        {
+            return Err(Check::Wait(2));
+        }
+        self.confirm(engine, active)
+            .then_some(())
+            .ok_or(Check::Reject)
+    }
+
     /// Called only after the host has verified both the edit and OS source.
     pub fn confirm(&mut self, engine: &mut Engine, active: u64) -> bool {
         if !matches!(self.plan, Plan::Submitted(_)) {
@@ -280,7 +408,8 @@ impl Typing {
         engine.reset_layout(plan.target);
         self.edited = false;
         self.trailing = plan.trailing;
-        if plan.delete != 0 {
+        self.disallow_empty = false;
+        if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
             self.plan = Plan::Confirmed(plan);
         }
         true

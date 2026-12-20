@@ -43,7 +43,7 @@ executable. Your personal configuration and language packs are separate.
   password status, composition, editability and caret. Left Alt down and up
   share a request generation. Only a recent field check enables menu suppression.
   The worker independently validates the field and caret before editing. Chords and injected input never request a correction.
-- The worker samples up to the token limit plus one character on each side.
+- The worker samples up to the token limit plus a boundary on each side and room for a pending delimiter.
   Manual correction after deletion uses the entire current word, including
   any suffix following the caret. All possible positions for a character must
   agree when physical history is incomplete. Automatic correction needs the
@@ -61,9 +61,9 @@ executable. Your personal configuration and language packs are separate.
   when its entire document and value match the target word. Without a safe
   operation TypeClaw skips the field. The editor controls Undo grouping.
 - Windows schedules corrections after 15 ms, or 80 ms for automatic
-  correction when keys arrive less than 60 ms apart. New input interrupts
-  the wait. UI Automation runs on the worker. If a text provider starts
-  late, the worker can recheck the same focused element. After selection,
+  correction when keys arrive less than 60 ms apart. A plain Space can
+  complete a queued word after 8 ms. Other input interrupts the wait.
+  UI Automation runs on the worker. If a text provider starts late, the worker can recheck the same focused element. After selection,
   insertion or caret restoration, it can repeat a read only while the exact
   previous state remains visible. A focus change or unexpected range cancels
   the remaining steps. Only verified text and caret restoration allow a

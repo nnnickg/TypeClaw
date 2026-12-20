@@ -20,6 +20,8 @@
 
 #define TC_EVENT_RIGHT 6
 
+#define TC_EVENT_SPACE 7
+
 #define TC_MOD_CAPS 16
 
 #define TC_MOD_SHIFT 1
@@ -71,6 +73,12 @@
 typedef struct TcEngine TcEngine;
 
 typedef struct TcHostConfig TcHostConfig;
+
+typedef struct {
+    uint8_t ready;
+    uint32_t retry_ms;
+    size_t trailing;
+} TcEditCheck;
 
 typedef struct {
     size_t min_token_len;
@@ -155,6 +163,41 @@ uint64_t typeclaw_sources_bind(TcEngine *engine,
                                uint64_t active,
                                uint64_t english,
                                uint64_t secondary);
+
+/**
+ * # Safety
+ * The engine must be live.
+ */
+uint8_t typeclaw_engine_queued_automatic(const TcEngine *engine);
+
+/**
+ * # Safety
+ * The engine must be live.
+ */
+uint32_t typeclaw_engine_delay_ms(const TcEngine *engine, uint64_t interval_us);
+
+/**
+ * # Safety
+ * The engine must be live.
+ */
+size_t typeclaw_engine_sample_radius(const TcEngine *engine);
+
+/**
+ * Verify the bounded editor sample before taking a native replacement.
+ * # Safety
+ * The engine must be exclusively borrowed and sample readable for count UTF-16 units.
+ */
+TcEditCheck typeclaw_engine_prepare_edit(TcEngine *engine,
+                                         const uint16_t *sample,
+                                         size_t count,
+                                         size_t caret,
+                                         uint8_t retry);
+
+/**
+ * # Safety
+ * The engine must be live and exclusively borrowed. Pass the observed OS source.
+ */
+TcEditCheck typeclaw_engine_check_source(TcEngine *engine, uint64_t active, uint64_t elapsed_ms);
 
 /**
  * Continue a pending native token only before the host has started editing.

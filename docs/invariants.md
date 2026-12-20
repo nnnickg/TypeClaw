@@ -1,7 +1,6 @@
 # Core Invariants
 
-This is the Rust core and host contract. The macOS observer agent should be
-written against this file, not against CLI convenience behavior.
+This contract applies to the Rust core and both native hosts.
 
 ## Language Pair
 
@@ -37,8 +36,10 @@ written against this file, not against CLI convenience behavior.
   letters.
 - TypeClaw may update internal token state and inferred future layout on every
   key. It may perform one host token replacement when a switch decision is made.
-- Manual Option switching changes future layout state and resets the observed
-  token. If a token is active, the macOS host may replace that token once.
+- Standalone Option and Left Alt use the same manual correction rules.
+  A successful correction changes the real source for subsequent typing.
+  Moving the caret within a tracked word preserves its verified offset.
+  Merely clicking into an unrelated existing word never authorizes editing it.
 
 ## Token State
 
@@ -77,6 +78,12 @@ written against this file, not against CLI convenience behavior.
   change, new input, validation failure) must re-synchronize the engine with
   the actual input source (`reset_layout`); otherwise the engine keeps scoring
   against a layout the user is not typing in and never re-emits the switch.
+- A plain Space can complete a queued automatic edit. The editor must
+  expose the full token and delimiter. Ordinary boundaries never switch
+  back to the previous source.
+- Only `Typing::check_source` confirming the exact destination completes
+  a native switch. The next physical key must use that source, including
+  after a manual toggle, deletion or Space.
 - `None` and `ResetToken` do not authorize document mutation.
 
 ## Switching Rules

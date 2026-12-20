@@ -1,4 +1,4 @@
-//! Editor timing shared by the native hosts. Delays apply to queued work only.
+//! Bounded editor snapshots and timing shared by both native hosts.
 pub const READBACK_TIMEOUT_MS: u32 = 150;
 
 /// Give a burst time to finish before selecting what may be a word prefix.
@@ -43,6 +43,39 @@ impl Snapshot {
         left.push_str(right);
         Self { text: left, caret }
     }
+
+    pub fn from_utf16(sample: &[u16], caret: usize) -> Option<Self> {
+        let (left, right) = sample.split_at_checked(caret)?;
+        Some(Self::new(
+            String::from_utf16(left).ok()?,
+            &String::from_utf16(right).ok()?,
+        ))
+    }
+
+    /// Include the verified space in the same edit. Otherwise the next
+    /// physical key could land between the replacement and its delimiter.
+    pub(crate) fn through_space(&self, limit: usize) -> Option<Word<'_>> {
+        let (left, right) = self.text.split_at(self.caret);
+        let prior = left.strip_suffix([' ', '\u{a0}'])?;
+        let head = prior.rsplit(char::is_whitespace).next()?;
+        if head.is_empty() || head.encode_utf16().count() > limit {
+            return None;
+        }
+        let start = prior.len() - head.len();
+        Some(Word {
+            prefix: &left[..start],
+            text: &left[start..],
+            suffix: right,
+            trailing: 0,
+            limit: limit + 2,
+        })
+    }
+
+    /// A whole-value setter can reset the caret to either boundary.
+    pub fn whole_trailing(&self, expected: &str) -> Option<usize> {
+        (self.text == expected).then(|| self.text[self.caret..].encode_utf16().count())
+    }
+
     pub fn word(&self, limit: usize) -> Option<Word<'_>> {
         let (left, right) = self.text.split_at(self.caret);
         let head = left.rsplit(char::is_whitespace).next()?;
@@ -107,5 +140,31 @@ mod tests {
             [1, 2, 4, 8, 12, 12, 0, 0]
         );
         assert_eq!(readback_delay_ms(u32::MAX), 0);
+    }
+
+    #[test]
+    fn utf16_editor_samples_preserve_both_sides_without_splitting_a_scalar()
+    -> Result<(), &'static str> {
+        let units: Vec<_> = "💡 pot end".encode_utf16().collect();
+        for position in 3..=6 {
+            let s = Snapshot::from_utf16(&units, position).ok_or("sample")?;
+            let word = s.word(3).ok_or("word")?;
+            assert_eq!((word.text, word.trailing), ("pot", 6 - position));
+            assert!(s.word(2).is_none());
+        }
+        assert!(Snapshot::from_utf16(&units, 1).is_none());
+        assert!(Snapshot::from_utf16(&units, units.len() + 1).is_none());
+        assert_eq!(
+            Snapshot::new("port ".into(), "")
+                .word(4)
+                .ok_or("empty")?
+                .text,
+            ""
+        );
+        assert_eq!(
+            Snapshot::new(String::new(), "word ").whole_trailing("word "),
+            Some(5)
+        );
+        Ok(())
     }
 }

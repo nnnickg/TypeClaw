@@ -350,3 +350,118 @@ fn stale_history_cannot_authorize_a_reverse_switch() {
         assert!(!typing.verify_word(&engine, "зщке", 0, true));
     }
 }
+
+#[test]
+fn manual_and_automatic_edits_keep_the_destination_for_the_next_word() {
+    use PhysicalKey::*;
+    for manual in [true, false] {
+        for separator in [" ", "\u{a0}"] {
+            let (mut engine, mut pair) = fixture().unwrap();
+            pair.active.id = 37;
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 3, Some(pair));
+            let (before, after) = if manual {
+                press(&mut typing, &mut engine, &[P, O, R, T]);
+                typing.observe(&mut engine, Action::Left);
+                typing.observe(&mut engine, Action::Arm);
+                typing.observe(&mut engine, Action::Manual);
+                (
+                    Snapshot::new("before por".into(), "t after"),
+                    "зщке".to_owned(),
+                )
+            } else {
+                for key in [G, H, S, D, B, N] {
+                    typing.observe(&mut engine, letter(key));
+                }
+                assert!(typing.queued_automatic());
+                assert_eq!(
+                    typing.observe(&mut engine, Action::Space),
+                    ObservationAction::SwitchFutureLayout(Layout::Secondary)
+                );
+                assert_eq!(typing.delay_ms(38_000), 8);
+                let old = Snapshot::new("before ghsdbn".into(), "");
+                assert_eq!(typing.prepare(&engine, &old, false), Err(Check::Wait(5)));
+                assert_eq!(typing.prepare(&engine, &old, true), Err(Check::Reject));
+                (
+                    Snapshot::new(format!("before ghsdbn{separator}"), "after"),
+                    format!("привіт{separator}"),
+                )
+            };
+            let word = typing.prepare(&engine, &before, !manual).unwrap();
+            let edit = typing.submit().unwrap();
+            assert_eq!(edit.text, after);
+            assert_eq!(edit.inverse_text, word.text);
+            assert_eq!(edit.trailing, usize::from(manual));
+            assert!(!typing.resume(&mut engine));
+            assert_eq!(typing.check_source(&mut engine, 37, 0), Err(Check::Wait(2)));
+            assert_eq!(typing.check_source(&mut engine, 2, 4), Ok(()));
+            if manual {
+                typing.observe(&mut engine, Action::Right);
+                typing.observe(&mut engine, Action::Space);
+            }
+            // One physical key cannot trigger a second automatic correction.
+            assert_eq!(
+                typing.observe(&mut engine, letter(P)),
+                ObservationAction::None
+            );
+            assert_eq!(engine.current_layout(), Layout::Secondary);
+            assert_eq!(typing.pair().unwrap().active.id, 2);
+            typing.observe(&mut engine, Action::Manual);
+            let sample = Snapshot::new("з".into(), "");
+            typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!(typing.submit().unwrap().text, "p");
+            assert_eq!(typing.check_source(&mut engine, 37, 0), Ok(()));
+            typing.observe(&mut engine, Action::Space);
+            typing.observe(&mut engine, letter(P));
+            assert_eq!(engine.current_layout(), Layout::English);
+            assert_eq!(typing.pair().unwrap().active.id, 37);
+        }
+    }
+}
+
+#[test]
+fn only_an_exact_unmodified_space_can_complete_a_queued_automatic_edit() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    for action in [Action::Space, Action::Boundary, Action::Bypass] {
+        press(&mut typing, &mut engine, &[G, H, S, D]);
+        let prior = Snapshot::new("ghs".into(), "");
+        assert_eq!(typing.prepare(&engine, &prior, false), Err(Check::Wait(5)));
+        assert_eq!(typing.prepare(&engine, &prior, true), Err(Check::Reject));
+        typing.observe(&mut engine, action);
+        for bad in ["ghsd\t", "ghsd\n", "ghsd  ", "ghsdx ", "xghsd ", "ghs "] {
+            assert_eq!(
+                typing.prepare(&engine, &Snapshot::new(bad.into(), ""), false),
+                Err(Check::Reject)
+            );
+        }
+        typing.observe(&mut engine, Action::Space);
+        assert!(typing.pending().is_none());
+        assert_eq!(engine.current_layout(), Layout::English);
+    }
+}
+
+#[test]
+fn a_different_source_or_expired_request_never_confirms_a_switch() {
+    for (id, elapsed) in [(1, 250), (3, 1), (0, 10)] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        typing.observe(&mut engine, Action::Manual);
+        typing
+            .prepare(&engine, &Snapshot::new(String::new(), ""), false)
+            .unwrap();
+        assert_eq!(typing.submit().unwrap().delete, 0);
+        assert_eq!(
+            typing.check_source(&mut engine, id, elapsed),
+            Err(Check::Reject)
+        );
+        assert_eq!(
+            typing.check_source(&mut engine, 2, elapsed),
+            Err(Check::Reject)
+        );
+        assert_eq!(engine.current_layout(), Layout::English);
+    }
+}

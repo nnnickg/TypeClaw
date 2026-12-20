@@ -45,17 +45,30 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(shifted.text, "Б")
     }
 
-    func testWordAfterDeletionIncludesBothSidesOfCaret() throws {
-        let text = "one\npot end"
-        for position in 4...7 {
-            let word = try XCTUnwrap(EditorCaret.word(in: text, caret: position, limit: 3))
-            XCTAssertEqual(word.text, "pot")
-            XCTAssertEqual(word.trailing, 7 - position)
-        }
-        XCTAssertNil(EditorCaret.word(in: "port", caret: 2, limit: 3))
-        XCTAssertNil(EditorCaret.word(in: "port", caret: 5, limit: 4))
-        XCTAssertEqual(EditorCaret.word(in: "port ", caret: 5, limit: 4)?.text, "")
-        XCTAssertEqual(EditorCaret.word(in: "💡 pot", caret: 4, limit: 3)?.trailing, 2)
+    func testAgentPreparesTheWholeWordOnBothSidesOfTheCaret() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        for key: UInt8 in [15, 14, 17, 19] { _ = try engine.observe(physicalKey: key) }
+        try engine.observeArrow(left: true)
+        _ = try engine.forceSwitchLayout()
+        let sample = Array("💡 before port after".utf16)
+        let position = "💡 before por".utf16.count
+        XCTAssertEqual(engine.prepareEdit(sample, caret: position + 1).ready, 0)
+        let check = engine.prepareEdit(sample, caret: position)
+        XCTAssertEqual(check.ready, 1)
+        XCTAssertEqual(check.trailing, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
+        XCTAssertGreaterThan(engine.checkSource(1, elapsedMs: 0).retry_ms, 0)
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 2).ready, 1)
+        try engine.observeArrow(left: false)
+        _ = try engine.observeSpace()
+        _ = try engine.observe(physicalKey: 15)
+        XCTAssertEqual(try engine.currentLayout, .secondary)
+        _ = try engine.forceSwitchLayout()
+        XCTAssertEqual(engine.takePendingReplacement()?.inverseText, "з")
     }
 
     func testEditedWordAfterManualSwitchUsesBoundMaps() throws {
@@ -68,17 +81,24 @@ final class KeyboardSourceTests: XCTestCase {
         _ = try engine.forceSwitchLayout()
         XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
         XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
-        _ = try engine.observeBackspace()
-        XCTAssertEqual(engine.tokenLength, 0)
-        XCTAssertEqual(engine.convertEditedWord("зщк"), "por")
-        XCTAssertEqual(engine.convertEditedWord("Зще"), "Pot")
-        XCTAssertNil(engine.convertEditedWord("з2к"))
-        XCTAssertNil(engine.convertEditedWord("зpк"))
+        func edited(_ word: String) throws -> String? {
+            engine.resetToken()
+            _ = try engine.observeBackspace()
+            XCTAssertEqual(engine.tokenLength, 0)
+            _ = try engine.forceSwitchLayout()
+            let check = engine.prepareEdit(Array(word.utf16), caret: word.utf16.count)
+            guard check.ready != 0 else { return nil }
+            return engine.takePendingReplacement()?.text
+        }
+        XCTAssertEqual(try edited("зщк"), "por")
+        XCTAssertEqual(try edited("Зще"), "Pot")
+        XCTAssertNil(try edited("з2к"))
+        XCTAssertNil(try edited("зpк"))
         engine.setHostContext(flags: typeclaw_ffi_context_secure_input())
-        XCTAssertNil(engine.convertEditedWord("зщк"))
+        XCTAssertNil(try edited("зщк"))
         engine.setHostContext(flags: 0)
         engine.clearSources()
-        XCTAssertNil(engine.convertEditedWord("зщк"))
+        XCTAssertNil(try edited("зщк"))
     }
 
     func testRepeatedManualSwitchesKeepCaretAndSource() throws {
@@ -96,8 +116,9 @@ final class KeyboardSourceTests: XCTestCase {
                 ("port", "зщке", 2), ("зщке", "port", 7), ("port", "зщке", 2)
             ] {
                 _ = try engine.forceSwitchLayout()
-                XCTAssertEqual(engine.needsWord, trailing != 0)
-                XCTAssertTrue(engine.verifyManualWord(before, trailing: trailing))
+                let check = engine.prepareEdit(Array(before.utf16), caret: before.utf16.count - trailing)
+                XCTAssertEqual(check.ready, 1)
+                XCTAssertEqual(check.trailing, trailing)
                 XCTAssertEqual(engine.takePendingReplacement()?.text, after)
                 XCTAssertNil(engine.takePendingReplacement())
                 XCTAssertTrue(engine.confirmSource(target))
@@ -116,51 +137,39 @@ final class KeyboardSourceTests: XCTestCase {
             if forward { try engine.observeForwardDelete() } else { _ = try engine.observeBackspace() }
             _ = try engine.observe(physicalKey: 17)
             _ = try engine.forceSwitchLayout()
-            XCTAssertTrue(engine.needsWord)
-            XCTAssertFalse(engine.verifyManualWord("a2b", trailing: 1))
-            XCTAssertTrue(engine.verifyManualWord("port", trailing: 1))
+            XCTAssertEqual(engine.prepareEdit(Array("a2b".utf16), caret: 2).ready, 0)
+            XCTAssertEqual(engine.prepareEdit(Array("port".utf16), caret: 3).ready, 1)
             XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
             XCTAssertTrue(engine.confirmSource(2))
             _ = engine.bindSource(context: 2, active: 2)
             _ = try engine.forceSwitchLayout()
-            XCTAssertFalse(engine.verifyManualWord("зщке", trailing: 1))
+            XCTAssertEqual(engine.prepareEdit(Array("зщке".utf16), caret: 3).ready, 0)
         }
     }
 
-    func testOnlyTheImmediatePrecedingAutomaticStateCanWaitForAccessibility() {
-        XCTAssertEqual(QueuedCorrection.automatic.previousWord("port"), "por")
-        XCTAssertEqual(QueuedCorrection.afterSpace.previousWord("port"), "port")
-        XCTAssertNil(QueuedCorrection.manual.previousWord("port"))
-        XCTAssertNil(QueuedCorrection.automatic.previousWord("p"))
-        XCTAssertNil(QueuedCorrection.automatic.previousWord("ab💡"))
-    }
-
-    func testOnlyOnePlainSpaceCanFinishPendingAutomaticWord() throws {
-        XCTAssertTrue(QueuedCorrection.automatic.canFinishOnSpace(true))
-        XCTAssertFalse(QueuedCorrection.automatic.canFinishOnSpace(false))
-        XCTAssertFalse(QueuedCorrection.manual.canFinishOnSpace(true))
-        XCTAssertFalse(QueuedCorrection.afterSpace.canFinishOnSpace(true))
-        for space in [" ", "\u{a0}"] {
-            XCTAssertEqual(EditorCaret.verifiedSpace(space), space)
-        }
-        for other: String? in [nil, "", "  ", "\t", "\n", "x"] {
-            XCTAssertNil(EditorCaret.verifiedSpace(other))
-        }
-
+    func testAutomaticSpaceAndDelayedCaretUseTheConfirmedSourceForTheNextKey() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()
         engine.addSource(id: 1, map: try native("ABC"))
         engine.addSource(id: 2, map: try native("Ukrainian"))
         XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
         for key: UInt8 in [6, 7, 18, 3] { _ = try engine.observe(physicalKey: key) }
+        XCTAssertTrue(engine.queuedAutomatic)
+        XCTAssertEqual(try engine.observeSpace(), .switchFutureLayout(.secondary))
+        XCTAssertFalse(engine.queuedAutomatic)
+        XCTAssertEqual(engine.correctionDelay(intervalUs: 38_000), 8)
+        XCTAssertGreaterThan(engine.prepareEdit(Array("ghsd".utf16), caret: 4).retry_ms, 0)
+        XCTAssertEqual(engine.prepareEdit(Array("ghsd ".utf16), caret: 5, retry: true).ready, 1)
         let plan = try XCTUnwrap(engine.takePendingReplacement())
-        XCTAssertEqual(plan.inverseText, "ghsd")
-        XCTAssertEqual(plan.text, "прив")
+        XCTAssertEqual(plan.inverseText, "ghsd ")
+        XCTAssertEqual(plan.text, "прив ")
+        XCTAssertFalse(engine.resumeUncommittedToken())
         XCTAssertTrue(engine.confirmSource(2))
-        engine.resetToken()
-        engine.forgetToggle()
-        _ = try engine.observe(physicalKey: 6)
-        XCTAssertEqual(engine.tokenLength, 1)
+        XCTAssertEqual(engine.tokenLength, 0)
+        XCTAssertEqual(try engine.observe(physicalKey: 15), .none)
+        XCTAssertEqual(try engine.currentLayout, .secondary)
+        _ = try engine.forceSwitchLayout()
+        XCTAssertEqual(engine.takePendingReplacement()?.inverseText, "з")
     }
 
     func testBundledPackOnNativeMaps() throws {
@@ -173,8 +182,8 @@ final class KeyboardSourceTests: XCTestCase {
             XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
             for key: UInt8 in [6, 7, 18, 3, 1, 13] {
                 if try engine.observe(physicalKey: key) == .switchFutureLayout(.secondary) {
-                    let plan = try XCTUnwrap(engine.takePendingReplacement())
                     if engine.tokenLength == 6 {
+                        let plan = try XCTUnwrap(engine.takePendingReplacement())
                         XCTAssertEqual(plan.inverseText, "ghsdbn")
                         XCTAssertEqual(plan.text, "привіт")
                     } else {

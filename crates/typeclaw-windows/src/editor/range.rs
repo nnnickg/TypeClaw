@@ -317,6 +317,14 @@ impl Position {
         Ok(())
     }
 
+    pub fn follows(&self, previous: &Self) -> bool {
+        if let Some(old) = previous.native {
+            return self.native == old.checked_add(1);
+        }
+        moved(&previous.point, 0, 1)
+            .is_ok_and(|range| compare(&range, END, &self.point, END) == Ok(0))
+    }
+
     pub fn matches(&self, other: &Self) -> bool {
         self.native == other.native && self.same_ui_position(other)
     }
