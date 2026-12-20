@@ -127,6 +127,14 @@ final class KeyboardSourceTests: XCTestCase {
         }
     }
 
+    func testOnlyTheImmediatePrecedingAutomaticStateCanWaitForAccessibility() {
+        XCTAssertEqual(QueuedCorrection.automatic.previousWord("port"), "por")
+        XCTAssertEqual(QueuedCorrection.afterSpace.previousWord("port"), "port")
+        XCTAssertNil(QueuedCorrection.manual.previousWord("port"))
+        XCTAssertNil(QueuedCorrection.automatic.previousWord("p"))
+        XCTAssertNil(QueuedCorrection.automatic.previousWord("ab💡"))
+    }
+
     func testOnlyOnePlainSpaceCanFinishPendingAutomaticWord() throws {
         XCTAssertTrue(QueuedCorrection.automatic.canFinishOnSpace(true))
         XCTAssertFalse(QueuedCorrection.automatic.canFinishOnSpace(false))

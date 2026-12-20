@@ -585,14 +585,15 @@ private final class TypeClawAgent: NSObject {
         // Avoid selecting a prefix during a burst. Leave normal typing and
         // manual taps on the original short delay.
         let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
-        let delay = kind == .afterSpace ? 4 : typeclaw_correction_delay_ms(kind == .manual ? 1 : 0, UInt64(gap * 1_000_000))
+        let delay = kind == .afterSpace ? 8 : typeclaw_correction_delay_ms(kind == .manual ? 1 : 0, UInt64(gap * 1_000_000))
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: workItem)
     }
 
     private func completeInputSourceSelection(
         focus: ReplacementFocus,
         kind: QueuedCorrection,
-        replacementGeneration capturedReplacementGeneration: UInt64
+        replacementGeneration capturedReplacementGeneration: UInt64,
+        pendingRead: (plan: TypeClawReplacement, previous: EditorCaret)? = nil
     ) {
         guard capturedReplacementGeneration == replacementGeneration else {
             abandonPendingLayoutSwitch(reason: "selectionGenerationStale")
@@ -614,7 +615,7 @@ private final class TypeClawAgent: NSObject {
         }
         let empty = kind == .manual && !engine.hasReplacement &&
             engine.verifyManualWord("", trailing: 0)
-        guard let plan = engine.takePendingReplacement() else {
+        guard let plan = pendingRead?.plan ?? engine.takePendingReplacement() else {
             guard empty, EditorCaret(field, expecting: "") != nil else {
                 abandonPendingLayoutSwitch(reason: "noValidatedToken")
                 return
@@ -623,8 +624,29 @@ private final class TypeClawAgent: NSObject {
             return
         }
         guard let original = plan.inverseText, !original.isEmpty,
-              original.utf16.count == plan.deleteCount, plan.deleteCount == plan.text.utf16.count,
-              let caret = EditorCaret(field, expecting: original, trailing: trailing, afterSpace: kind == .afterSpace) else {
+              original.utf16.count == plan.deleteCount, plan.deleteCount == plan.text.utf16.count else {
+            abandonPendingLayoutSwitch(reason: "invalidPlan")
+            return
+        }
+        guard let caret = EditorCaret(field, expecting: original, trailing: trailing, afterSpace: kind == .afterSpace) else {
+            // AX can still show the exact state before the last key. Allow
+            // one more read before selection, never a second write.
+            if pendingRead == nil, let prior = kind.previousWord(original),
+               let previous = EditorCaret(field, expecting: prior) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
+                    guard let self, self.engineSwitchAwaitingSelection,
+                          self.replacementGeneration == capturedReplacementGeneration else { return }
+                    self.completeInputSourceSelection(
+                        focus: focus, kind: kind, replacementGeneration: capturedReplacementGeneration,
+                        pendingRead: (plan, previous)
+                    )
+                }
+                return
+            }
+            abandonPendingLayoutSwitch(reason: "caretMismatch")
+            return
+        }
+        if let pendingRead, !caret.follows(pendingRead.previous) {
             abandonPendingLayoutSwitch(reason: "caretMismatch")
             return
         }

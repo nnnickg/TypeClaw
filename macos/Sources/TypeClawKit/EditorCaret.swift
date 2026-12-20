@@ -8,6 +8,16 @@ public enum QueuedCorrection {
     public func canFinishOnSpace(_ plainSpace: Bool) -> Bool {
         self == .automatic && plainSpace
     }
+
+    public func previousWord(_ original: String) -> String? {
+        switch self {
+        case .manual: return nil
+        case .afterSpace: return original
+        case .automatic:
+            guard original.count > 1, original.last?.utf16.count == 1 else { return nil }
+            return String(original.dropLast())
+        }
+    }
 }
 
 /// Validate a bounded range, never fetch the field's full value.
@@ -95,6 +105,10 @@ public struct EditorCaret {
               AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
                                                           parameter, &value) == .success else { return nil }
         return value as? String
+    }
+
+    public func follows(_ previous: EditorCaret) -> Bool {
+        CFEqual(element, previous.element) && position == previous.position + 1
     }
 
     public func matches(_ text: String) -> Bool {
