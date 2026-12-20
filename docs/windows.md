@@ -51,21 +51,21 @@ executable. Your personal configuration and language packs are separate.
 - Native controls use one undoable EM_REPLACESEL. Word document panes use
   [Office's window object](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromwindow)
   and [Range.Text](https://learn.microsoft.com/en-us/office/vba/api/word.range.text).
-  Other editors must expose a writable, selectable
-  [UI Automation text range](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-about-text-and-textrange-patterns).
-  TypeClaw selects that range and delivers WM_CHAR directly to the focused
-  Unicode window, checking focus between characters and verifying the final text. No clipboard, whole-document rewrite,
-  global text injection or duplicate writes. The editor controls Undo grouping.
+  Other editors need both a verifiable text range and a writable
+  [UI Automation value](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue).
+  The word must cover the entire document range and match the value exactly.
+  TypeClaw sends a single value update without first selecting text. It skips
+  fields containing surrounding text. The editor controls Undo grouping.
 - Both hosts schedule corrections after 15 ms, or 80 ms for automatic
   correction when keys arrive less than 60 ms apart. New input interrupts
   the wait. UI Automation runs on the worker. If a text provider starts
   late, the worker can recheck the same focused element. After selection,
   insertion or caret restoration, it can repeat a read only while the exact
-  previous state or an expected partial result remains visible. A focus change or unexpected range cancels
-  the remaining steps. A rejected or interrupted edit can leave
-  a selection or partial text. Only verified text and caret restoration allow
-  a layout request. Its actual thread HKL is checked separately. A physical
-  key colliding with a selection waits up to 32 ms for cleanup or completion.
+  previous state remains visible. A focus change or unexpected range cancels
+  the remaining steps. Only verified text and caret restoration allow a
+  layout request. The agent confirms the thread HKL separately. A colliding
+  key can wait up to 32 ms, or 150 ms for an in-flight UIA value setter.
+  A stalled provider may still complete late. The agent never retries a write.
   See the [Windows regression check](windows-regression.md).
 - Test in scratch documents only. See the [physical results and checklist](windows-acceptance.md)
   for unverified fields and expected exclusions.
@@ -90,6 +90,9 @@ disable_auto_bundle_ids = ["notepad.exe"]
 ```
 
 ## Opt-in diagnostics
+
+For a field-specific report use `check-editors.cmd` in the Windows test build.
+See [stage reports](windows-regression.md#reading-a-stage-report).
 
 Quit the tray agent first. In PowerShell, start a fresh session with a new file.
 

@@ -117,13 +117,6 @@ impl Snapshot {
         })
     }
 
-    pub fn confirms_prefix(&self, old: &Word, replacement: &str) -> bool {
-        replacement
-            .char_indices()
-            .skip(1)
-            .any(|(end, _)| self.confirms(old, &replacement[..end]))
-    }
-
     // Compare the surrounding text too. As the caret moves the bounded
     // samples can include more context on one side and less on the other.
     pub fn confirms(&self, old: &Word, inserted: &str) -> bool {
@@ -177,9 +170,6 @@ mod tests {
         assert!(Snapshot::new("xxa з".into(), " end!").confirms(&w, "з"));
         assert!(Snapshot::new(" зщке".into(), " end!").confirms(&w, "зщке"));
         assert!(!Snapshot::new("xxb з".into(), " end!").confirms(&w, "з"));
-        assert!(Snapshot::new("xxa з".into(), " end!").confirms_prefix(&w, "зщке"));
-        assert!(!Snapshot::new("xxa е".into(), " end!").confirms_prefix(&w, "зщке"));
-        assert!(!Snapshot::new("xxa з".into(), " new!").confirms_prefix(&w, "зщке"));
         assert!(!Snapshot::new(" зщке".into(), " end").confirms(
             &Snapshot::new("por".into(), "t").word(12).ok_or("word")?,
             "зщке"

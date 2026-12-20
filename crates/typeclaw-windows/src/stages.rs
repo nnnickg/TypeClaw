@@ -1,0 +1,246 @@
+// One opt-in file per scratch session. The worker emits outcomes only,
+// coalescing ordinary typing within each field. No event or UIA strings.
+use crate::{diagnostics::Reason, host::Request, word::Action};
+use std::{
+    fs::File,
+    io::{self, Write},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Focus,
+    InputMethod,
+    ProcessPolicy,
+    FocusedElement,
+    FieldSafety,
+    OwnerPolicy,
+    Ancestry,
+    AncestorClass,
+    AncestorRole,
+    AncestorId,
+    AncestorName,
+    LogRole,
+    TerminalClass,
+    WindowAnchor,
+    TextPattern,
+    SelectionSupport,
+    Writable,
+    Context,
+    SourcePair,
+    ManualArm,
+    Coalesce,
+    Caret,
+    ManualMatch,
+    Word,
+    Plan,
+    Revalidate,
+    Range,
+    NativeEdit,
+    OfficeSelect,
+    OfficeWrite,
+    ValuePattern,
+    ValueExtent,
+    ValueCompare,
+    ValueCommit,
+    ValueWrite,
+    ValueReadback,
+    ValuePartial,
+    ValueUnexpected,
+    ValueAppliedAfterError,
+    VerifyEdit,
+    RestoreCaret,
+    BeforeLayout,
+    LayoutRequest,
+    LayoutConfirm,
+    Confirmed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Route {
+    #[default]
+    Unknown,
+    Native,
+    Office,
+    Uia,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Stage,
+    pub route: Route,
+    pub field: u64,
+    pub alt_unverified: bool,
+}
+
+#[derive(Default)]
+pub struct Attempts {
+    number: u64,
+    previous: Option<(Instant, bool, Progress, Option<Reason>)>,
+}
+
+impl Attempts {
+    fn write(
+        &mut self,
+        file: &mut impl Write,
+        (now, action, hkl): (Instant, Action, usize),
+        progress: Progress,
+        result: Result<bool, Reason>,
+        collision: crate::selection::Collision,
+    ) -> io::Result<()> {
+        let manual = matches!(action, Action::Arm | Action::Manual);
+        let error = result.err();
+        // Queue invalidations are normal while the physical token is growing.
+        if !manual
+            && collision == crate::selection::Collision::None
+            && (result == Ok(false)
+                || (error == Some(Reason::StaleRequest)
+                    && matches!(
+                        progress.stage,
+                        Stage::Focus | Stage::Context | Stage::Coalesce | Stage::TextPattern
+                    )))
+        {
+            return Ok(());
+        }
+        let previous = self.previous.replace((now, manual, progress, error));
+        let same = previous.is_some_and(|(at, mode, p, _)| {
+            mode == manual
+                && p.field == progress.field
+                && now.saturating_duration_since(at) < Duration::from_secs(1)
+                && action != Action::Arm
+                && p.stage != Stage::Confirmed
+        });
+        if !same {
+            self.number += 1;
+        } else if collision == crate::selection::Collision::None
+            && previous.is_some_and(|(_, _, p, e)| p == progress && e == error)
+        {
+            return Ok(());
+        }
+        let mode = if manual { "manual" } else { "auto" };
+        let hint = if progress.alt_unverified {
+            " menu=alt_not_verified"
+        } else {
+            ""
+        };
+        let (code, _, os) = match error {
+            Some(e) => e.parts(),
+            None => (
+                if result == Ok(true) {
+                    "corrected"
+                } else if progress.stage == Stage::Confirmed {
+                    "switched"
+                } else {
+                    "ready"
+                },
+                None,
+                0,
+            ),
+        };
+        writeln!(
+            file,
+            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}",
+            self.number,
+            progress.field,
+            mode,
+            hkl,
+            progress.route,
+            progress.stage,
+            code,
+            os,
+            collision
+        )
+    }
+}
+
+pub fn open() -> io::Result<Option<File>> {
+    std::env::var_os("TYPECLAW_STAGE_LOG")
+        .filter(|p| !p.is_empty())
+        .map(File::create_new)
+        .transpose()
+}
+
+pub fn report(
+    file: &mut Option<File>,
+    attempts: &mut Attempts,
+    request: &Request,
+    progress: Progress,
+    result: Result<bool, Reason>,
+) {
+    if let Some(out) = file
+        && attempts
+            .write(
+                out,
+                (request.created, request.action, request.hkl),
+                progress,
+                result,
+                crate::selection::EDIT.collision(),
+            )
+            .is_err()
+    {
+        *file = None;
+    }
+}
+
+#[test]
+fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Result<()> {
+    use crate::selection::Collision;
+    use typeclaw_core::{PhysicalKey, sources::Stroke};
+    let mut log = Attempts::default();
+    let mut out = Vec::new();
+    let now = Instant::now();
+    let mut trace = Progress {
+        field: 1,
+        alt_unverified: false,
+        stage: Stage::TextPattern,
+        route: Route::Uia,
+    };
+    for key in [PhysicalKey::Q, PhysicalKey::Y] {
+        let action = Action::Letter(Stroke {
+            key,
+            shift: true,
+            caps: false,
+        });
+        log.write(
+            &mut out,
+            (now, action, 1),
+            trace,
+            Err(Reason::NoRange),
+            Collision::None,
+        )?;
+    }
+    trace.field = 2;
+    log.write(
+        &mut out,
+        (now, Action::Arm, 1),
+        trace,
+        Err(Reason::NoRange),
+        Collision::None,
+    )?;
+    log.write(
+        &mut out,
+        (now, Action::Manual, 1),
+        trace,
+        Err(Reason::NoRange),
+        Collision::None,
+    )?;
+    trace.alt_unverified = true;
+    trace.stage = Stage::ValuePartial;
+    log.write(
+        &mut out,
+        (now + Duration::from_secs(2), Action::Manual, 2),
+        trace,
+        Err(Reason::EditFailed(5)),
+        Collision::ValueTimeout,
+    )?;
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        concat!(
+            "attempt=1 field=1 mode=auto hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None\n",
+            "attempt=2 field=2 mode=manual hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None\n",
+            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified\n"
+        )
+    );
+    Ok(())
+}

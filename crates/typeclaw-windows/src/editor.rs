@@ -8,6 +8,7 @@ use crate::{
     diagnostics::Reason,
     host::Request,
     layouts::Layouts,
+    stages::{Progress, Route, Stage},
     word::{Action, Token},
 };
 use field::Field;
@@ -169,6 +170,7 @@ fn replace(
 
 #[derive(Default)]
 pub struct Session {
+    pub trace: Progress,
     fields: field::Contexts,
     token: Token,
     last_key: Option<(u64, usize, std::time::Instant)>,
@@ -191,9 +193,18 @@ impl Session {
         engine: &mut Engine,
         wait: impl FnOnce(u32) -> Result<(), Reason>,
     ) -> Result<bool, Reason> {
+        self.trace = Progress {
+            alt_unverified: request.alt_unverified,
+            ..Progress::default()
+        };
+        let trace = &mut self.trace;
         let hwnd = request.same_context()?;
-        let field = Field::discover(ui, hwnd, request, config)?;
-        let id = self.fields.id(ui, &field);
+        let field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
+        let id = trace.field;
+        if field.office.is_some() {
+            trace.route = Route::Office;
+        }
+        trace.stage = Stage::Context;
         request.same_context()?;
         self.token.observe(
             id,
@@ -219,6 +230,7 @@ impl Session {
             return Ok(false);
         }
         request.current()?;
+        trace.stage = Stage::SourcePair;
         layouts.refresh(engine.bundle());
         if !layouts
             .sources
@@ -240,34 +252,43 @@ impl Session {
             limit: config.engine.max_token_len as i32 + 1,
         };
         if request.action == Action::Arm {
+            trace.stage = Stage::ManualArm;
             let position = edit.capture()?;
             self.armed = Some((id, request.generation, position));
             return Ok(false);
         }
         let manual = request.action == Action::Manual;
+        trace.stage = Stage::Coalesce;
         wait(typeclaw_core::edit::correction_delay_ms(
             manual,
             interval_us,
         ))?;
+        trace.stage = Stage::Caret;
         let before = edit.capture()?;
         if manual {
+            trace.stage = Stage::ManualMatch;
             let (previous, sequence, position) = pressed.ok_or(Reason::FocusChanged)?;
             if previous != id || sequence != request.generation || !before.matches(&position) {
                 return Err(Reason::StaleRequest);
             }
         }
+        trace.stage = Stage::Word;
         let word = before
             .snapshot
             .word(config.engine.max_token_len)
             .ok_or(Reason::NoRange)?;
+        trace.stage = Stage::Plan;
         let plan = self
             .token
             .plan(engine, &pair, &word, manual)
             .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
         debug_assert_eq!(plan.target, pair.target.layout);
         let result = (|| {
-            let _selection = edit.apply(&before, &word, &plan)?;
+            trace.stage = Stage::Revalidate;
+            let _selection = edit.apply(&before, &word, &plan, trace)?;
+            trace.stage = Stage::BeforeLayout;
             edit.current()?;
+            trace.stage = Stage::LayoutRequest;
             let target = pair.target.id as usize;
             unsafe {
                 PostMessageW(
@@ -278,6 +299,7 @@ impl Session {
                 )
                 .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
             }
+            trace.stage = Stage::LayoutConfirm;
             let sent = std::time::Instant::now();
             loop {
                 if crate::host::focus() != Some(hwnd) {
@@ -293,6 +315,7 @@ impl Session {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+            trace.stage = Stage::Confirmed;
             self.token.switched(target);
             Ok(plan.delete != 0)
         })();

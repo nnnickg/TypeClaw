@@ -1,34 +1,27 @@
 # Windows typing regression check
 
-Use the same Windows 11 session, Notepad version, English US source, secondary
-keyboard, pack and config for both builds. No installation is needed. Right-click
-the tray icon to quit before switching builds. Use dummy text in scratch fields.
-
-Choose a word that triggers automatic correction before its final letters.
-For the built-in pack, press G H S D, pause until the layout changes, then B N.
-For another pack, set `$env:TYPECLAW_TEST_AUTO` in PowerShell before starting
-`.\measure.cmd`. Use your own lowercase English switching prefix and remaining
-letters separated by `+` (built-in example `"ghsd+bn"`, up to 16 letters total).
-The last letter of the prefix must occur only once in the prefix. Keep one
-matching secondary keyboard enabled. The observer derives expected characters
-from that keyboard.
-
 ## One physical pass
 
-1. Extract the entire artifact. Run `measure.cmd` and choose **B**. Use the newly
-   titled Notepad tab. Follow the prompts with physical keys. After each sample,
-   press Ctrl+A, Backspace, restore the starting English layout and wait for READY.
-   Keep both summary lines. Quit the tray agent and repeat with **C**.
-2. Leave C running. Repeat the rows below in blank Notepad, Chrome (open
-   `windows-fields.html` for input, textarea and editable paragraph), an unsent
-   ChatGPT Desktop draft and Settings search. Clear each field between rows.
-   Start each row in EN. Never press Enter in the draft. Record any skipped
-   field or failure, including the first unexpected text, selection or layout.
-3. In Chrome type the switching prefix and immediately Tab from A to B, then repeat switching
-   tab and window. Neither field may receive a late write or retain a new selection.
-   Alt+Tab, Alt+F and AltGr should work normally. In the dummy password field
-   `port` + Left Alt must leave four characters and EN. Clear the test fields
-   and quit the candidate. Restart the installed agent if wanted.
+Quit the installed tray agent. Extract the full ZIP. Run `check-editors.cmd`
+for each of the six numbered fields. The number labels your local report.
+It has no effect on the agent. Use a blank field, your normal config and
+physical keys. Leave the console open. No installation is required.
+
+1. Start with **Settings search**, then an unsent **ChatGPT Desktop** draft,
+   **Notepad**, and the input, textarea and editable paragraph in
+   `windows-fields.html` in **Chrome**. Never press Enter in a draft.
+2. Start every row on English. Clear the field and wait two seconds between
+   cases. Use a dummy automatic word that normally switches to your secondary
+   keyboard. With the built-in pack, press G H S D B N. For manual checks,
+   expect the characters at the same physical positions on your chosen keyboard.
+3. In Chrome type the automatic prefix and immediately Tab from A to B. Repeat
+   switching tab and window. No late write, selection or layout switch should
+   affect the new field. Check Alt+Tab, Alt+F and AltGr. In the dummy password
+   field `port` plus Left Alt must leave four characters and English.
+4. Right-click the test tray icon to stop. The console shows the report and
+   local file path. Report each label separately with pass, miss, or first
+   failure and the associated stage lines. Stop on lost or misplaced text.
+   Clear test drafts and restart the installed agent after the last run.
 
 | Physical keys | Expected result |
 | --- | --- |
@@ -38,7 +31,45 @@ from that keyboard.
 | `port`, Left, Backspace, tap Left Alt | Secondary rendering of `po│t`. Repeat with Left twice, Delete. Retyping `r` before the tap converts `por│t`. The bar marks the caret. |
 | `port`, tap Left Alt, wait for the secondary layout, Backspace, tap again | `por` on the original EN source. In a fresh Notepad test Ctrl+Z directly after one conversion should undo that replacement. |
 
-## Timing and limitations
+## Reading a stage report
+
+`check-editors.cmd` opts into a fresh `TYPECLAW_STAGE_LOG` file per run.
+It groups repeated outcomes by input burst, temporary field number and mode.
+Field 0 means the agent could not establish a safe field identity. Each line
+gives the last stage reached. A manual arm can produce `ready` before the
+release. Only `Confirmed` with `corrected` verifies a replacement and layout.
+The separate deduplicated reason list is session-wide. Use the stage report
+to attribute a failure. The reports omit text, keys, UI names, clipboard
+contents, window handles and timestamps.
+
+| Stage or collision | Meaning |
+| --- | --- |
+| InputMethod / FieldSafety | Layout-level IMM guard or focused-field safety and composition check |
+| ProcessPolicy / OwnerPolicy / Ancestor… / LogRole / TerminalClass | An exclusion or protection check. Only the type of signal is reported. |
+| WindowAnchor / TextPattern / SelectionSupport / Caret / Range | Could not verify the focused editor, its selection or the target word |
+| SourcePair / Plan / ManualMatch | Source resolution, spelling decision or mismatch between the two manual snapshots |
+| ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
+| ValueWrite / ValueReadback | One provider call failed or its result could not be confirmed |
+| ValuePartial / ValueUnexpected / ValueAppliedAfterError | Observed a prefix, different content, or the expected result despite a provider error. No retry. |
+| VerifyEdit / RestoreCaret / LayoutRequest / LayoutConfirm | Text, caret or actual layout verification |
+| SelectionTimeout / WriteTimeout / ValueTimeout | Input arrived during preparation, a committed edit or a pending value setter and exceeded its wait budget |
+
+The generic UI Automation path needs a writable value equal to the entire
+verified word. Fields with other content or without a safe setter are skipped.
+An unchanged word is a miss. A timed-out provider may complete late.
+Undo grouping depends on the editor.
+
+## Optional timing in Notepad only
+
+Use the same Windows session, Notepad version, English US source, secondary
+keyboard, pack and config. Quit the diagnostic agent. Run `measure.cmd` with
+**B**, quit the baseline tray agent, then repeat with **C**. Follow the
+scratch tab prompts. Keep both summaries, including failures. For the
+built-in pack the test uses G H S D. For a different pack set
+`$env:TYPECLAW_TEST_AUTO` in PowerShell before starting `.\measure.cmd`.
+Use the switching prefix and remaining keys separated by `+`, as in
+`"ghsd+bn"`. Use at most 16 lowercase letters and a prefix whose final letter
+occurs only once. Enable a single matching secondary keyboard.
 
 The same external observer measures both executables in Notepad. In the named
 scratch tab it samples the final key-down of the automatic prefix or Left Alt
@@ -51,11 +82,9 @@ focus aborts the run. This estimate includes polling, scheduling and UI
 Automation overhead. A key transition can be observed late. It does not
 measure hardware interrupts, rendering time or the other apps.
 
-An arriving key can cancel a selection before dispatch. The hook waits up to
-32 ms on collision for cleanup or a committed edit. A stalled provider can
-outlast that wait. Multi-character delivery in a web field is not atomic.
-Report partial edits, outstanding selections and `selection_timeout` if seen.
-No automated check here certifies physical input or latency.
+The hook can wait up to 32 ms during a collision, or up to the 150 ms
+transaction budget if the single value write is in flight. Include these
+waits in hook timing. Automated checks do not establish physical latency.
 
 ## Release evidence
 

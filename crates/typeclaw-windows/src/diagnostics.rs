@@ -23,17 +23,9 @@ pub enum Reason {
     AltReleaseFailed(u32),
 }
 
-fn write_reasons(
-    out: &mut impl Write,
-    reasons: impl IntoIterator<Item = Reason>,
-) -> io::Result<()> {
-    let mut seen = HashSet::new();
-    for reason in reasons {
-        // Keep the first occurrence only, without timestamps or event counts.
-        if !seen.insert(reason) {
-            continue;
-        }
-        let (code, hkl, error) = match reason {
+impl Reason {
+    pub fn parts(self) -> (&'static str, Option<usize>, u32) {
+        match self {
             Reason::UnsupportedHkl(id) => ("unsupported_active_hkl", Some(id), 0),
             Reason::FocusChanged => ("focus_changed", None, 0),
             Reason::StaleRequest => ("stale_request", None, 0),
@@ -48,7 +40,21 @@ fn write_reasons(
             Reason::EditFailed(error) => ("edit_failed", None, error),
             Reason::LayoutRequestFailed(id, error) => ("layout_request_failed", Some(id), error),
             Reason::AltReleaseFailed(error) => ("alt_release_failed", None, error),
-        };
+        }
+    }
+}
+
+fn write_reasons(
+    out: &mut impl Write,
+    reasons: impl IntoIterator<Item = Reason>,
+) -> io::Result<()> {
+    let mut seen = HashSet::new();
+    for reason in reasons {
+        // Keep the first occurrence only, without timestamps or event counts.
+        if !seen.insert(reason) {
+            continue;
+        }
+        let (code, hkl, error) = reason.parts();
         write!(out, "{code}")?;
         if let Some(id) = hkl {
             write!(out, " hkl=0x{id:08X}")?;

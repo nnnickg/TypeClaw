@@ -81,6 +81,7 @@ pub struct Request {
     focus: usize,
     pub created: Instant,
     pub action: Action,
+    pub alt_unverified: bool,
 }
 
 impl Request {
@@ -159,6 +160,7 @@ fn alt_down_preempts_a_pending_burst_without_losing_the_request() -> Result<(), 
         focus: 0,
         created: Instant::now(),
         action,
+        alt_unverified: false,
     };
     let previous = request(Action::Backspace, 1);
     tx.send(request(Action::Arm, 2)).map_err(|_| "queue")?;
@@ -203,7 +205,7 @@ fn quick_release_keeps_the_pending_arm_valid_until_another_action() {
     assert_ne!(arm, next_generation(&counter, Action::Arm));
 }
 
-fn schedule(hwnd: HWND, action: Action, created: Instant) {
+fn schedule(hwnd: HWND, action: Action, created: Instant, alt_unverified: bool) {
     let generation = next_generation(&GENERATION, action);
     if action == Action::Manual {
         MANUAL.store(generation, Ordering::Release);
@@ -216,6 +218,7 @@ fn schedule(hwnd: HWND, action: Action, created: Instant) {
                 boundary: BOUNDARY.load(Ordering::Acquire),
                 focus: hwnd.0 as usize,
                 action,
+                alt_unverified,
                 created,
             })
             .is_err()
@@ -319,7 +322,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
                 return false;
             }
             if let Some(hwnd) = hwnd {
-                schedule(hwnd, Action::Arm, started);
+                schedule(hwnd, Action::Arm, started, false);
             } else {
                 GENERATION.fetch_add(1, Ordering::AcqRel);
             }
@@ -332,7 +335,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             }
             let masked = mask && release_without_menu();
             if !ALT.with_borrow(|tap| tap.duplicate()) && (!mask || masked) {
-                schedule(hwnd, Action::Manual, started);
+                schedule(hwnd, Action::Manual, started, !mask);
             }
             return masked;
         }
@@ -345,7 +348,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             && let Some(action) = action(key, extended)
             && let Some(hwnd) = eligible_focus()
         {
-            schedule(hwnd, action, started);
+            schedule(hwnd, action, started, false);
         } else if down {
             if ![VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CAPITAL]
                 .contains(&VIRTUAL_KEY(key.vkCode as u16))
@@ -413,6 +416,7 @@ unsafe fn automation_client() -> windows::core::Result<IUIAutomation> {
 fn worker(
     config: ResolvedHostConfig,
     rx: mpsc::Receiver<Request>,
+    mut log: Option<std::fs::File>,
     ready: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let bundle = if config.secondary_language == "uk" && config.data_directory.is_none() {
@@ -431,8 +435,10 @@ fn worker(
     };
     ready.send(Ok(())).map_err(|e| e.to_string())?;
     let mut session = editor::Session::default();
+    let mut attempts = crate::stages::Attempts::default();
     let mut next = None;
     while let Some(request) = next.take().or_else(|| rx.recv().ok()) {
+        crate::selection::EDIT.reset_collision();
         let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine, |delay| {
             request.wait_for_input(delay, &rx, &mut next)
         });
@@ -447,6 +453,7 @@ fn worker(
                 Ok(false) => {}
             }
         }
+        crate::stages::report(&mut log, &mut attempts, &request, session.trace, result);
         if let Err(reason) = result {
             if !matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_)) {
                 session.reset();
@@ -490,10 +497,11 @@ pub fn run() -> Result<(), String> {
     let mut env = HostEnvironment::from_process();
     env.home = std::env::var_os("USERPROFILE").map(Into::into).or(env.home);
     let config = ResolvedHostConfig::load_with_environment(None, &env)?;
+    let log = crate::stages::open().map_err(|e| format!("Cannot create stage log. {e}"))?;
     let (tx, rx) = mpsc::sync_channel(64);
     let (ready, status) = mpsc::channel();
     thread::spawn(move || {
-        if let Err(e) = worker(config, rx, ready.clone()) {
+        if let Err(e) = worker(config, rx, log, ready.clone()) {
             let _ = ready.send(Err(e));
         }
     });

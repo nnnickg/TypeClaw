@@ -3,10 +3,32 @@ use windows::{
     Win32::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::Variant::{VARIANT, VT_BOOL},
-        UI::Input::{Ime::ImmIsIME, KeyboardAndMouse::HKL},
+        UI::Input::{
+            Ime::{ImmGetIMEFileNameW, ImmIsIME},
+            KeyboardAndMouse::HKL,
+        },
     },
     core::{Interface, Owned},
 };
+
+// Some plain keyboard profiles return TRUE from ImmIsIME. Only the
+// exact handles confirmed without an IMM module qualify for this exception.
+fn reject_imm(id: usize, flagged: bool, has_module: bool) -> bool {
+    flagged && (has_module || !matches!(id, 0x0409_0409 | 0x0409_1009 | 0x0419_0419))
+}
+
+#[test]
+fn only_confirmed_module_free_handles_can_override_an_imm_flag() {
+    for id in [0x0409_0409, 0x0409_1009, 0x0419_0419] {
+        assert!(!reject_imm(id, true, false));
+        assert!(reject_imm(id, true, true));
+    }
+    for id in [0, 0x0409_0809, 0xe001_0409, 0x1_0409_0409] {
+        assert!(reject_imm(id, true, false));
+        assert!(reject_imm(id, true, true));
+        assert!(!reject_imm(id, false, false));
+    }
+}
 
 pub(super) fn executable(pid: u32) -> Option<String> {
     unsafe {
@@ -147,13 +169,26 @@ impl Field {
         hwnd: HWND,
         request: &Request,
         config: &ResolvedHostConfig,
+        contexts: &mut Contexts,
+        trace: &mut Progress,
     ) -> Result<Self, Reason> {
         unsafe {
             let mut pid = 0;
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if thread == 0 || ImmIsIME(HKL(request.hkl as *mut _)).as_bool() {
+            if thread == 0 {
+                return Err(Reason::FocusChanged);
+            }
+            trace.stage = Stage::InputMethod;
+            let hkl = HKL(request.hkl as *mut _);
+            let flagged = ImmIsIME(hkl).as_bool();
+            if reject_imm(
+                request.hkl,
+                flagged,
+                flagged && ImmGetIMEFileNameW(hkl, None) != 0,
+            ) {
                 return Err(Reason::Composition);
             }
+            trace.stage = Stage::ProcessPolicy;
             let exe = executable(pid).ok_or(Reason::Protected)?;
             if matches!(
                 exe.as_str(),
@@ -191,8 +226,12 @@ impl Field {
             if native {
                 editable(hwnd).ok_or(Reason::Protected)?;
             }
+            trace.stage = Stage::FocusedElement;
+            trace.route = if native { Route::Native } else { Route::Uia };
             let element = ui.GetFocusedElement().map_err(|_| Reason::FocusChanged)?;
+            trace.stage = Stage::FieldSafety;
             check_focus(&element)?;
+            trace.stage = Stage::OwnerPolicy;
             let owner = element.CurrentProcessId().map_err(|_| Reason::Protected)? as u32;
             if owner != pid {
                 let child = executable(owner).ok_or(Reason::Protected)?;
@@ -208,15 +247,19 @@ impl Field {
             if native && element.CurrentNativeWindowHandle().ok() != Some(hwnd) {
                 return Err(Reason::FocusChanged);
             }
+            trace.field = contexts.id(ui, hwnd, &element);
             if !native {
-                check_ancestry(ui, &element, hwnd, config)?;
+                trace.stage = Stage::Ancestry;
+                check_ancestry(ui, &element, hwnd, config, trace)?;
             }
+            trace.stage = Stage::TextPattern;
             let pattern: IUIAutomationTextPattern =
                 match element.GetCurrentPatternAs(UIA_TextPatternId) {
                     Ok(pattern) => pattern,
                     Err(_) if !native => delayed_pattern(ui, hwnd, &element, request)?,
                     Err(_) => return Err(Reason::NoRange),
                 };
+            trace.stage = Stage::SelectionSupport;
             if pattern
                 .SupportedTextSelection()
                 .map_err(|_| Reason::NoRange)?
@@ -224,6 +267,7 @@ impl Field {
             {
                 return Err(Reason::NoRange);
             }
+            trace.stage = Stage::Writable;
             let value_writable = if let Ok(value) =
                 element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             {
@@ -400,12 +444,14 @@ fn check_ancestry(
     element: &IUIAutomationElement,
     hwnd: HWND,
     config: &ResolvedHostConfig,
+    trace: &mut Progress,
 ) -> Result<(), Reason> {
     unsafe {
         let walker = ui.RawViewWalker().map_err(|_| Reason::NoRange)?;
         let mut item = element.clone();
         let root = GetAncestor(hwnd, GA_ROOT);
         for depth in 0..40 {
+            trace.stage = Stage::Ancestry;
             let class = item
                 .CurrentClassName()
                 .map_err(|_| Reason::EditorRejected)?
@@ -426,11 +472,42 @@ fn check_ancestry(
             if config
                 .resolve_input_policy_view(&facts)
                 .disable_manual_switch
-                || role.eq_ignore_ascii_case("log")
-                || class.to_ascii_lowercase().contains("xterm")
             {
+                // Identify the policy signal only for a rejected surface.
+                let blocked = |facts| {
+                    config
+                        .resolve_input_policy_view(&facts)
+                        .disable_manual_switch
+                };
+                trace.stage = if blocked(HostSurfaceFactsView {
+                    input_client_class: Some(&class),
+                    ..Default::default()
+                }) {
+                    Stage::AncestorClass
+                } else if blocked(HostSurfaceFactsView {
+                    focused_element_role: Some(&role),
+                    ..Default::default()
+                }) {
+                    Stage::AncestorRole
+                } else if blocked(HostSurfaceFactsView {
+                    focused_element_identifier: Some(&id),
+                    ..Default::default()
+                }) {
+                    Stage::AncestorId
+                } else {
+                    Stage::AncestorName
+                };
                 return Err(Reason::Excluded);
             }
+            if role.eq_ignore_ascii_case("log") {
+                trace.stage = Stage::LogRole;
+                return Err(Reason::Excluded);
+            }
+            if class.to_ascii_lowercase().contains("xterm") {
+                trace.stage = Stage::TerminalClass;
+                return Err(Reason::Excluded);
+            }
+            trace.stage = Stage::WindowAnchor;
             let parent = item
                 .CurrentNativeWindowHandle()
                 .map_err(|_| Reason::NoRange)?;
@@ -452,11 +529,10 @@ pub(super) struct Contexts {
 }
 
 impl Contexts {
-    pub fn id(&mut self, ui: &IUIAutomation, field: &Field) -> u64 {
+    fn id(&mut self, ui: &IUIAutomation, focus: HWND, element: &IUIAutomationElement) -> u64 {
         let previous = self.fields.iter().position(|(_, hwnd, item)| {
-            *hwnd == field.hwnd
-                && unsafe { ui.CompareElements(item, &field.element) }
-                    .is_ok_and(|same| same.as_bool())
+            *hwnd == focus
+                && unsafe { ui.CompareElements(item, element) }.is_ok_and(|same| same.as_bool())
         });
         let id = if let Some((id, _, _)) = previous.and_then(|index| self.fields.remove(index)) {
             id
@@ -464,8 +540,7 @@ impl Contexts {
             self.next += 1;
             self.next
         };
-        self.fields
-            .push_front((id, field.hwnd, field.element.clone()));
+        self.fields.push_front((id, focus, element.clone()));
         self.fields.truncate(32);
         id
     }

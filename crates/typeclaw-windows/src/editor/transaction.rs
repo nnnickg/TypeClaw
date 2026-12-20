@@ -47,6 +47,7 @@ impl Edit<'_> {
         before: &Position,
         word: &Word,
         plan: &Correction,
+        trace: &mut Progress,
     ) -> Result<Option<Selection<'static>>, Reason> {
         let fresh = self.capture()?;
         if !fresh.matches(before) {
@@ -67,12 +68,19 @@ impl Edit<'_> {
         {
             return Err(Reason::NoRange);
         }
+        trace.stage = Stage::Range;
         let selection = fresh.word_range(word, self.field)?;
         self.current()?;
         fresh.check_caret(self.field)?;
+        if !self.field.native && self.field.office.is_none() {
+            return self
+                .replace_value(&fresh, &selection, word, &plan.text, trace)
+                .map(Some);
+        }
         let gate = EDIT.begin()?;
         self.request.current()?;
         if let Some(pos) = fresh.native {
+            trace.stage = Stage::NativeEdit;
             // EM_GETSEL is synchronous on the exact HWND. No UIA round trip
             // between selecting a native word and EM_REPLACESEL.
             replace(
@@ -94,15 +102,9 @@ impl Edit<'_> {
                 },
             )?;
         } else {
+            let window = self.field.office.as_ref().ok_or(Reason::NoRange)?;
+            trace.stage = Stage::OfficeSelect;
             let mut dispatched = false;
-            let mut commit = || {
-                self.current()?;
-                confirm_selection(self.field, &selection, word.text)?;
-                self.request.current()?;
-                gate.commit()?;
-                dispatched = true;
-                Ok(())
-            };
             let result = (|| {
                 unsafe {
                     selection
@@ -110,23 +112,20 @@ impl Edit<'_> {
                         .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
                 }
                 self.wait(|| fresh.selection_ready(self.field, &selection, word.text))?;
-                if let Some(window) = &self.field.office {
-                    window.replace(word.text, &plan.text, commit, || self.current())
-                } else {
-                    dispatch(
-                        &plan.text,
-                        |first| {
-                            if first {
-                                commit()
-                            } else {
-                                self.field.validate(self.ui, self.request)
-                            }
-                        },
-                        |ch| unsafe {
-                            edit_message(self.field.hwnd, WM_CHAR, WPARAM(ch as usize), LPARAM(1))
-                        },
-                    )
-                }
+                window.replace(
+                    word.text,
+                    &plan.text,
+                    || {
+                        self.current()?;
+                        confirm_selection(self.field, &selection, word.text)?;
+                        self.request.current()?;
+                        gate.commit()?;
+                        dispatched = true;
+                        trace.stage = Stage::OfficeWrite;
+                        Ok(())
+                    },
+                    || self.current(),
+                )
             })();
             if let Err(reason) = result {
                 if !dispatched {
@@ -135,11 +134,13 @@ impl Edit<'_> {
                 return Err(reason);
             }
         }
+        trace.stage = Stage::VerifyEdit;
         let after = self.inserted(&selection, word, &plan.text)?;
         self.current()?;
         after.check_caret(self.field)?;
         self.request.current()?;
         if word.trailing != 0 {
+            trace.stage = Stage::RestoreCaret;
             let target = after.restore(self.field, word.trailing)?;
             self.wait(|| {
                 let restored = Position::capture(self.field, self.limit)?;
@@ -163,6 +164,122 @@ impl Edit<'_> {
             t.replaced.elapsed(self.request.created);
         }
         Ok(Some(gate))
+    }
+
+    // UIA TextPattern has no range setter. Never select a prefix and then
+    // stream WM_CHAR messages into a shared host window. Require one writable
+    // element whose complete value and document are the exact target word.
+    fn replace_value(
+        &self,
+        before: &Position,
+        range: &IUIAutomationTextRange,
+        word: &Word,
+        replacement: &str,
+        trace: &mut Progress,
+    ) -> Result<Selection<'static>, Reason> {
+        trace.stage = Stage::ValuePattern;
+        let pattern: IUIAutomationValuePattern =
+            unsafe { self.field.element.GetCurrentPatternAs(UIA_ValuePatternId) }
+                .map_err(|_| Reason::NoRange)?;
+        trace.stage = Stage::ValueExtent;
+        range::entire_word(self.field, range, word.text)?;
+        let read = || unsafe { pattern.CurrentValue() }.map_err(|_| Reason::NoRange);
+        let old = windows::core::BSTR::from(word.text);
+        let text = windows::core::BSTR::from(replacement);
+        trace.stage = Stage::ValueCompare;
+        self.current()?;
+        before.check_caret(self.field)?;
+        if read()? != old {
+            return Err(Reason::StaleRequest);
+        }
+        trace.stage = Stage::ValueCommit;
+        self.current()?;
+        before.check_caret(self.field)?;
+        let gate = EDIT.begin()?;
+        self.request.current()?;
+        let sent = gate.set_value(|| {
+            trace.stage = Stage::ValueWrite;
+            unsafe { pattern.SetValue(&text) }.map_err(|e| Reason::EditFailed(e.code().0 as u32))
+        });
+        if let Err(error) = sent {
+            // An RPC failure does not prove the provider left the value intact.
+            // Observe once while still focused. Never send another write.
+            if trace.stage == Stage::ValueWrite
+                && self.current().is_ok()
+                && let Ok(actual) = read()
+            {
+                if actual == text {
+                    trace.stage = Stage::ValueAppliedAfterError;
+                } else if actual != old {
+                    trace.stage = value_mismatch(&actual, &text);
+                }
+            }
+            return Err(error);
+        }
+        trace.stage = Stage::ValueReadback;
+        self.wait(|| {
+            let actual = read()?;
+            if actual == text {
+                return Ok(Some(()));
+            }
+            if actual == old {
+                return Ok(None);
+            }
+            trace.stage = value_mismatch(&actual, &text);
+            Err(Reason::EditFailed(0))
+        })?;
+        trace.stage = Stage::VerifyEdit;
+        let state = self.wait(|| {
+            let pos = Position::capture(self.field, self.limit)?;
+            if pos.snapshot == before.snapshot {
+                return Ok(None);
+            }
+            let actual = pos
+                .snapshot
+                .word((self.limit - 1) as usize)
+                .ok_or(Reason::NoRange)?;
+            if actual.text != replacement {
+                return Err(Reason::EditFailed(0));
+            }
+            Ok(Some(pos))
+        })?;
+        self.current()?;
+        state.check_caret(self.field)?;
+        let actual = state
+            .snapshot
+            .word((self.limit - 1) as usize)
+            .ok_or(Reason::NoRange)?;
+        if actual.trailing != word.trailing {
+            trace.stage = Stage::RestoreCaret;
+            Position::restore_value(self.field, replacement, word.trailing, || {
+                self.current()?;
+                state.check_caret(self.field)?;
+                self.request.current().map(|_| ())
+            })?;
+            self.wait(|| {
+                let pos = Position::capture(self.field, self.limit)?;
+                let current = pos
+                    .snapshot
+                    .word((self.limit - 1) as usize)
+                    .ok_or(Reason::NoRange)?;
+                if current.text == replacement && current.trailing == word.trailing {
+                    return Ok(Some(()));
+                }
+                if pos.matches(&state) {
+                    return Ok(None);
+                }
+                Err(Reason::EditFailed(0))
+            })?;
+        }
+        self.current()?;
+        if read()? != text {
+            return Err(Reason::EditFailed(0));
+        }
+        self.request.current()?;
+        if let Some(t) = crate::timing::METRICS.get() {
+            t.replaced.elapsed(self.request.created);
+        }
+        Ok(gate)
     }
 
     fn cancel_selection(
@@ -217,13 +334,6 @@ impl Edit<'_> {
                 Observation::Caret(pos) if pos.snapshot.confirms(word, expected) => {
                     Ok(Some(observed))
                 }
-                Observation::Caret(pos)
-                    if !self.field.native
-                        && self.field.office.is_none()
-                        && pos.snapshot.confirms_prefix(word, expected) =>
-                {
-                    Ok(None)
-                }
                 _ => Err(Reason::EditFailed(0)),
             }
         })?;
@@ -241,60 +351,22 @@ impl Edit<'_> {
     }
 }
 
-// Each verified BMP character is sent once to the focused window. A delayed
-// UIA prefix is a readback state, never permission to send the character again.
-fn dispatch(
-    text: &str,
-    mut check: impl FnMut(bool) -> Result<(), Reason>,
-    mut send: impl FnMut(char) -> Result<(), Reason>,
-) -> Result<(), Reason> {
-    for (index, ch) in text.chars().enumerate() {
-        check(index == 0)?;
-        send(ch)?;
+fn value_mismatch(actual: &[u16], expected: &[u16]) -> Stage {
+    if !actual.is_empty() && actual.len() < expected.len() && expected.starts_with(actual) {
+        Stage::ValuePartial
+    } else {
+        Stage::ValueUnexpected
     }
-    Ok(())
 }
 
 #[test]
-fn ordered_dispatch_stops_on_focus_change_or_failed_delivery() {
-    let mut sent = String::new();
-    assert_eq!(
-        dispatch(
-            "привіт",
-            |_| Ok(()),
-            |ch| {
-                sent.push(ch);
-                Ok(())
-            }
-        ),
-        Ok(())
-    );
-    assert_eq!(sent, "привіт");
-    for error in [
-        Reason::FocusChanged,
-        Reason::StaleRequest,
-        Reason::EditFailed(5),
-    ] {
-        sent.clear();
-        let mut count = 0;
-        let result = dispatch(
-            "привіт",
-            |_| {
-                count += 1;
-                if count == 2 && error != Reason::EditFailed(5) {
-                    return Err(error);
-                }
-                Ok(())
-            },
-            |ch| {
-                if error == Reason::EditFailed(5) && !sent.is_empty() {
-                    return Err(error);
-                }
-                sent.push(ch);
-                Ok(())
-            },
+fn partial_delivery_is_distinct_from_an_unexpected_value() {
+    assert_eq!(value_mismatch(&[1], &[1, 2, 3]), Stage::ValuePartial);
+    assert_eq!(value_mismatch(&[1, 2], &[1, 2, 3]), Stage::ValuePartial);
+    for unexpected in [&[][..], &[1, 1], &[1, 2, 3, 4]] {
+        assert_eq!(
+            value_mismatch(unexpected, &[1, 2, 3]),
+            Stage::ValueUnexpected
         );
-        assert_eq!(sent, "п");
-        assert_eq!(result, Err(error));
     }
 }

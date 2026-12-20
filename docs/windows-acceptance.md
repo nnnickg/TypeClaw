@@ -10,7 +10,8 @@ repeated or misplaced character. Do not test with sensitive data.
 2. With the **release** ZIP, start `typeclaw-windows.exe` and open a blank
    Notepad document. Run all rows manually. Use the input menu for visible
    layout names and mark indistinguishable handles unverified.
-   With the separate **test** ZIP, run `run-check.cmd` instead. It starts a
+   For the [regression ZIP](windows-regression.md) use `check-editors.cmd`.
+   If using the full matrix harness, run `run-check.cmd` instead. It starts a
    temporary agent, displays the focused thread's keyboard handle (HKL) in a
    second console and opens a scratch Notepad tab. Leave both consoles visible.
    It leaves the installation, configuration, packs and startup shortcut alone.
@@ -77,6 +78,8 @@ Use [windows-fields.html](windows-fields.html) directly in each browser.
 
 | Application | Field | Physical status |
 |---|---|---|
+| Settings | Search | Unverified |
+| ChatGPT Desktop | Unsent draft | Unverified |
 | Notepad | Windows 11 document | Unverified |
 | Word desktop | Editable rich document | Unverified |
 | Chrome | Input A/B · textarea · contenteditable · formatted paragraph | Unverified for all four |

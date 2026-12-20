@@ -16,6 +16,8 @@ mod layouts;
 mod readback;
 #[cfg(windows)]
 mod selection;
+#[cfg(windows)]
+mod stages;
 #[cfg(any(windows, test))]
 mod timing;
 #[cfg(any(windows, test))]

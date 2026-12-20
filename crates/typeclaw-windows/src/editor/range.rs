@@ -51,6 +51,20 @@ fn same_range(first: &IUIAutomationTextRange, second: &IUIAutomationTextRange) -
     }
 }
 
+// A ValuePattern setter replaces the entire value. Only use it when
+// both document endpoints are exactly the already verified word.
+pub(super) fn entire_word(
+    field: &Field,
+    word: &IUIAutomationTextRange,
+    original: &str,
+) -> Result<(), Reason> {
+    let doc = unsafe { field.pattern.DocumentRange() }.map_err(|_| Reason::NoRange)?;
+    if !same_range(&doc, word) || read(&doc, original.encode_utf16().count() as i32)? != original {
+        return Err(Reason::NoRange);
+    }
+    field.writable(&doc)
+}
+
 pub(super) enum Observation {
     Caret(Position),
     Selected(String),
@@ -200,6 +214,40 @@ impl Position {
             return Err(Reason::StaleRequest);
         }
         Ok(range)
+    }
+
+    pub fn restore_value(
+        field: &Field,
+        expected: &str,
+        trailing: usize,
+        current: impl FnOnce() -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        let doc = unsafe { field.pattern.DocumentRange() }.map_err(|_| Reason::NoRange)?;
+        field.writable(&doc)?;
+        if read(&doc, expected.encode_utf16().count() as i32)? != expected {
+            return Err(Reason::StaleRequest);
+        }
+        unsafe {
+            doc.MoveEndpointByRange(START, &doc, END)
+                .map_err(|_| Reason::NoRange)?;
+            if trailing != 0 {
+                if doc
+                    .MoveEndpointByUnit(START, TextUnit_Character, -(trailing as i32))
+                    .ok()
+                    != Some(-(trailing as i32))
+                {
+                    return Err(Reason::NoRange);
+                }
+                doc.MoveEndpointByRange(END, &doc, START)
+                    .map_err(|_| Reason::NoRange)?;
+            }
+            if !collapsed(&doc)? {
+                return Err(Reason::NoRange);
+            }
+            current()?;
+            doc.Select()
+                .map_err(|e| Reason::EditFailed(e.code().0 as u32))
+        }
     }
 
     pub fn restore_original(&self, field: &Field) -> Result<(), Reason> {

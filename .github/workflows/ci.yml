@@ -47,7 +47,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or @($tests).Count -ne 1) { throw 'Missing physical check harness' }
           $out = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/comparison"
           Copy-Item $tests.executable "$out/physical-check.exe"
-          Copy-Item target/release/typeclaw-windows.exe,crates/typeclaw-windows/measure.cmd,docs/windows-regression.md,docs/windows-fields.html,LICENSE-MIT,DATA-LICENSE.md,NOTICE.md $out
+          Copy-Item target/release/typeclaw-windows.exe,crates/typeclaw-windows/measure.cmd,crates/typeclaw-windows/check-editors.cmd,docs/windows-regression.md,docs/windows-fields.html,LICENSE-MIT,DATA-LICENSE.md,NOTICE.md $out
           gh release download v1.3.0 --pattern TypeClaw-Windows11-x64.zip --output "$env:RUNNER_TEMP/baseline.zip"
           $hash = (Get-FileHash "$env:RUNNER_TEMP/baseline.zip").Hash
           if ($hash -ne '00aa3473acc3687cd893d1c4f6a1f87a853d205d63d8b93894ec9bf009a9bff8') { throw 'Unexpected 1.3.0 archive' }
