@@ -127,6 +127,34 @@ final class KeyboardSourceTests: XCTestCase {
         }
     }
 
+    func testOnlyOnePlainSpaceCanFinishPendingAutomaticWord() throws {
+        XCTAssertTrue(QueuedCorrection.automatic.canFinishOnSpace(true))
+        XCTAssertFalse(QueuedCorrection.automatic.canFinishOnSpace(false))
+        XCTAssertFalse(QueuedCorrection.manual.canFinishOnSpace(true))
+        XCTAssertFalse(QueuedCorrection.afterSpace.canFinishOnSpace(true))
+        for space in [" ", "\u{a0}"] {
+            XCTAssertEqual(EditorCaret.verifiedSpace(space), space)
+        }
+        for other: String? in [nil, "", "  ", "\t", "\n", "x"] {
+            XCTAssertNil(EditorCaret.verifiedSpace(other))
+        }
+
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        for key: UInt8 in [6, 7, 18, 3] { _ = try engine.observe(physicalKey: key) }
+        let plan = try XCTUnwrap(engine.takePendingReplacement())
+        XCTAssertEqual(plan.inverseText, "ghsd")
+        XCTAssertEqual(plan.text, "прив")
+        XCTAssertTrue(engine.confirmSource(2))
+        engine.resetToken()
+        engine.forgetToggle()
+        _ = try engine.observe(physicalKey: 6)
+        XCTAssertEqual(engine.tokenLength, 1)
+    }
+
     func testBundledPackOnNativeMaps() throws {
         let engine = try TypeClawEngine()
         let secondary = try native("Ukrainian")

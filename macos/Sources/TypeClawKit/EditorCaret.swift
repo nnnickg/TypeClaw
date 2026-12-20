@@ -2,10 +2,19 @@ import ApplicationServices
 import Carbon
 import Foundation
 
+public enum QueuedCorrection {
+    case automatic, manual, afterSpace
+
+    public func canFinishOnSpace(_ plainSpace: Bool) -> Bool {
+        self == .automatic && plainSpace
+    }
+}
+
 /// Validate a bounded range, never fetch the field's full value.
 public struct EditorCaret {
     public let element: AXUIElement
     private let original: String
+    public let delimiter: String
     private let end: Int
     private let position: Int
 
@@ -60,14 +69,23 @@ public struct EditorCaret {
         return (text.substring(with: NSRange(location: start, length: end - start)), end - caret)
     }
 
-    public init?(_ element: AXUIElement, expecting text: String, trailing: Int = 0) {
+    public init?(_ element: AXUIElement, expecting text: String, trailing: Int = 0, afterSpace: Bool = false) {
         guard let range = Self.selection(element), range.length == 0 else { return nil }
         self.element = element
-        original = text
         guard (0...text.utf16.count).contains(trailing) else { return nil }
         position = range.location
+        // Replace the exact delimiter with the word in one edit. Otherwise the
+        // next key can arrive between insertion and moving past the space.
+        if afterSpace {
+            guard position > 0, trailing == 0, !text.isEmpty,
+                  let space = Self.verifiedSpace(Self.string(element, position - 1, 1)) else { return nil }
+            delimiter = space
+        } else {
+            delimiter = ""
+        }
+        original = text + delimiter
         end = position + trailing
-        guard matches(text) else { return nil }
+        guard matches(original) else { return nil }
     }
 
     private static func string(_ element: AXUIElement, _ location: Int, _ length: Int) -> String? {
@@ -92,8 +110,13 @@ public struct EditorCaret {
               AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
               let count = total as? Int, count >= end,
               start == 0 || Self.string(element, start - 1, 1)?.first?.isWhitespace == true,
-              count == end || Self.string(element, end, 1)?.first?.isWhitespace == true else { return false }
+              !delimiter.isEmpty || count == end || Self.string(element, end, 1)?.first?.isWhitespace == true else { return false }
         return text.isEmpty || Self.string(element, start, length)?.utf16.elementsEqual(text.utf16) == true
+    }
+
+    static func verifiedSpace(_ boundary: String?) -> String? {
+        // Chromium may expose a trailing space as a nonbreaking space.
+        boundary == " " || boundary == "\u{00a0}" ? boundary : nil
     }
 
     func requestSelection() -> Bool {
