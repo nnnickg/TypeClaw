@@ -155,6 +155,7 @@ fn delayed_pattern(
 }
 
 pub(super) struct Field {
+    pub ui: IUIAutomation,
     pub element: IUIAutomationElement,
     pub hwnd: HWND,
     pub thread: u32,
@@ -285,6 +286,7 @@ impl Field {
                 false
             };
             Ok(Self {
+                ui: ui.clone(),
                 element,
                 hwnd,
                 thread,
@@ -301,24 +303,28 @@ impl Field {
         }
     }
 
-    pub fn validate(&self, ui: &IUIAutomation, request: &Request) -> Result<(), Reason> {
+    pub fn validate(&self, request: &Request) -> Result<(), Reason> {
         request.current()?;
-        self.validate_identity(ui, request)?;
+        self.validate_identity(request)?;
         request.current().map(|_| ())
     }
 
-    pub fn validate_identity(&self, ui: &IUIAutomation, request: &Request) -> Result<(), Reason> {
+    pub fn validate_identity(&self, request: &Request) -> Result<(), Reason> {
         if request.same_context()? != self.hwnd {
-            return Err(Reason::FocusChanged);
+            return Err(Reason::WindowChanged);
         }
         unsafe {
-            let now = ui.GetFocusedElement().map_err(|_| Reason::FocusChanged)?;
-            if !ui
+            let now = self
+                .ui
+                .GetFocusedElement()
+                .map_err(|_| Reason::ElementUnavailable)?;
+            if !self
+                .ui
                 .CompareElements(&self.element, &now)
-                .map_err(|_| Reason::FocusChanged)?
+                .map_err(|_| Reason::ElementUnavailable)?
                 .as_bool()
             {
-                return Err(Reason::FocusChanged);
+                return Err(Reason::ElementChanged);
             }
             check_focus(&now)?;
         }
@@ -363,10 +369,10 @@ fn check_focus(element: &IUIAutomationElement) -> Result<(), Reason> {
     unsafe {
         if !element
             .CurrentHasKeyboardFocus()
-            .map_err(|_| Reason::FocusChanged)?
+            .map_err(|_| Reason::KeyboardFocusUnknown)?
             .as_bool()
         {
-            return Err(Reason::FocusChanged);
+            return Err(Reason::KeyboardFocusMissing);
         }
         if element
             .CurrentIsPassword()

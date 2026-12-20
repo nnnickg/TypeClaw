@@ -67,6 +67,18 @@ composer should convert. The embedded prompt fixture must keep `port` and
 the original source. Check the marker in each report. A browser that omits
 the class from its accessibility tree cannot verify that rule.
 
+In an empty draft or browser field, type `port` on English and tap Left Alt
+three times without retyping. Wait for each switch. Check for the secondary
+word, then `port`, then the secondary word. Repeat with Left Arrow once
+after typing, keeping one character to the right of the caret at each step.
+
+After a whole-field write, `value=Old`, `New`, or `Other` compares the exact
+UTF-16 value with the two verified strings. `units` is the length and
+`selection` is collapsed, selected or unknown. `waited_for_focus=true`
+means the same UIA element temporarily reported no keyboard focus.
+`focus_hwnd_changed` and `uia_element_changed` stop the transaction immediately.
+An unverified focus, value or selection never authorizes a second write.
+
 The generic UI Automation path needs a writable value equal to the entire
 verified word. Fields with other content or without a safe setter are skipped.
 An unchanged word is a miss. A timed-out provider may complete late.

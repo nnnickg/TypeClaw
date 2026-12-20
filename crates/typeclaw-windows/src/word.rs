@@ -9,6 +9,8 @@ pub enum Action {
     Letter(Stroke),
     Backspace,
     Delete,
+    Left,
+    Right,
     Arm,
     Manual,
 }
@@ -18,18 +20,36 @@ pub struct Token {
     context: Option<(u64, usize, u64)>,
     strokes: Vec<Stroke>,
     edited: bool,
+    trailing: usize,
 }
 
 impl Token {
     pub fn observe(&mut self, field: u64, hkl: usize, boundary: u64, action: Action, limit: usize) {
         let id = (field, hkl, boundary);
-        if self.context != Some(id) {
+        if self.context != Some(id)
+            || (self.trailing != 0
+                && matches!(
+                    action,
+                    Action::Letter(_) | Action::Backspace | Action::Delete
+                ))
+        {
             self.context = Some(id);
             self.strokes.clear();
             self.edited = false;
+            self.trailing = 0;
         }
         match action {
             Action::Letter(stroke) if self.strokes.len() <= limit => self.strokes.push(stroke),
+            // Keep only verifiable whole-word history across unmodified arrows.
+            Action::Left if !self.edited && self.trailing < self.strokes.len() => {
+                self.trailing += 1
+            }
+            Action::Right if self.trailing > 0 => self.trailing -= 1,
+            Action::Left | Action::Right => {
+                self.strokes.clear();
+                self.trailing = 0;
+                self.edited = false;
+            }
             Action::Backspace => {
                 self.strokes.pop();
                 self.edited = true;
@@ -55,7 +75,7 @@ impl Token {
         word: &Word,
         manual: bool,
     ) -> Option<Correction> {
-        if word.trailing == 0 {
+        if word.trailing == self.trailing && (manual || self.trailing == 0) {
             let result = correction(engine, pair, word.text, &self.strokes, !manual);
             engine.reset_layout(pair.active.layout);
             if result.is_some() {
@@ -228,6 +248,67 @@ pub(crate) mod tests {
                 .ok_or("manual")?
                 .text,
             "ghsdb"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_manual_switches_preserve_verified_interior_caret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use PhysicalKey::*;
+        let (mut engine, mut pair) = fixture()?;
+        let mut token = Token::default();
+        for key in [P, O, R, T] {
+            token.observe(
+                7,
+                1,
+                0,
+                Action::Letter(Stroke {
+                    key,
+                    shift: false,
+                    caps: false,
+                }),
+                12,
+            );
+        }
+        for action in [Action::Left, Action::Left, Action::Right] {
+            token.observe(7, 1, 0, action, 12);
+        }
+        for (left, right) in [("po", "rt"), ("pot", "t"), ("port", "")] {
+            let snap = Snapshot::new(left.into(), right);
+            assert!(
+                token
+                    .plan(&mut engine, &pair, &snap.word(12).ok_or("word")?, true)
+                    .is_none()
+            );
+        }
+        for (left, right, expected) in [
+            ("por", "t", "зщке"),
+            ("зщк", "е", "port"),
+            ("por", "t", "зщке"),
+        ] {
+            for action in [Action::Arm, Action::Manual] {
+                token.observe(7, pair.active.id as usize, 0, action, 12);
+            }
+            let snap = Snapshot::new(left.into(), right);
+            let word = snap.word(12).ok_or("word")?;
+            assert!(token.plan(&mut engine, &pair, &word, false).is_none());
+            assert_eq!(
+                token
+                    .plan(&mut engine, &pair, &word, true)
+                    .ok_or("tap")?
+                    .text,
+                expected
+            );
+            token.switched(pair.target.id as usize);
+            std::mem::swap(&mut pair.active, &mut pair.target);
+        }
+        token.observe(8, 2, 0, Action::Arm, 12);
+        let snap = Snapshot::new("зщк".into(), "е");
+        assert!(
+            token
+                .plan(&mut engine, &pair, &snap.word(12).ok_or("word")?, true)
+                .is_none()
         );
         Ok(())
     }

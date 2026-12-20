@@ -51,15 +51,126 @@ fn same_range(first: &IUIAutomationTextRange, second: &IUIAutomationTextRange) -
     }
 }
 
-// A ValuePattern setter replaces the entire value. Only use it when
-// both document endpoints are exactly the already verified word.
+fn compare(
+    a: &IUIAutomationTextRange,
+    left: TextPatternRangeEndpoint,
+    b: &IUIAutomationTextRange,
+    right: TextPatternRangeEndpoint,
+) -> Result<i32, Reason> {
+    unsafe { a.CompareEndpoints(left, b, right) }.map_err(|_| Reason::NoRange)
+}
+
+// Chromium may use two coordinates for the end of one editable block.
+// Prove the exact intervening span is empty, including embedded objects.
+fn verify_ends(
+    field: &Field,
+    first: &IUIAutomationTextRange,
+    second: &IUIAutomationTextRange,
+) -> Result<(), Reason> {
+    let (earlier, later) = match compare(first, END, second, END)? {
+        0 => return Ok(()),
+        n if n < 0 => (first, second),
+        _ => (second, first),
+    };
+    unsafe {
+        let a = earlier.GetEnclosingElement().map_err(|_| Reason::NoRange)?;
+        let b = later.GetEnclosingElement().map_err(|_| Reason::NoRange)?;
+        let same_owner = field
+            .ui
+            .CompareElements(&a, &b)
+            .map_err(|_| Reason::NoRange)?
+            .as_bool();
+        if !same_owner {
+            return Err(Reason::NoRange);
+        }
+        let gap = earlier.Clone().map_err(|_| Reason::NoRange)?;
+        gap.MoveEndpointByRange(START, earlier, END)
+            .map_err(|_| Reason::NoRange)?;
+        gap.MoveEndpointByRange(END, later, END)
+            .map_err(|_| Reason::NoRange)?;
+        if compare(&gap, START, earlier, END)? != 0 || compare(&gap, END, later, END)? != 0 {
+            return Err(Reason::NoRange);
+        }
+        let children = gap
+            .GetChildren()
+            .and_then(|items| items.Length())
+            .map_err(|_| Reason::NoRange)?;
+        if children != 0 || !gap.GetText(1).map_err(|_| Reason::NoRange)?.is_empty() {
+            return Err(Reason::NoRange);
+        }
+    }
+    Ok(())
+}
+
+// A full move can still land in the next accessible block. Moving an
+// endpoint may also move the other one, so verify both after clipping.
+fn constrain_right(
+    moved: i32,
+    limit: i32,
+    end: impl Fn() -> Result<i32, Reason>,
+    clip: impl FnOnce() -> Result<(), Reason>,
+    start: impl FnOnce() -> Result<i32, Reason>,
+) -> Result<(), Reason> {
+    let offset = end()?;
+    if offset > 0 {
+        clip()?;
+        if end()? != 0 {
+            return Err(Reason::NoRange);
+        }
+    } else if offset < 0 && moved != limit {
+        return Err(Reason::NoRange);
+    }
+    (start()? == 0).then_some(()).ok_or(Reason::NoRange)
+}
+
+fn right_context(
+    field: &Field,
+    point: &IUIAutomationTextRange,
+    limit: i32,
+) -> Result<String, Reason> {
+    unsafe {
+        let doc = field.pattern.DocumentRange().map_err(|_| Reason::NoRange)?;
+        match compare(point, END, &doc, END)? {
+            0 => return Ok(String::new()),
+            n if n > 0 => {
+                verify_ends(field, point, &doc)?;
+                return Ok(String::new());
+            }
+            _ => {}
+        }
+        let part = point.Clone().map_err(|_| Reason::NoRange)?;
+        let moved = part
+            .MoveEndpointByUnit(END, TextUnit_Character, limit)
+            .map_err(|_| Reason::NoRange)?;
+        constrain_right(
+            moved,
+            limit,
+            || compare(&part, END, &doc, END),
+            || {
+                part.MoveEndpointByRange(END, &doc, END)
+                    .map_err(|_| Reason::NoRange)
+            },
+            || compare(&part, START, point, START),
+        )?;
+        if compare(&part, END, point, END)? < 0 {
+            return Err(Reason::NoRange);
+        }
+        read(&part, limit)
+    }
+}
+
 pub(super) fn entire_word(
     field: &Field,
     word: &IUIAutomationTextRange,
     original: &str,
 ) -> Result<(), Reason> {
     let doc = unsafe { field.pattern.DocumentRange() }.map_err(|_| Reason::NoRange)?;
-    if !same_range(&doc, word) || read(&doc, original.encode_utf16().count() as i32)? != original {
+    let limit = original.encode_utf16().count() as i32;
+    if compare(&doc, START, word, START)? != 0 {
+        return Err(Reason::NoRange);
+    }
+    verify_ends(field, &doc, word)?;
+    if read(&doc, limit)? != original || read(word, limit)? != original {
         return Err(Reason::NoRange);
     }
     field.writable(&doc)
@@ -88,6 +199,10 @@ pub(super) fn observe(
     Position::from_point(field, limit, point).map(Observation::Caret)
 }
 
+pub(super) fn selection_collapsed(field: &Field) -> Result<bool, Reason> {
+    collapsed(&selected(&field.pattern)?)
+}
+
 fn collapsed(point: &IUIAutomationTextRange) -> Result<bool, Reason> {
     unsafe { point.CompareEndpoints(START, point, END) }
         .map(|n| n == 0)
@@ -112,7 +227,7 @@ impl Position {
     ) -> Result<Self, Reason> {
         unsafe {
             if !collapsed(&point)? {
-                return Err(Reason::NoRange);
+                return Err(Reason::SelectedRange);
             }
             field.writable(&point)?;
             if !field.native
@@ -141,7 +256,12 @@ impl Position {
                 }
                 read(&part, limit)
             };
-            let snapshot = Snapshot::new(side(START, -limit)?, &side(END, limit)?);
+            let right = if field.native || field.office.is_some() {
+                side(END, limit)?
+            } else {
+                right_context(field, &point, limit)?
+            };
+            let snapshot = Snapshot::new(side(START, -limit)?, &right);
             let native = if field.native {
                 let (start, end) = selection(field.hwnd)?;
                 if start != end {
@@ -224,23 +344,34 @@ impl Position {
     ) -> Result<(), Reason> {
         let doc = unsafe { field.pattern.DocumentRange() }.map_err(|_| Reason::NoRange)?;
         field.writable(&doc)?;
-        if read(&doc, expected.encode_utf16().count() as i32)? != expected {
+        let units = expected.encode_utf16().count();
+        if read(&doc, units as i32)? != expected {
             return Err(Reason::StaleRequest);
         }
+        // Use the exact document start for interior offsets. A provider
+        // may have two coordinates for the end of the same editable block.
         unsafe {
-            doc.MoveEndpointByRange(START, &doc, END)
-                .map_err(|_| Reason::NoRange)?;
             if trailing != 0 {
-                if doc
-                    .MoveEndpointByUnit(START, TextUnit_Character, -(trailing as i32))
-                    .ok()
-                    != Some(-(trailing as i32))
+                let offset = units.checked_sub(trailing).ok_or(Reason::NoRange)? as i32;
+                let start = doc.Clone().map_err(|_| Reason::NoRange)?;
+                doc.MoveEndpointByRange(END, &start, START)
+                    .map_err(|_| Reason::NoRange)?;
+                if offset != 0
+                    && doc.MoveEndpointByUnit(END, TextUnit_Character, offset).ok() != Some(offset)
                 {
                     return Err(Reason::NoRange);
                 }
-                doc.MoveEndpointByRange(END, &doc, START)
-                    .map_err(|_| Reason::NoRange)?;
+                if compare(&doc, START, &start, START)? != 0
+                    || compare(&doc, END, &start, END)? >= 0
+                    || !read(&doc, offset)?
+                        .encode_utf16()
+                        .eq(expected.encode_utf16().take(offset as usize))
+                {
+                    return Err(Reason::NoRange);
+                }
             }
+            doc.MoveEndpointByRange(START, &doc, END)
+                .map_err(|_| Reason::NoRange)?;
             if !collapsed(&doc)? {
                 return Err(Reason::NoRange);
             }
@@ -335,5 +466,36 @@ fn check_scratch(element: &IUIAutomationElement, hwnd: HWND) -> Option<()> {
             && element.CurrentHasKeyboardFocus().ok()?.as_bool()
             && !element.CurrentIsPassword().ok()?.as_bool())
         .then_some(())
+    }
+}
+
+#[test]
+fn successful_character_move_can_cross_the_document_end() {
+    use std::cell::Cell;
+    let check = |moved, initial, clipped, start| {
+        let end = Cell::new(initial);
+        let result = constrain_right(
+            moved,
+            8,
+            || Ok(end.get()),
+            || {
+                end.set(clipped);
+                Ok(())
+            },
+            || Ok(start),
+        );
+        (result, end.get())
+    };
+    assert_eq!(check(8, 4, 0, 0), (Ok(()), 0));
+    assert_eq!(check(2, 1, 0, 0), (Ok(()), 0));
+    assert_eq!(check(8, -2, 0, 0), (Ok(()), -2));
+    assert_eq!(check(2, 0, 5, 0), (Ok(()), 0));
+    for invalid in [
+        check(8, 3, -1, 0),
+        check(8, 3, 1, 0),
+        check(8, 3, 0, 1),
+        check(2, -2, 0, 0),
+    ] {
+        assert_eq!(invalid.0, Err(Reason::NoRange));
     }
 }

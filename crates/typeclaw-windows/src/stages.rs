@@ -66,6 +66,20 @@ pub enum Route {
     Uia,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueMatch {
+    Old,
+    New,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueObservation {
+    pub value: ValueMatch,
+    pub units: usize,
+    pub collapsed: Option<bool>,
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     pub stage: Stage,
@@ -73,6 +87,8 @@ pub struct Progress {
     pub field: u64,
     pub alt_unverified: bool,
     pub class_marker: Option<&'static str>,
+    pub value: Option<ValueObservation>,
+    pub waited_for_focus: bool,
 }
 
 #[derive(Default)]
@@ -142,9 +158,25 @@ impl Attempts {
         let marker = progress
             .class_marker
             .map_or_else(String::new, |m| format!(" class_rule={m}"));
+        let readback = progress.value.map_or_else(String::new, |obs| {
+            let state = match obs.collapsed {
+                Some(true) => "collapsed",
+                Some(false) => "selected",
+                None => "unknown",
+            };
+            format!(
+                " value={:?} units={} selection={state}",
+                obs.value, obs.units
+            )
+        });
+        let focus = if progress.waited_for_focus {
+            " waited_for_focus=true"
+        } else {
+            ""
+        };
         writeln!(
             file,
-            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}",
+            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}{readback}{focus}",
             self.number,
             progress.field,
             mode,
@@ -200,6 +232,7 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
         class_marker: None,
         stage: Stage::TextPattern,
         route: Route::Uia,
+        ..Progress::default()
     };
     for key in [PhysicalKey::Q, PhysicalKey::Y] {
         let action = Action::Letter(Stroke {
@@ -233,6 +266,12 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
     )?;
     trace.alt_unverified = true;
     trace.stage = Stage::ValuePartial;
+    trace.waited_for_focus = true;
+    trace.value = Some(ValueObservation {
+        value: ValueMatch::Other,
+        units: 1,
+        collapsed: Some(false),
+    });
     log.write(
         &mut out,
         (now + Duration::from_secs(2), Action::Manual, 2),
@@ -245,7 +284,7 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
         concat!(
             "attempt=1 field=1 mode=auto hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None\n",
             "attempt=2 field=2 mode=manual hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None class_rule=shell_container\n",
-            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified class_rule=shell_container\n"
+            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified class_rule=shell_container value=Other units=1 selection=selected waited_for_focus=true\n"
         )
     );
     Ok(())

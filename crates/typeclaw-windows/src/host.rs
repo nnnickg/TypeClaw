@@ -87,6 +87,19 @@ pub struct Request {
 }
 
 impl Request {
+    #[cfg(test)]
+    pub fn fixture(hwnd: HWND) -> Self {
+        Self {
+            generation: GENERATION.load(Ordering::Acquire),
+            hkl: source(hwnd),
+            boundary: BOUNDARY.load(Ordering::Acquire),
+            focus: hwnd.0 as usize,
+            action: Action::Manual,
+            alt_unverified: false,
+            created: Instant::now(),
+        }
+    }
+
     pub fn remember(&self, active: usize, switching_to: Option<usize>) {
         if let Ok(mut slot) = VERIFIED.lock() {
             *slot = Some(Surface {
@@ -100,9 +113,9 @@ impl Request {
     }
 
     pub fn same_context(&self) -> Result<HWND, Reason> {
-        let hwnd = focus().ok_or(Reason::FocusChanged)?;
+        let hwnd = focus().ok_or(Reason::FocusUnavailable)?;
         if hwnd.0 as usize != self.focus {
-            return Err(Reason::FocusChanged);
+            return Err(Reason::WindowChanged);
         }
         if source(hwnd) != self.hkl
             || BOUNDARY.load(Ordering::Acquire) != self.boundary
@@ -292,6 +305,8 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
     match VIRTUAL_KEY(key.vkCode as u16) {
         VK_BACK => Some(Action::Backspace),
         VK_DELETE => Some(Action::Delete),
+        VK_LEFT if extended && !held(&[VK_SHIFT]) => Some(Action::Left),
+        VK_RIGHT if extended && !held(&[VK_SHIFT]) => Some(Action::Right),
         _ if extended => None,
         _ => Some(Action::Letter(Stroke {
             key: layouts::physical(key.scanCode)?,
@@ -408,7 +423,7 @@ fn worker_limits_provider_timeouts() -> windows::core::Result<()> {
     Ok(())
 }
 
-unsafe fn automation_client() -> windows::core::Result<IUIAutomation> {
+pub(crate) unsafe fn automation_client() -> windows::core::Result<IUIAutomation> {
     unsafe {
         let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
         let settings: IUIAutomation2 = ui.cast()?;

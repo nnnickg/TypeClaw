@@ -66,6 +66,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Check isolated Chromium UIA provider
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/windows-typing-regression'
+        timeout-minutes: 2
+        run: cargo test --locked -p typeclaw-windows chromium_provider -- --ignored --nocapture
+
   linux:
     name: Linux Rust
     runs-on: ubuntu-latest

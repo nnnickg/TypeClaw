@@ -2,12 +2,12 @@ use super::range::{Observation, Position, confirm_selection};
 use super::*;
 use crate::{
     selection::{EDIT, Selection},
+    stages::{ValueMatch, ValueObservation},
     word::Word,
 };
 
 /// A transaction stays bound to one focused element, not just the browser HWND.
 pub(super) struct Edit<'a> {
-    pub ui: &'a IUIAutomation,
     pub request: &'a Request,
     pub field: &'a Field,
     pub layouts: &'a Layouts,
@@ -19,7 +19,7 @@ impl Edit<'_> {
         if !self.layouts.unchanged() {
             return Err(Reason::StaleRequest);
         }
-        self.field.validate(self.ui, self.request)
+        self.field.validate(self.request)
     }
 
     pub fn capture(&self) -> Result<Position, Reason> {
@@ -188,7 +188,6 @@ impl Edit<'_> {
         let text = windows::core::BSTR::from(replacement);
         trace.stage = Stage::ValueCompare;
         self.current()?;
-        before.check_caret(self.field)?;
         if read()? != old {
             return Err(Reason::StaleRequest);
         }
@@ -201,36 +200,51 @@ impl Edit<'_> {
             trace.stage = Stage::ValueWrite;
             unsafe { pattern.SetValue(&text) }.map_err(|e| Reason::EditFailed(e.code().0 as u32))
         });
+        let observe = |trace: &mut Progress| -> Result<ValueMatch, Reason> {
+            let actual = read()?;
+            let value = classify_value(&actual, &old, &text);
+            trace.value = Some(ValueObservation {
+                value,
+                units: actual.len(),
+                collapsed: if value != ValueMatch::New || trace.stage == Stage::ValueWrite {
+                    range::selection_collapsed(self.field).ok()
+                } else {
+                    None
+                },
+            });
+            if value == ValueMatch::Other {
+                trace.stage = value_mismatch(&actual, &text);
+            }
+            Ok(value)
+        };
         if let Err(error) = sent {
-            // An RPC failure does not prove the provider left the value intact.
-            // Observe once while still focused. Never send another write.
+            // A failed RPC may have delivered the write. Observe once only.
             if trace.stage == Stage::ValueWrite
                 && self.current().is_ok()
-                && let Ok(actual) = read()
+                && observe(trace) == Ok(ValueMatch::New)
             {
-                if actual == text {
-                    trace.stage = Stage::ValueAppliedAfterError;
-                } else if actual != old {
-                    trace.stage = value_mismatch(&actual, &text);
-                }
+                trace.stage = Stage::ValueAppliedAfterError;
             }
             return Err(error);
         }
         trace.stage = Stage::ValueReadback;
-        self.wait(|| {
-            let actual = read()?;
-            if actual == text {
-                return Ok(Some(()));
-            }
-            if actual == old {
-                return Ok(None);
-            }
-            trace.stage = value_mismatch(&actual, &text);
-            Err(Reason::EditFailed(0))
+        wait_for_value_focus(|| self.current(), trace, std::thread::sleep)?;
+        self.wait(|| match observe(trace)? {
+            ValueMatch::New => Ok(Some(())),
+            ValueMatch::Old => Ok(None),
+            ValueMatch::Other => Err(Reason::EditFailed(0)),
         })?;
         trace.stage = Stage::VerifyEdit;
         let state = self.wait(|| {
-            let pos = Position::capture(self.field, self.limit)?;
+            let capture = Position::capture(self.field, self.limit);
+            if let Some(obs) = &mut trace.value {
+                obs.collapsed = match &capture {
+                    Ok(_) => Some(true),
+                    Err(Reason::SelectedRange) => Some(false),
+                    _ => None,
+                };
+            }
+            let pos = capture?;
             if pos.snapshot == before.snapshot {
                 return Ok(None);
             }
@@ -243,17 +257,22 @@ impl Edit<'_> {
             }
             Ok(Some(pos))
         })?;
-        self.current()?;
-        state.check_caret(self.field)?;
         let actual = state
             .snapshot
             .word((self.limit - 1) as usize)
             .ok_or(Reason::NoRange)?;
-        if actual.trailing != word.trailing {
+        let verified = if needs_restore(actual.trailing, word.trailing, text.len())? {
             trace.stage = Stage::RestoreCaret;
             Position::restore_value(self.field, replacement, word.trailing, || {
                 self.current()?;
+                if read()? != text {
+                    return Err(Reason::StaleRequest);
+                }
+                self.current()?;
                 state.check_caret(self.field)?;
+                if EDIT.collision() != crate::selection::Collision::None {
+                    return Err(Reason::StaleRequest);
+                }
                 self.request.current().map(|_| ())
             })?;
             self.wait(|| {
@@ -263,18 +282,21 @@ impl Edit<'_> {
                     .word((self.limit - 1) as usize)
                     .ok_or(Reason::NoRange)?;
                 if current.text == replacement && current.trailing == word.trailing {
-                    return Ok(Some(()));
+                    return Ok(Some(pos));
                 }
                 if pos.matches(&state) {
                     return Ok(None);
                 }
                 Err(Reason::EditFailed(0))
-            })?;
-        }
+            })?
+        } else {
+            state
+        };
         self.current()?;
         if read()? != text {
             return Err(Reason::EditFailed(0));
         }
+        verified.check_caret(self.field)?;
         self.request.current()?;
         if let Some(t) = crate::timing::METRICS.get() {
             t.replaced.elapsed(self.request.created);
@@ -290,7 +312,7 @@ impl Edit<'_> {
     ) -> Result<(), Reason> {
         // A new letter invalidates a write, not ownership of an unchanged
         // selection. Focus, boundary, source and user selection still win.
-        let identity = || self.field.validate_identity(self.ui, self.request);
+        let identity = || self.field.validate_identity(self.request);
         crate::readback::wait(
             Reason::NoRange,
             || {
@@ -351,6 +373,52 @@ impl Edit<'_> {
     }
 }
 
+// Only a false keyboard-focus property on the same focused UIA identity
+// can settle. Never wait for a different element or HWND to change back.
+fn wait_for_value_focus(
+    mut current: impl FnMut() -> Result<(), Reason>,
+    trace: &mut Progress,
+    sleep: impl FnMut(std::time::Duration),
+) -> Result<(), Reason> {
+    crate::readback::wait(
+        Reason::KeyboardFocusMissing,
+        || match current() {
+            Ok(()) => Ok(Some(())),
+            Err(Reason::KeyboardFocusMissing) => {
+                trace.waited_for_focus = true;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        },
+        sleep,
+    )
+}
+
+fn classify_value(actual: &[u16], old: &[u16], new: &[u16]) -> ValueMatch {
+    if actual == new {
+        ValueMatch::New
+    } else if actual == old {
+        ValueMatch::Old
+    } else {
+        ValueMatch::Other
+    }
+}
+
+// Only repair a provider reset to a boundary. An unexpected interior
+// position may be an independent caret move.
+fn needs_restore(actual: usize, desired: usize, units: usize) -> Result<bool, Reason> {
+    if desired > units {
+        return Err(Reason::NoRange);
+    }
+    if actual == desired {
+        Ok(false)
+    } else if actual == 0 || actual == units {
+        Ok(true)
+    } else {
+        Err(Reason::StaleRequest)
+    }
+}
+
 fn value_mismatch(actual: &[u16], expected: &[u16]) -> Stage {
     if !actual.is_empty() && actual.len() < expected.len() && expected.starts_with(actual) {
         Stage::ValuePartial
@@ -369,4 +437,65 @@ fn partial_delivery_is_distinct_from_an_unexpected_value() {
             Stage::ValueUnexpected
         );
     }
+}
+
+#[test]
+fn post_write_wait_only_accepts_the_original_focused_element() {
+    let mut trace = Progress::default();
+    let mut states = [Err(Reason::KeyboardFocusMissing), Ok(())].into_iter();
+    let mut sleeps = 0;
+    assert_eq!(
+        wait_for_value_focus(
+            || states.next().ok_or(Reason::NoRange)?,
+            &mut trace,
+            |_| sleeps += 1
+        ),
+        Ok(())
+    );
+    assert!(trace.waited_for_focus);
+    assert_eq!(sleeps, 1);
+    for reason in [
+        Reason::WindowChanged,
+        Reason::FocusUnavailable,
+        Reason::ElementChanged,
+        Reason::ElementUnavailable,
+        Reason::KeyboardFocusUnknown,
+        Reason::StaleRequest,
+        Reason::Protected,
+        Reason::Composition,
+        Reason::SelectedRange,
+    ] {
+        let mut states = [Err(Reason::KeyboardFocusMissing), Err(reason), Ok(())].into_iter();
+        assert_eq!(
+            wait_for_value_focus(|| states.next().ok_or(Reason::NoRange)?, &mut trace, |_| {}),
+            Err(reason)
+        );
+        assert_eq!(states.len(), 1);
+    }
+    assert_eq!(
+        wait_for_value_focus(|| Err(Reason::KeyboardFocusMissing), &mut trace, |_| {}),
+        Err(Reason::KeyboardFocusMissing)
+    );
+}
+
+#[test]
+fn same_length_does_not_prove_delivery() {
+    let old = [1, 2, 3, 4];
+    let new = [5, 6, 7, 8];
+    assert_eq!(classify_value(&old, &old, &new), ValueMatch::Old);
+    assert_eq!(classify_value(&new, &old, &new), ValueMatch::New);
+    for actual in [&[][..], &[5, 6], &[8, 8, 8, 8], &[5, 6, 7, 8, 9]] {
+        assert_eq!(classify_value(actual, &old, &new), ValueMatch::Other);
+    }
+}
+
+#[test]
+fn only_restore_provider_resets_to_end_or_middle() {
+    for target in [0, 1, 2, 3, 4] {
+        assert_eq!(needs_restore(target, target, 4), Ok(false));
+        assert_eq!(needs_restore(4, target, 4), Ok(target != 4));
+        assert_eq!(needs_restore(0, target, 4), Ok(target != 0));
+    }
+    assert_eq!(needs_restore(1, 2, 4), Err(Reason::StaleRequest));
+    assert_eq!(needs_restore(0, 5, 4), Err(Reason::NoRange));
 }

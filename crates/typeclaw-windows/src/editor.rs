@@ -233,8 +233,11 @@ impl Session {
         if request.action != Action::Manual {
             request.remember(request.hkl, None);
         }
-        if request.action == Action::Delete
-            || (!field.automatic && matches!(request.action, Action::Letter(_) | Action::Backspace))
+        if matches!(
+            request.action,
+            Action::Delete | Action::Left | Action::Right
+        ) || (!field.automatic
+            && matches!(request.action, Action::Letter(_) | Action::Backspace))
         {
             return Ok(false);
         }
@@ -254,7 +257,6 @@ impl Session {
             .resolve(id, request.hkl as u64, [0, 0])
             .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
         let edit = transaction::Edit {
-            ui,
             request,
             field: &field,
             layouts,
@@ -587,5 +589,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod chromium;
 #[cfg(test)]
 mod physical;

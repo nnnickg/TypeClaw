@@ -1,0 +1,150 @@
+// A real UIA provider probe on disposable runners only. No keyboard events,
+// layout changes, existing profiles or user windows.
+use super::*;
+use std::{
+    env, fs,
+    process::Command,
+    time::{Duration, Instant},
+};
+use typeclaw_core::{Layout, data::LanguageBundle};
+use windows::Win32::System::Com::*;
+
+#[test]
+#[ignore = "isolated Chromium UIA provider on a hosted Windows runner"]
+fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
+    if env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
+        return Err("requires disposable hosted runner".into());
+    }
+    let chrome =
+        Path::new(&env::var("ProgramFiles")?).join(r"Google\Chrome\Application\chrome.exe");
+    let root = env::temp_dir().join(format!("typeclaw-uia-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let config = ResolvedHostConfig::load_with_environment(None, &Default::default())?;
+    let mut layouts = Layouts::default();
+    layouts.refresh(&LanguageBundle::embedded()?);
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?
+    };
+    let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
+    for (label, value, offset) in [
+        ("end", "port", 4),
+        ("middle", "port", 3),
+        ("extra", "port tail", 4),
+    ] {
+        let path = root.join(format!("{label}.html"));
+        fs::write(
+            &path,
+            format!(
+                r#"<!doctype html><title>TypeClaw scratch</title>
+          <input id="scratch" aria-label="TypeClaw scratch" value="{value}">
+          <p>Separate block following the editor.</p>
+          <script>const box = document.querySelector("input"); box.focus(); box.setSelectionRange({offset},{offset});</script>"#
+            ),
+        )?;
+        let mut browser = Command::new(&chrome)
+            .arg(format!("--user-data-dir={}", root.join(label).display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+            ])
+            .arg(format!(
+                "--app=file:///{}",
+                path.display().to_string().replace('\\', "/")
+            ))
+            .spawn()?;
+        let ready = Instant::now();
+        let hwnd = loop {
+            let mut pid = 0;
+            if let Some(hwnd) = crate::host::focus()
+                && unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } != 0
+                && pid == browser.id()
+                && let Ok(element) = unsafe { ui.GetFocusedElement() }
+                && unsafe { element.CurrentName() }.is_ok_and(|n| n == "TypeClaw scratch")
+                && unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
+            {
+                break Some(hwnd);
+            }
+            if ready.elapsed() > Duration::from_secs(10) {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let result = if let Some(hwnd) = hwnd {
+            run_case(&ui, hwnd, &config, &layouts, 4 - offset, label == "extra")
+        } else {
+            Err("no verified scratch browser focus".into())
+        };
+        let _ = browser.kill();
+        let _ = browser.wait();
+        result.map_err(|e| format!("provider fixture {label}: {e}"))?;
+        println!("provider fixture {label} verified");
+    }
+    drop(ui);
+    unsafe { CoUninitialize() };
+    Ok(())
+}
+
+fn run_case(
+    ui: &IUIAutomation,
+    hwnd: HWND,
+    config: &ResolvedHostConfig,
+    layouts: &Layouts,
+    trailing: usize,
+    extra: bool,
+) -> Result<(), String> {
+    let mut fields = field::Contexts::default();
+    for (expected, replacement) in [("port", "зщке"), ("зщке", "port"), ("port", "зщке")]
+    {
+        let request = Request::fixture(hwnd);
+        let mut trace = Progress::default();
+        let result = (|| {
+            let field = Field::discover(ui, hwnd, &request, config, &mut fields, &mut trace)?;
+            if field.native || field.office.is_some() || trace.field != 1 {
+                return Err(Reason::ElementChanged);
+            }
+            let edit = transaction::Edit {
+                request: &request,
+                field: &field,
+                layouts,
+                limit: 33,
+            };
+            trace.stage = Stage::Caret;
+            let before = edit.capture()?;
+            let word = before.snapshot.word(32).ok_or(Reason::NoRange)?;
+            if word.text != expected || word.trailing != trailing {
+                return Err(Reason::StaleRequest);
+            }
+            let plan = Correction {
+                text: replacement.into(),
+                delete: 4,
+                target: Layout::Secondary,
+            };
+            let applied = edit.apply(&before, &word, &plan, &mut trace);
+            if extra
+                && matches!(applied, Err(Reason::NoRange))
+                && trace.stage == Stage::ValueExtent
+                && edit.capture()?.matches(&before)
+            {
+                return Ok(());
+            }
+            let _guard = applied?;
+            if extra {
+                return Err(Reason::EditFailed(0));
+            }
+            let after = edit.capture()?;
+            let word = after.snapshot.word(32).ok_or(Reason::NoRange)?;
+            if word.text != replacement || word.trailing != trailing {
+                return Err(Reason::EditFailed(0));
+            }
+            Ok(())
+        })();
+        result.map_err(|err| format!("{:?} {:?} {:?}", trace.stage, err, trace.value))?;
+        if extra {
+            break;
+        }
+    }
+    Ok(())
+}
