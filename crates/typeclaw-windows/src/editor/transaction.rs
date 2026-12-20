@@ -402,14 +402,18 @@ impl Edit<'_> {
                 self.request.current().map(|_| ())
             })?;
             self.wait(|| {
+                // Select can complete between the two caret reads in capture_value.
+                // Wait on the exact reset point before taking a stable snapshot.
+                if state.still_at_point(self.field)? {
+                    return (read()? == text)
+                        .then_some(None)
+                        .ok_or(Reason::StaleRequest);
+                }
                 let pos = Position::capture_value(self.field, text.len() as i32)?;
-                if pos.snapshot.whole_trailing(replacement) == Some(word.trailing) {
-                    return Ok(Some(pos));
+                if pos.snapshot.whole_trailing(replacement) != Some(word.trailing) {
+                    return Err(Reason::EditFailed(0));
                 }
-                if pos.matches(&state) {
-                    return Ok(None);
-                }
-                Err(Reason::EditFailed(0))
+                Ok(Some(pos))
             })?
         } else {
             state

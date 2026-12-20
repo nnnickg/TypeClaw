@@ -147,7 +147,11 @@ fn run_case(
     extra: bool,
 ) -> Result<(), String> {
     let mut fields = field::Contexts::default();
-    for (expected, replacement) in [("port", "зщке"), ("зщке", "port"), ("port", "зщке")]
+    // Repeated interior toggles exercise asynchronous caret restoration.
+    for (expected, replacement) in [("port", "зщке"), ("зщке", "port")]
+        .into_iter()
+        .cycle()
+        .take(if trailing == 1 && !extra { 30 } else { 3 })
     {
         let mut request = Request::fixture(hwnd);
         let mut trace = Progress::default();

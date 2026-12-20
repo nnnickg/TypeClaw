@@ -354,8 +354,12 @@ impl Position {
         }
     }
 
+    pub fn still_at_point(&self, field: &Field) -> Result<bool, Reason> {
+        Ok(same_range(&self.point, &selected(&field.pattern)?))
+    }
+
     pub fn check_caret(&self, field: &Field) -> Result<(), Reason> {
-        if !same_range(&self.point, &selected(&field.pattern)?)
+        if !self.still_at_point(field)?
             || self
                 .native
                 .is_some_and(|pos| selection(field.hwnd) != Ok((pos, pos)))
