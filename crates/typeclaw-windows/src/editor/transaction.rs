@@ -74,6 +74,13 @@ impl Edit<'_> {
         self.current()?;
         fresh.check_caret(self.field)?;
         if !self.field.native && self.field.office.is_none() {
+            // Decide before dispatch. A failed write must never fall through
+            // to another adapter, even if the provider reports an RPC error.
+            if !range::plain_word(self.field, &selection, word.text)? {
+                return self
+                    .replace_range(&fresh, word, &plan.text, trace)
+                    .map(Some);
+            }
             return self
                 .replace_value(&fresh, &selection, word, &plan.text, trace)
                 .map(Some);
@@ -199,6 +206,79 @@ impl Edit<'_> {
         *self.request = candidate;
         self.field.hwnd = next;
         Ok(())
+    }
+
+    fn replace_range(
+        &mut self,
+        before: &Position,
+        word: &Word,
+        replacement: &str,
+        trace: &mut Progress,
+    ) -> Result<Selection<'static>, Reason> {
+        trace.stage = Stage::RangeCapability;
+        let editor = ia2::Editor::focused(self.field).ok_or(Reason::RangeEditUnavailable)?;
+        trace.stage = Stage::RangeCommit;
+        let span = editor.span(&before.snapshot, word, self.limit)?;
+        let current = self.capture()?;
+        if !current.matches(before) {
+            return Err(Reason::StaleRequest);
+        }
+        current.word_range(word, self.field)?;
+        self.current()?;
+        current.check_caret(self.field)?;
+        let root = unsafe { GetAncestor(self.field.hwnd, GA_ROOT) };
+        let gate = EDIT.begin()?;
+        self.request.current()?;
+        gate.set_value(|| {
+            trace.stage = Stage::RangeWrite;
+            editor.replace(span, replacement)
+        })?;
+
+        trace.stage = Stage::RangeReadback;
+        self.follow_value_focus(root, trace)?;
+        trace.stage = Stage::RangeReadback;
+        wait_for_value_focus(|| self.current(), trace, std::thread::sleep)?;
+        let (state, caret) = self.wait(|| {
+            let state = Position::capture(self.field, self.limit)?;
+            if state.matches(before) {
+                return Ok(None);
+            }
+            let caret = editor.confirm(&state.snapshot, span, word, replacement, self.limit)?;
+            Ok(Some((state, caret)))
+        })?;
+        let verified = if caret == span.caret {
+            state
+        } else {
+            trace.stage = Stage::RestoreCaret;
+            self.current()?;
+            if editor.confirm(&state.snapshot, span, word, replacement, self.limit)? != caret
+                || EDIT.collision() != crate::selection::Collision::None
+            {
+                return Err(Reason::StaleRequest);
+            }
+            state.check_caret(self.field)?;
+            self.request.current()?;
+            editor.restore(span)?;
+            self.wait(|| {
+                let pos = Position::capture(self.field, self.limit)?;
+                if pos.matches(&state) {
+                    return Ok(None);
+                }
+                if editor.confirm(&pos.snapshot, span, word, replacement, self.limit)? != span.caret
+                {
+                    return Err(Reason::StaleRequest);
+                }
+                Ok(Some(pos))
+            })?
+        };
+        trace.stage = Stage::VerifyEdit;
+        self.current()?;
+        verified.check_caret(self.field)?;
+        self.request.current()?;
+        if let Some(t) = crate::timing::METRICS.get() {
+            t.replaced.elapsed(self.request.created);
+        }
+        Ok(gate)
     }
 
     // UIA TextPattern has no range setter. Never select a prefix and then

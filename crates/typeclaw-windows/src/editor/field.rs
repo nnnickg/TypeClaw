@@ -208,7 +208,7 @@ pub(super) struct Field {
     pub office: Option<office::Window>,
     pub automatic: bool,
     pub pattern: IUIAutomationTextPattern,
-    value_writable: bool,
+    pub(super) value_writable: bool,
 }
 
 impl Field {

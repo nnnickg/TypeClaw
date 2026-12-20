@@ -32,7 +32,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     for (label, value, offset) in [
         ("end", "port", 4),
         ("middle", "port", 3),
-        ("extra", "port tail", 4),
+        ("extra", "before port after", 10),
     ] {
         let path = root.join(format!("{label}.html"));
         fs::write(
@@ -94,9 +94,14 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                     Err("expected elevated browser to be rejected before editing".into())
                 }
             }
-            (Some(hwnd), Some(false)) => {
-                run_case(&ui, hwnd, &config, &layouts, 4 - offset, label == "extra")
-            }
+            (Some(hwnd), Some(false)) => run_case(
+                &ui,
+                hwnd,
+                &config,
+                &layouts,
+                if label == "extra" { 1 } else { 4 - offset },
+                label == "extra",
+            ),
             (None, _) => Err("no verified scratch browser focus".into()),
             (_, None) => Err("could not verify scratch browser elevation".into()),
         };
@@ -109,7 +114,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
             );
             break;
         }
-        println!("provider fixture {label} verified");
+        println!("provider fixture {label} finished");
     }
     drop(ui);
     unsafe { CoUninitialize() };
@@ -156,28 +161,37 @@ fn run_case(
             };
             let applied = edit.apply(&before, &word, &plan, &mut trace);
             if extra
-                && matches!(applied, Err(Reason::NoRange))
-                && trace.stage == Stage::ValueExtent
+                && matches!(applied, Err(Reason::RangeEditUnavailable))
+                && trace.stage == Stage::RangeCapability
                 && edit.capture()?.matches(&before)
             {
-                return Ok(());
+                println!("::warning::No range edit capability. Verified unchanged input only.");
+                return Ok(false);
             }
             let _guard = applied?;
-            if extra {
-                return Err(Reason::EditFailed(0));
-            }
             let after = edit.capture()?;
             let word = after.snapshot.word(32).ok_or(Reason::NoRange)?;
             if word.text != replacement || word.trailing != trailing {
                 return Err(Reason::EditFailed(0));
             }
+            if extra {
+                let split = replacement.char_indices().nth(3).ok_or(Reason::NoRange)?.0;
+                let (head, tail) = replacement.split_at(split);
+                if after.snapshot
+                    != typeclaw_core::edit::Snapshot::new(
+                        format!("before {head}"),
+                        &format!("{tail} after"),
+                    )
+                {
+                    return Err(Reason::EditFailed(0));
+                }
+            }
             hwnd = edit.field.hwnd;
             fields.confirmed_window(trace.field, hwnd);
-            Ok(())
+            Ok(true)
         })();
         println!("stage={:?} identity={:?}", trace.stage, trace.transition);
-        result.map_err(|err| format!("{:?} {:?} {:?}", trace.stage, err, trace.value))?;
-        if extra {
+        if !result.map_err(|err| format!("{:?} {:?} {:?}", trace.stage, err, trace.value))? {
             break;
         }
     }

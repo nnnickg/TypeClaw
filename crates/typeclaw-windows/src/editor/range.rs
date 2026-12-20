@@ -159,6 +159,33 @@ fn right_context(
     }
 }
 
+// A ValuePattern on a document is not permission to flatten it. Only
+// retain the plain textbox path for a single, childless formatting run.
+pub(super) fn plain_word(
+    field: &Field,
+    word: &IUIAutomationTextRange,
+    original: &str,
+) -> Result<bool, Reason> {
+    unsafe {
+        if !field.value_writable
+            || field.element.CurrentControlType().ok() != Some(UIA_EditControlTypeId)
+        {
+            return Ok(false);
+        }
+        match entire_word(field, word, original) {
+            Err(Reason::NoRange) => return Ok(false),
+            result => result?,
+        }
+        if word.GetChildren().and_then(|c| c.Length()).ok() != Some(0) {
+            return Ok(false);
+        }
+        let run = word.Clone().map_err(|_| Reason::NoRange)?;
+        Ok(run.ExpandToEnclosingUnit(TextUnit_Format).is_ok()
+            && compare(&run, START, word, START)? <= 0
+            && compare(&run, END, word, END)? >= 0)
+    }
+}
+
 pub(super) fn entire_word(
     field: &Field,
     word: &IUIAutomationTextRange,

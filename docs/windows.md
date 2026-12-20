@@ -51,12 +51,16 @@ executable. Your personal configuration and language packs are separate.
 - Native controls use one undoable EM_REPLACESEL. Word document panes use
   [Office's window object](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-accessibleobjectfromwindow)
   and [Range.Text](https://learn.microsoft.com/en-us/office/vba/api/word.range.text).
-  Other editors need both a verifiable text range and a writable
-  [UI Automation value](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue).
-  The word must cover the entire document range and match the value exactly.
-  TypeClaw sends a single value update without first selecting text. It skips
-  fields containing surrounding text. The editor controls Undo grouping.
-- Both hosts schedule corrections after 15 ms, or 80 ms for automatic
+  For other editors, TypeClaw checks for
+  [IAccessibleEditableText](https://accessibility.linuxfoundation.org/a11yspecs/ia2/docs/html/interface_i_accessible_editable_text.html)
+  on the focused element when a word is part of a longer field. The provider
+  must report the same caret context as UI Automation. TypeClaw calls
+  `replaceText` once and checks the replacement and surrounding text.
+  A plain textbox can also use a single
+  [UI Automation value update](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue)
+  when its entire document and value match the target word. Without a safe
+  operation TypeClaw skips the field. The editor controls Undo grouping.
+- Windows schedules corrections after 15 ms, or 80 ms for automatic
   correction when keys arrive less than 60 ms apart. New input interrupts
   the wait. UI Automation runs on the worker. If a text provider starts
   late, the worker can recheck the same focused element. After selection,
@@ -64,7 +68,7 @@ executable. Your personal configuration and language packs are separate.
   previous state remains visible. A focus change or unexpected range cancels
   the remaining steps. Only verified text and caret restoration allow a
   layout request. The agent confirms the thread HKL separately. A colliding
-  key can wait up to 32 ms, or 150 ms for an in-flight UIA value setter.
+  key can wait up to 32 ms, or 150 ms for an in-flight provider write.
   A stalled provider may still complete late. The agent never retries a write.
   See the [Windows regression check](windows-regression.md).
 - Test in scratch documents only. See the [physical results and checklist](windows-acceptance.md)

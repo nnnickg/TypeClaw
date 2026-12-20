@@ -37,10 +37,12 @@ its provider. If a tap leaves a selection, stop typing and record the stage.
 Do not infer the content of an unexpected value from its length.
 
 In the formatted paragraph, replace only the middle word by typing `port`.
-Tap Left Alt once. Check the bold and italic neighbors, spacing and caret.
-A generic UIA value setter can replace only an entire field. Expect a safe
-skip here and record the missing conversion separately. In Notepad check
-that the middle word converts without changing its neighbors.
+Press Left once, then tap Left Alt. Check that only the four letters changed,
+the caret stayed before the last letter, and **before** and *after* kept their
+formatting. Check Ctrl+Z once. Repeat in a longer draft and with two automatic
+words separated by a space. Test both a pause and immediate continuation.
+An unchanged draft with `range_edit_unavailable` is an unsupported field.
+Record that separately from a successful conversion or an unexpected write.
 
 ## Reading a stage report
 
@@ -59,6 +61,8 @@ contents, window handles and timestamps.
 | ProcessPolicy / OwnerPolicy / Ancestor… / LogRole / TerminalClass | An exclusion or protection check. Only the type of signal is reported. |
 | WindowAnchor / TextPattern / SelectionSupport / Caret / Range | Could not verify the focused editor, its selection or the target word |
 | SourcePair / Plan / ManualMatch | Source resolution, spelling decision or mismatch between the two manual snapshots |
+| RangeCapability | The focused element lacks a usable IAccessible2 text and range editing pair. No edit was sent. |
+| RangeCommit / RangeWrite / RangeReadback | Cross-check the provider offsets and UIA caret, replace one interval, then verify the result and surrounding text |
 | ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
 | ValueIdentity | A post-write HWND change requires the same root, process, thread, nested windows, UIA element and owner, then a fresh field safety check. Unknown identity stops recovery. |
 | ValueWrite / ValueReadback | One provider call failed or its result could not be confirmed |
