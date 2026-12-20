@@ -2,6 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod alt;
+#[cfg(windows)]
+mod batch;
 #[cfg(any(windows, test))]
 mod diagnostics;
 #[cfg(windows)]

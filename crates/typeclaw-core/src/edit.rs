@@ -90,6 +90,19 @@ impl Snapshot {
         })
     }
 
+    /// When the editor also restored the caret, the bounded context must
+    /// match on both sides without allowing any clipping adjustment.
+    pub fn confirms_restored(&self, old: &Word, replacement: &str) -> bool {
+        let (left, right) = self.text.split_at(self.caret);
+        let Some(head) = left.strip_prefix(old.prefix) else {
+            return false;
+        };
+        let Some(tail) = right.strip_suffix(old.suffix) else {
+            return false;
+        };
+        tail.encode_utf16().count() == old.trailing && replacement.strip_prefix(head) == Some(tail)
+    }
+
     // Compare the surrounding text too. As the caret moves the bounded
     // samples can include more context on one side and less on the other.
     pub fn confirms(&self, old: &Word, inserted: &str) -> bool {
@@ -111,6 +124,22 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_word_requires_exact_context_and_caret() -> Result<(), &'static str> {
+        let before = Snapshot::new("before por".into(), "t after");
+        let word = before.word(32).ok_or("word")?;
+        assert!(Snapshot::new("before tes".into(), "t after").confirms_restored(&word, "test"));
+        for (left, right) in [
+            ("before test", " after"),
+            ("before tes", "t other"),
+            ("other tes", "t after"),
+            ("before tes", "ttext after"),
+        ] {
+            assert!(!Snapshot::new(left.into(), right).confirms_restored(&word, "test"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn readback_only_allows_context_to_change_at_a_clipped_edge() -> Result<(), &'static str> {
         let s = Snapshot::new("a por".into(), "t end");

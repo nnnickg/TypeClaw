@@ -208,6 +208,46 @@ impl Edit<'_> {
         Ok(())
     }
 
+    fn replace_batch(
+        &self,
+        before: &Position,
+        word: &Word,
+        replacement: &str,
+        trace: &mut Progress,
+    ) -> Result<Selection<'static>, Reason> {
+        trace.stage = Stage::BatchPrepare;
+        let current = self.capture()?;
+        if !current.matches(before)
+            || unsafe { self.field.element.CurrentControlType() }.ok()
+                != Some(UIA_EditControlTypeId)
+        {
+            return Err(Reason::StaleRequest);
+        }
+        let target = current.word_range(word, self.field)?;
+        if unsafe { target.GetChildren().and_then(|children| children.Length()) }.ok() != Some(0) {
+            return Err(Reason::NoRange);
+        }
+        self.current()?;
+        current.check_caret(self.field)?;
+        trace.stage = Stage::BatchDispatch;
+        let gate = crate::batch::post(self.request, word.text, replacement, word.trailing)?;
+        trace.stage = Stage::BatchReadback;
+        // Only read after dispatch. UIA can expose a transient selection
+        // or a partial sequence before the target drains its input queue.
+        let after = self.wait(|| match Position::capture(self.field, self.limit) {
+            Ok(pos) if pos.snapshot.confirms_restored(word, replacement) => Ok(Some(pos)),
+            Ok(_) | Err(Reason::SelectedRange | Reason::NoRange) => Ok(None),
+            Err(reason) => Err(reason),
+        })?;
+        self.current()?;
+        after.check_caret(self.field)?;
+        self.request.current()?;
+        if let Some(t) = crate::timing::METRICS.get() {
+            t.replaced.elapsed(self.request.created);
+        }
+        Ok(gate)
+    }
+
     fn replace_range(
         &mut self,
         before: &Position,
@@ -215,7 +255,24 @@ impl Edit<'_> {
         replacement: &str,
         trace: &mut Progress,
     ) -> Result<Selection<'static>, Reason> {
-        let editor = ia2::Editor::focused(self.field, trace)?;
+        let editor = match ia2::Editor::focused(self.field, trace) {
+            Ok(editor) => editor,
+            Err(Reason::RangeEditUnavailable)
+                if crate::batch::enabled()
+                    && matches!(
+                        trace.stage,
+                        Stage::RangeBridge
+                            | Stage::RangeBridgeIdentity
+                            | Stage::RangeText
+                            | Stage::RangeEditable
+                            | Stage::RangeClient
+                            | Stage::RangeFocus
+                    ) =>
+            {
+                return self.replace_batch(before, word, replacement, trace);
+            }
+            Err(reason) => return Err(reason),
+        };
         trace.stage = Stage::RangeCommit;
         let span = editor.span(&before.snapshot, word, self.limit)?;
         let current = self.capture()?;

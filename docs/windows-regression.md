@@ -50,6 +50,17 @@ words separated by a space. Test both a pause and immediate continuation.
 An unchanged draft with `range_edit_unavailable` is an unsupported field.
 Record that separately from a successful conversion or an unexpected write.
 
+### Disposable keyboard experiment
+
+Only in disposable fields, set `TYPECLAW_RANGE_BATCH=1` for the test process.
+The agent tries one ordered batch of arrow movement, Shift selection, Unicode
+input and caret movement when a range writer is unavailable. This assumes
+ordinary left-to-right navigation. Custom key handling, partial delivery or
+a focus change during delivery can produce unintended edits. Input batching
+does not provide rollback. Check text, formatting, caret and Undo manually.
+For the ignored Chromium test also set `TYPECLAW_SCRATCH_CHROME=1` and leave
+the keyboard and mouse idle. A skipped range write fails this experiment.
+
 ## Reading a stage report
 
 `check-editors.cmd` opts into a fresh `TYPECLAW_STAGE_LOG` file per run.
@@ -72,6 +83,7 @@ contents, window handles and timestamps.
 | RangeSimpleChild / RangeClient / RangeFocus | No independent accessible object for this editor. Parent edits are prohibited. |
 | RangeBridge / RangeBridgeIdentity | The focused MSAA object could not be mapped back to the same UIA field. The two interface flags describe only the candidate object. |
 | RangeText / RangeEditable / RangeIdentity | Missing IA2 reading or editing interface, or the interfaces have different COM identities. No write. |
+| BatchPrepare / BatchDispatch / BatchReadback | Experimental keyboard fallback. Recheck the range, submit one input batch and verify text, context and caret. Never retry a write. |
 | RangeCommit / RangeWrite / RangeReadback | Cross-check the provider offsets and UIA caret, replace one interval, then verify the result and surrounding text |
 | ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
 | ValueIdentity | A post-write HWND change requires the same root, process, thread, nested windows, UIA element and owner, then a fresh field safety check. Unknown identity stops recovery. |

@@ -343,6 +343,9 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
 
 fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     let injected = key.flags.contains(LLKHF_INJECTED);
+    if injected && let Some(block) = crate::batch::filter(key.dwExtraInfo) {
+        return block;
+    }
     if injected && key.dwExtraInfo == MENU_MASK {
         return false;
     }
@@ -685,4 +688,46 @@ fn quick_second_tap_can_straddle_the_confirmed_layout_change() {
     assert!(!confirmed.matches((1, 20), 4, 5, at));
     assert!(tap.press(Some((1, 20)), false));
     assert!(tap.release(Some((1, 20))) && !tap.duplicate());
+}
+
+#[cfg(test)]
+pub(crate) struct ScratchHook(u32, Option<std::thread::JoinHandle<()>>);
+
+#[cfg(test)]
+impl Drop for ScratchHook {
+    fn drop(&mut self) {
+        if unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
+            && let Some(handle) = self.1.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn scratch_hook() -> Result<ScratchHook, String> {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0) else {
+            return;
+        };
+        let Ok(mouse_hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0) else {
+            let _ = UnhookWindowsHookEx(hook);
+            return;
+        };
+        if tx
+            .send(windows::Win32::System::Threading::GetCurrentThreadId())
+            .is_ok()
+        {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = UnhookWindowsHookEx(mouse_hook);
+        let _ = UnhookWindowsHookEx(hook);
+    });
+    let id = rx.recv().map_err(|_| "scratch hook failed")?;
+    Ok(ScratchHook(id, Some(handle)))
 }

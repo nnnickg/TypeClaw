@@ -1,5 +1,5 @@
-// A real UIA provider probe in disposable profiles only. No keyboard events,
-// layout changes, existing profiles or user windows.
+// Disposable profiles only. The batch experiment additionally requires an
+// explicit local opt-in before sending input to the foreground scratch field.
 use super::*;
 use std::{
     env, fs,
@@ -18,6 +18,14 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("set TYPECLAW_SCRATCH_CHROME=1 to launch a disposable Chrome profile".into());
     }
+    let _hook = if crate::batch::enabled() {
+        if env::var("TYPECLAW_SCRATCH_CHROME").as_deref() != Ok("1") {
+            return Err("keyboard fixture requires explicit local opt-in".into());
+        }
+        Some(crate::host::scratch_hook()?)
+    } else {
+        None
+    };
     let chrome =
         Path::new(&env::var("ProgramFiles")?).join(r"Google\Chrome\Application\chrome.exe");
     let root = env::temp_dir().join(format!("typeclaw-uia-{}", std::process::id()));
@@ -32,6 +40,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
     for (label, value, offset) in [
+        ("textarea", "before port", 11),
         ("extra", "before port after", 10),
         ("rich", "before port after", 10),
         ("end", "port", 4),
@@ -43,7 +52,21 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 &path,
                 r#"<!doctype html><title>TypeClaw scratch</title>
             <div id="box" role="textbox" contenteditable="true" aria-label="TypeClaw scratch"><b>before </b>port<i> after</i></div>
-            <script>box.focus(); getSelection().collapse(box.childNodes[1],3);</script>"#,
+            <script>
+            box.addEventListener('input', () => {
+              if (box.querySelector('b')?.textContent !== 'before ' ||
+                  box.querySelector('i')?.textContent !== ' after') {
+                box.setAttribute('aria-label', 'formatting lost');
+              }
+            });
+            box.focus(); getSelection().collapse(box.childNodes[1],3);</script>"#,
+            )?;
+        } else if label == "textarea" {
+            fs::write(
+                &path,
+                r#"<!doctype html><title>TypeClaw scratch</title>
+            <textarea id="box" aria-label="TypeClaw scratch">before port</textarea>
+            <script>box.focus(); box.setSelectionRange(11,11);</script>"#,
             )?;
         } else {
             fs::write(
@@ -112,12 +135,12 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 hwnd,
                 &config,
                 &layouts,
-                if matches!(label, "extra" | "rich") {
-                    1
-                } else {
+                if value == "port" {
                     4 - offset
+                } else {
+                    11 - offset
                 },
-                matches!(label, "extra" | "rich"),
+                value != "port",
             ),
             (None, _) => Err("no verified scratch browser focus".into()),
             (_, None) => Err("could not verify scratch browser elevation".into()),
@@ -182,6 +205,7 @@ fn run_case(
             };
             let applied = edit.apply(&before, &word, &plan, &mut trace);
             if extra
+                && !crate::batch::enabled()
                 && matches!(applied, Err(Reason::RangeEditUnavailable))
                 && edit.capture()?.matches(&before)
             {
@@ -189,22 +213,29 @@ fn run_case(
                 return Ok(false);
             }
             let _guard = applied?;
-            let after = edit.capture()?;
-            let word = after.snapshot.word(32).ok_or(Reason::NoRange)?;
-            if word.text != replacement || word.trailing != trailing {
-                return Err(Reason::EditFailed(0));
-            }
             if extra {
-                let split = replacement.char_indices().nth(3).ok_or(Reason::NoRange)?.0;
-                let (head, tail) = replacement.split_at(split);
-                if after.snapshot
-                    != typeclaw_core::edit::Snapshot::new(
-                        format!("before {head}"),
-                        &format!("{tail} after"),
-                    )
+                let doc = unsafe {
+                    edit.field
+                        .pattern
+                        .DocumentRange()
+                        .and_then(|d| d.GetText(64))
+                }
+                .map_err(|_| Reason::NoRange)?;
+                let suffix = if trailing == 0 { "" } else { " after" };
+                if doc != format!("before {replacement}{suffix}").as_str()
+                    || !unsafe { edit.field.element.CurrentName() }
+                        .is_ok_and(|name| name == "TypeClaw scratch")
                 {
                     return Err(Reason::EditFailed(0));
                 }
+            }
+            let after = edit.capture()?;
+            let verified = after.snapshot.word(32).ok_or(Reason::NoRange)?;
+            if verified.text != replacement || verified.trailing != trailing {
+                return Err(Reason::EditFailed(0));
+            }
+            if extra && !after.snapshot.confirms_restored(&word, replacement) {
+                return Err(Reason::EditFailed(0));
             }
             hwnd = edit.field.hwnd;
             fields.confirmed_window(trace.field, hwnd);
