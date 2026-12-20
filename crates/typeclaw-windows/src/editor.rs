@@ -328,7 +328,7 @@ impl Session {
             let edited = plan.delete != 0;
             trace.stage = Stage::Revalidate;
             let _selection = edit.apply(&before, &word, plan, trace)?;
-            let batch = trace.stage == Stage::BatchReadback;
+            let batch = trace.stage == Stage::BatchCaret;
             trace.replaced = edited;
             trace.stage = Stage::BeforeLayout;
             edit.current()?;

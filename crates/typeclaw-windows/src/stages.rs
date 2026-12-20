@@ -23,11 +23,15 @@ pub fn watch(ticket: u64) {
     }
 }
 
-pub fn take_watch() -> Option<u64> {
-    if WATCH.load(Ordering::Acquire) == 0 {
+pub fn take_watch(typing: impl FnOnce() -> bool) -> Option<u64> {
+    take_typing_sample(&WATCH, typing)
+}
+
+fn take_typing_sample(watch: &AtomicU64, typing: impl FnOnce() -> bool) -> Option<u64> {
+    if watch.load(Ordering::Acquire) == 0 || !typing() {
         return None;
     }
-    let id = WATCH.swap(0, Ordering::AcqRel);
+    let id = watch.swap(0, Ordering::AcqRel);
     (id != 0).then_some(id)
 }
 
@@ -161,6 +165,7 @@ pub enum Stage {
     BatchPrepare,
     BatchDispatch,
     BatchReadback,
+    BatchCaret,
     RangeCommit,
     RangeWrite,
     RangeReadback,
@@ -264,7 +269,7 @@ impl Attempts {
         };
         writeln!(
             file,
-            "attempt={attempt} field={field} stage=NextPhysical next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{} arrival_hkl=0x{:08X} same_window_during_wait={} guard_us={}",
+            "attempt={attempt} field={field} stage=NextTyping next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{} arrival_hkl=0x{:08X} same_window_during_wait={} guard_us={}",
             next.hkl,
             next.hwnd != 0,
             next.hwnd == original.hwnd,
@@ -586,8 +591,18 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
         )
     );
     assert!(lines.contains("foreground_hkl=0x00000003 foreground_same_thread=true"));
-    assert!(lines.contains("attempt=1 field=5 stage=NextPhysical next_hkl=0x00000003 focus_known=true same_hwnd=false same_thread=false matches_target=false after_confirmation=true same_field_at_read=false"));
+    assert!(lines.contains("attempt=1 field=5 stage=NextTyping next_hkl=0x00000003 focus_known=true same_hwnd=false same_thread=false matches_target=false after_confirmation=true same_field_at_read=false"));
     assert!(lines.contains("arrival_hkl=0x00000001 same_window_during_wait=false guard_us=42"));
     assert!(!lines.contains("321") && !lines.contains("234"));
     Ok(())
+}
+
+#[test]
+fn only_the_next_typing_key_consumes_a_layout_sample() {
+    let ticket = AtomicU64::new(7);
+    for _ in 0..3 {
+        assert_eq!(take_typing_sample(&ticket, || false), None);
+    }
+    assert_eq!(take_typing_sample(&ticket, || true), Some(7));
+    assert_eq!(take_typing_sample(&ticket, || true), None);
 }

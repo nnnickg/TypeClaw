@@ -102,7 +102,7 @@ impl Fixture {
     }
 }
 
-fn auto_keys(keys: &str) -> Option<(&str, &str)> {
+pub(super) fn auto_keys(keys: &str) -> Option<(&str, &str)> {
     let (prefix, suffix) = keys.split_once('+')?;
     (!prefix.is_empty()
         && !suffix.is_empty()

@@ -139,6 +139,28 @@ pub fn post(request: &Request, old: &str, new: &str, trailing: usize) -> Permit 
     dispatch(request, |marker| build(old, new, trailing, marker))
 }
 
+// Real scan codes exercise the target's keyboard layout. The scratch
+// hook still marks these injected and never treats them as user input.
+#[cfg(test)]
+pub fn scratch_letters(request: &Request, letters: &str) -> Permit {
+    if letters.is_empty() || letters.len() > 18 || !letters.bytes().all(|c| c.is_ascii_lowercase())
+    {
+        return Err(Reason::NoRange);
+    }
+    dispatch(request, |marker| {
+        let mut batch = Vec::new();
+        for ch in letters.chars() {
+            let scan = typeclaw_core::PhysicalKey::from_char(ch)
+                .and_then(crate::layouts::scratch_scan)
+                .ok_or(Reason::NoRange)?;
+            for flags in [KEYEVENTF_SCANCODE, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP] {
+                batch.push(event(marker, VIRTUAL_KEY(0), scan, flags));
+            }
+        }
+        Ok(batch)
+    })
+}
+
 #[cfg(test)]
 pub fn scratch_continue(request: &Request) -> Permit {
     dispatch(request, |marker| {

@@ -61,6 +61,15 @@ does not provide rollback. Check text, formatting, caret and Undo manually.
 For the ignored Chromium test also set `TYPECLAW_SCRATCH_CHROME=1` and leave
 the keyboard and mouse idle. A skipped range write fails this experiment.
 
+With both opt-ins set, `TYPECLAW_SCRATCH_LAYOUT=1` adds two third-word
+tests. Set `TYPECLAW_TEST_AUTO` to the same dummy prefix and suffix used
+by the physical test. The scratch editor uses the configured language pack
+and installed layouts. It receives generated scan codes while the test
+calls the correction worker directly, including the manual arm and release
+actions. It checks the editor thread layout, the rendered continuation and
+the caret, then requests the initial layout while the fixture retains focus.
+These checks do not verify physical Alt recognition or the taskbar.
+
 ## Reading a stage report
 
 `check-editors.cmd` opts into a fresh `TYPECLAW_STAGE_LOG` file per run.
@@ -83,7 +92,7 @@ contents, window handles and timestamps.
 | RangeSimpleChild / RangeClient / RangeFocus | No independent accessible object for this editor. Parent edits are prohibited. |
 | RangeBridge / RangeBridgeIdentity | The focused MSAA object could not be mapped back to the same UIA field. The two interface flags describe only the candidate object. |
 | RangeText / RangeEditable / RangeIdentity | Missing IA2 reading or editing interface, or the interfaces have different COM identities. No write. |
-| BatchPrepare / BatchDispatch / BatchReadback | Experimental keyboard fallback. Recheck the range, submit one input batch and verify text, context and caret. Never retry a write. |
+| BatchPrepare / BatchDispatch / BatchReadback / BatchCaret | Experimental keyboard fallback. Recheck the range, submit one input batch and verify text, context and caret. Never retry a write. |
 | RangeCommit / RangeWrite / RangeReadback | Cross-check the provider offsets and UIA caret, replace one interval, then verify the result and surrounding text |
 | ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
 | ValueIdentity | A post-write HWND change requires the same root, process, thread, nested windows, UIA element and owner, then a fresh field safety check. Unknown identity stops recovery. |
@@ -100,8 +109,9 @@ sample (`Snapshot`), and a conversion without a unique mapping (`Ambiguous`).
 
 `edit=verified` records successful text and caret verification independently
 of the layout. Compare `requested`, `observed` and `confirmed` on that line
-with `next_hkl` on the matching `NextPhysical` line. This one-shot sample
-includes modifiers. For keyboard batches the watch starts at admission,
+with `next_hkl` on the matching `NextTyping` line. This one-shot sample
+uses the first mapped typing key without a shortcut modifier. A standalone
+modifier or space cannot consume it. A new switch supersedes an unused sample. For keyboard batches the watch starts at admission,
 before UIA readback. `arrival_hkl` is the focused thread layout at hook entry.
 `next_hkl` is the layout after input coordination and before passing the key on.
 `guard_us` measures time around coordination in microseconds. A key arriving

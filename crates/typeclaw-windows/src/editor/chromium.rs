@@ -40,6 +40,8 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
     for (label, value, offset) in [
+        ("manual-layout", "", 0),
+        ("auto-layout", "", 0),
         ("sequence", "before port", 11),
         ("textarea", "before port", 11),
         ("extra", "before port after", 10),
@@ -51,7 +53,18 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let path = root.join(format!("{label}.html"));
-        if label == "sequence" {
+        if label.ends_with("-layout") {
+            if !crate::batch::enabled() || env::var("TYPECLAW_SCRATCH_LAYOUT").as_deref() != Ok("1")
+            {
+                continue;
+            }
+            fs::write(
+                &path,
+                r#"<!doctype html><title>TypeClaw scratch</title>
+            <div id="box" role="textbox" contenteditable="true" aria-label="TypeClaw scratch"><b>one </b>two&nbsp;</div>
+            <script>box.focus(); getSelection().collapse(box.lastChild,4);</script>"#,
+            )?;
+        } else if label == "sequence" {
             fs::write(
                 &path,
                 r#"<!doctype html><title>TypeClaw scratch</title>
@@ -147,6 +160,9 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     Err("expected elevated browser to be rejected before editing".into())
                 }
+            }
+            (Some(hwnd), Some(false)) if label.ends_with("-layout") => {
+                layout_case(&ui, hwnd, label == "auto-layout")
             }
             (Some(hwnd), Some(false)) => run_case(
                 &ui,
@@ -300,4 +316,173 @@ fn run_case(
         }
     }
     Ok(())
+}
+
+// Test the real host transaction and the editor's rendered next character.
+// Direct actions exercise the worker, not recognition of a physical Alt tap.
+fn layout_case(ui: &IUIAutomation, hwnd: HWND, automatic: bool) -> Result<(), String> {
+    use typeclaw_core::{PhysicalKey, sources::Stroke};
+    use typeclaw_host_config::HostEnvironment;
+    let mut env = HostEnvironment::from_process();
+    env.home = env::var_os("USERPROFILE").map(Into::into).or(env.home);
+    let config =
+        ResolvedHostConfig::load_with_environment(None, &env).map_err(|e| e.to_string())?;
+    let bundle = std::sync::Arc::try_unwrap(config.load_language_bundle()?)
+        .map_err(|_| "shared fixture pack")?;
+    let mut engine = Engine::new(config.engine, bundle).map_err(|e| e.to_string())?;
+    let mut layouts = Layouts::default();
+    layouts.refresh(engine.bundle());
+    let mut session = Session::default();
+    let request = Request::fixture(hwnd);
+    let original = request.hkl;
+    let english = layouts
+        .sources
+        .installed
+        .iter()
+        .filter(|s| s.layout == Layout::English)
+        .min_by_key(|s| s.id != original as u64)
+        .ok_or("English layout missing")?
+        .id as usize;
+    let keys = env::var("TYPECLAW_TEST_AUTO").unwrap_or_default();
+    let (prefix, suffix) = if automatic {
+        super::physical::auto_keys(&keys).ok_or("missing automatic fixture")?
+    } else {
+        ("port", "")
+    };
+    let stroke = |ch| {
+        PhysicalKey::from_char(ch)
+            .map(|key| Stroke {
+                key,
+                shift: false,
+                caps: false,
+            })
+            .ok_or("invalid fixture")
+    };
+    let mut fields = field::Contexts::default();
+    let initial = Field::discover(
+        ui,
+        hwnd,
+        &request,
+        &config,
+        &mut fields,
+        &mut Progress::default(),
+    )
+    .map_err(|e| format!("fixture discovery {e:?}"))?;
+    let validate = || {
+        let req = Request::fixture(hwnd);
+        if req.generation != request.generation || req.boundary != request.boundary {
+            return Err("scratch session interrupted".into());
+        }
+        initial
+            .validate(&req)
+            .map_err(|e| format!("fixture identity {e:?}"))?;
+        if !unsafe { initial.element.CurrentName() }.is_ok_and(|name| name == "TypeClaw scratch") {
+            return Err("scratch focus changed".to_string());
+        }
+        Ok(req)
+    };
+    let select_source = |id: usize| -> Result<(), String> {
+        if validate()?.hkl != id {
+            unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_INPUTLANGCHANGEREQUEST,
+                    WPARAM(0),
+                    LPARAM(id as isize),
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            let at = Instant::now();
+            while Request::fixture(hwnd).hkl != id {
+                if crate::host::focus() != Some(hwnd) || at.elapsed() > Duration::from_millis(250) {
+                    return Err("scratch layout unavailable".into());
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        Ok(())
+    };
+    let result = (|| -> Result<(), String> {
+        select_source(english)?;
+        let mut corrected = false;
+        let mut letters = String::new();
+        for action in prefix
+            .chars()
+            .map(|ch| stroke(ch).map(Action::Letter))
+            .chain(
+                [Ok(Action::Arm), Ok(Action::Manual)]
+                    .into_iter()
+                    .take(if automatic { 0 } else { 2 }),
+            )
+        {
+            let mut req = validate()?;
+            req.action = action?;
+            if let Action::Letter(_) = req.action {
+                let ch = &prefix[letters.len()..letters.len() + 1];
+                drop(
+                    crate::batch::scratch_letters(&req, ch)
+                        .map_err(|e| format!("scratch typing {e:?}"))?,
+                );
+                letters.push_str(ch);
+            }
+            corrected = session
+                .handle(&req, ui, &config, &mut layouts, &mut engine, |delay| {
+                    std::thread::sleep(
+                        Duration::from_millis(delay.into()).saturating_sub(req.created.elapsed()),
+                    );
+                    req.current().map(|_| ())
+                })
+                .map_err(|e| format!("worker {:?} {e:?}", session.trace.stage))?;
+            if corrected {
+                if !automatic && req.action != Action::Manual {
+                    return Err("automatic correction preempted the manual fixture".into());
+                }
+                break;
+            }
+        }
+        if !corrected || !session.trace.replaced || session.trace.stage != Stage::Confirmed {
+            return Err("no verified correction".into());
+        }
+        let next = validate()?;
+        let source = layouts
+            .sources
+            .installed
+            .iter()
+            .find(|s| s.id == next.hkl as u64 && s.layout == Layout::Secondary)
+            .ok_or("unexpected actual source")?;
+        let rest = format!("{}{suffix}p", &prefix[letters.len()..]);
+        drop(
+            crate::batch::scratch_letters(&next, &rest)
+                .map_err(|e| format!("continuation {e:?}"))?,
+        );
+        letters.push_str(&rest);
+        let rendered = letters
+            .chars()
+            .map(|ch| source.output(stroke(ch)?).ok_or("unsupported fixture key"))
+            .collect::<Result<String, _>>()?;
+        let matches = |s: &typeclaw_core::edit::Snapshot| {
+            ["one two ", "one two\u{a0}"].iter().any(|head| {
+                *s == typeclaw_core::edit::Snapshot::new(format!("{head}{rendered}"), "")
+            })
+        };
+        crate::readback::wait(
+            Reason::EditFailed(0),
+            || {
+                initial.validate(&next)?;
+                match range::Position::capture(&initial, 33) {
+                    Ok(pos) if matches(&pos.snapshot) => Ok(Some(())),
+                    Ok(_) | Err(Reason::NoRange) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            },
+            std::thread::sleep,
+        )
+        .map_err(|e| format!("rendered continuation {e:?}"))?;
+        println!(
+            "layout fixture automatic={automatic} editor_source=true rendered_continuation=true"
+        );
+        Ok(())
+    })();
+    let restored = select_source(original);
+    result.and(restored)
 }

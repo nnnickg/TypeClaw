@@ -13,6 +13,15 @@ const SCANS: [u32; WIDTH] = [
     2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0x35, 0x56,
 ];
 
+#[cfg(test)]
+pub fn scratch_scan(key: typeclaw_core::PhysicalKey) -> Option<u16> {
+    SCANS
+        .iter()
+        .copied()
+        .find(|&scan| physical(scan) == Some(key))
+        .map(|scan| scan as u16)
+}
+
 pub fn physical(scan: u32) -> Option<PhysicalKey> {
     PhysicalKey::from_index(SCANS.iter().position(|&s| s == scan)? as u8)
 }

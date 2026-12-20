@@ -239,6 +239,7 @@ impl Edit<'_> {
             Ok(_) | Err(Reason::SelectedRange | Reason::NoRange) => Ok(None),
             Err(reason) => Err(reason),
         })?;
+        trace.stage = Stage::BatchCaret;
         self.current()?;
         after.check_caret(self.field)?;
         self.request.current()?;

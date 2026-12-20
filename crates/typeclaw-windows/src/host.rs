@@ -349,8 +349,15 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     if injected && key.dwExtraInfo == MENU_MASK {
         return false;
     }
+    let extended = key.flags.contains(LLKHF_EXTENDED);
     let sample = if down && !injected {
-        crate::stages::take_watch().map(|ticket| (ticket, crate::stages::Focus::current()))
+        crate::stages::take_watch(|| {
+            !extended
+                && key.vkCode != u32::from(VK_SPACE.0)
+                && layouts::physical(key.scanCode).is_some()
+                && !shortcut()
+        })
+        .map(|ticket| (ticket, crate::stages::Focus::current()))
     } else {
         None
     };
@@ -371,9 +378,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             });
         }
     };
-    let extended = key.flags.contains(LLKHF_EXTENDED);
     if !injected && !extended && [VK_LMENU, VK_MENU].contains(&VIRTUAL_KEY(key.vkCode as u16)) {
-        report();
         let hwnd = if held(&[
             VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RMENU, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
         ]) {
