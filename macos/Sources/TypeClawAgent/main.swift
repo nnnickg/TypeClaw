@@ -27,9 +27,6 @@ private let inputMonitoringProbeSeconds: TimeInterval = 30.0
 private let tapTimeoutWindowSeconds: TimeInterval = 10.0
 private let tapTimeoutBackoffSeconds: TimeInterval = 5.0
 private let accessibilityRefreshDebounceSeconds: TimeInterval = 0.075
-private let accessibilitySlowRefreshThresholdMs = 20.0
-private let accessibilitySlowRefreshLimit = 3
-private let accessibilityBackoffSeconds: TimeInterval = 60.0
 private let accessibilityContextMaxDepth = 6
 private let syntheticEventMarker: Int64 = 0x5459464c4f57
 
@@ -102,12 +99,12 @@ private let eventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
     return Unmanaged.passUnretained(event)
 }
 
-private let accessibilityObserverCallback: AXObserverCallback = { _, _, notification, userInfo in
+private let accessibilityObserverCallback: AXObserverCallback = { observer, _, notification, userInfo in
     guard let userInfo else {
         return
     }
     let agent = Unmanaged<TypeClawAgent>.fromOpaque(userInfo).takeUnretainedValue()
-    agent.handleAccessibilityNotification(notification as String)
+    agent.handleAccessibilityNotification(observer, notification as String)
 }
 
 private let inputSourceChangedCallback: CFNotificationCallback = { _, observer, name, _, _ in
@@ -128,7 +125,6 @@ private final class TypeClawAgent: NSObject {
     private let engine: TypeClawEngine
     private let sourceSwitcher: InputSourceSwitcher
     private let textReplacer = TypeClawTextReplacer()
-    private let hostRefreshQueue = DispatchQueue(label: "io.github.nnnickg.typeclaw.host-refresh", qos: .utility)
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var hostPolicyLogKey = ""
@@ -137,11 +133,7 @@ private final class TypeClawAgent: NSObject {
     private var observesFieldChanges = false
     private var accessibilityObserver: AXObserver?
     private var accessibilityObservedApplication: AXUIElement?
-    private var accessibilityRefreshWorkItem: DispatchWorkItem?
-    private var accessibilityGeneration = 0
-    private var accessibilitySlowRefreshCount = 0
-    private var accessibilityDegradedPID: pid_t = 0
-    private var accessibilityDegradedUntil: TimeInterval = 0
+    private let accessibilityRefresh = AccessibilityRefresh()
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
     private var pendingOptionManualSwitch = false
@@ -324,11 +316,15 @@ private final class TypeClawAgent: NSObject {
     }
 
     @objc private func frontmostApplicationChanged(_ notification: Notification) {
+        activate(NSWorkspace.shared.frontmostApplication
+            ?? notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+    }
+
+    private func activate(_ app: NSRunningApplication?) {
         resetPendingManualSwitch()
         resetCachedHostState()
         engine.resetToken()
-        currentFrontmostApplication = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            ?? NSWorkspace.shared.frontmostApplication
+        currentFrontmostApplication = app
         let baseContext = installBaseHostContext(reason: "appChanged")
         configureAccessibilityObserver(
             for: currentFrontmostApplication,
@@ -339,7 +335,8 @@ private final class TypeClawAgent: NSObject {
         logger.debug("frontmost application changed")
     }
 
-    fileprivate func handleAccessibilityNotification(_ notificationName: String) {
+    fileprivate func handleAccessibilityNotification(_ observer: AXObserver, _ notificationName: String) {
+        guard let current = accessibilityObserver, observer === current else { return }
         invalidateHostContext(reason: notificationName)
         requestAccessibilityRefresh(reason: notificationName, force: false)
     }
@@ -692,16 +689,19 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func focusedEditor() -> AXUIElement? {
-        guard let pid = currentReplacementFocus?.pid,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        guard let pid = currentReplacementFocus?.pid else { return nil }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            DispatchQueue.main.async { [weak self] in self?.reconcileApplication() }
+            return nil
+        }
         return EditorCaret.focused(pid: pid)
     }
 
     @discardableResult
-    private func syncLayoutWithCurrentInputSource() -> Bool {
+    private func syncLayoutWithCurrentInputSource(verifyField: Bool = false) -> Bool {
         // AX focus notifications invalidate this binding. Live field and range
         // validation still gates every selection, write and source change.
-        if inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged { return true }
+        if !verifyField, inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged { return true }
         let element = focusedEditor()
         if inputSourceStateReady, let element, sourceSwitcher.unchanged(element) { return true }
         engineSwitchAwaitingSelection = false
@@ -846,7 +846,18 @@ private final class TypeClawAgent: NSObject {
                 requestAccessibilityRefresh(reason: "\(reason).secureInputCleared", force: true)
                 return .unknown
             }
-            return installBaseHostContext(reason: "\(reason).secureInputCleared").snapshot
+            let base = installBaseHostContext(reason: "\(reason).secureInputCleared")
+            // An app activated in secure input may never have had an observer.
+            let generation = accessibilityRefresh.generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.accessibilityRefresh.generation,
+                      self.accessibilityObserver == nil,
+                      let app = self.currentFrontmostApplication, app.processIdentifier == base.pid
+                else { return }
+                self.configureAccessibilityObserver(for: app, basePolicy: base.policy, reason: "secureInputCleared")
+                self.requestAccessibilityRefresh(reason: "secureInputCleared", force: true)
+            }
+            return base.snapshot
         }
 
         return cachedHostContext()
@@ -865,69 +876,30 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func requestAccessibilityRefresh(reason: String, force: Bool) {
-        guard let app = currentFrontmostApplication,
-              accessibilityObserver != nil,
-              shouldUseAccessibility(for: app)
-        else {
-            return
-        }
-
-        accessibilityRefreshWorkItem?.cancel()
-        let generation = accessibilityGeneration
+        guard let app = currentFrontmostApplication, accessibilityObserver != nil else { return }
         let hostConfig = hostConfig
         let delay = force ? 0 : accessibilityRefreshDebounceSeconds
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else {
-                return
+        accessibilityRefresh.request(after: delay) { [weak self] () -> ResolvedHostContext? in
+            guard let self else { return nil }
+            let secureInput = measured("secureInput", thresholdMs: slowCallThresholdMs) {
+                IsSecureEventInputEnabled()
             }
-
-            self.hostRefreshQueue.async { [weak self] in
-                guard let self else {
-                    return
-                }
-
-                let started = ProcessInfo.processInfo.systemUptime
-                let secureInput = measured("secureInput", thresholdMs: slowCallThresholdMs) {
-                    IsSecureEventInputEnabled()
-                }
-                let accessibility = measured(
-                    "accessibilitySnapshot.refresh",
-                    thresholdMs: slowHostThresholdMs
-                ) {
-                    self.accessibilitySnapshot(for: app)
-                }
-                let snapshotMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
-                let resolved = self.resolveHostContext(
-                    app: app,
-                    hostConfig: hostConfig,
-                    secureInput: secureInput,
-                    accessibility: accessibility,
-                    metricPrefix: "hostSurfaceFacts"
-                )
-
-                DispatchQueue.main.async { [weak self] in
-                    guard let self,
-                          generation == self.accessibilityGeneration,
-                          app.processIdentifier == self.currentFrontmostApplication?.processIdentifier
-                    else {
-                        return
-                    }
-
-                    let degraded = self.recordAccessibilityRefresh(
-                        durationMs: snapshotMs,
-                        resolved: resolved,
-                        app: app
-                    )
-                    guard !degraded else {
-                        return
-                    }
-                    self.installHostContext(resolved, reason: reason)
-                }
+            let accessibility = measured("accessibilitySnapshot.refresh", thresholdMs: slowHostThresholdMs) {
+                self.accessibilitySnapshot(for: app)
             }
+            return self.resolveHostContext(
+                app: app,
+                hostConfig: hostConfig,
+                secureInput: secureInput,
+                accessibility: accessibility,
+                metricPrefix: "hostSurfaceFacts"
+            )
+        } apply: { [weak self] resolved in
+            guard let self, let resolved,
+                  app.processIdentifier == self.currentFrontmostApplication?.processIdentifier
+            else { return }
+            self.installHostContext(resolved, reason: reason)
         }
-
-        accessibilityRefreshWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func resolveHostContext(
@@ -1005,12 +977,7 @@ private final class TypeClawAgent: NSObject {
     ) {
         teardownAccessibilityObserver()
 
-        guard let app,
-              shouldRefineWithAccessibility(basePolicy),
-              shouldUseAccessibility(for: app)
-        else {
-            return
-        }
+        guard let app, shouldRefineWithAccessibility(basePolicy) else { return }
         guard AXIsProcessTrusted() else {
             if !accessibilityTrustLogged {
                 logger.debug("accessibility not trusted; embedded terminal detection unavailable")
@@ -1076,9 +1043,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func teardownAccessibilityObserver() {
-        accessibilityRefreshWorkItem?.cancel()
-        accessibilityRefreshWorkItem = nil
-        accessibilityGeneration += 1
+        accessibilityRefresh.invalidate()
         if let observer = accessibilityObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
@@ -1089,61 +1054,6 @@ private final class TypeClawAgent: NSObject {
 
     private func shouldRefineWithAccessibility(_ policy: TypeClawHostInputPolicy) -> Bool {
         !(policy.automaticProcessingDisabled && policy.manualSwitchDisabled)
-    }
-
-    private func shouldUseAccessibility(for app: NSRunningApplication) -> Bool {
-        let now = ProcessInfo.processInfo.systemUptime
-        return accessibilityDegradedPID != app.processIdentifier || now >= accessibilityDegradedUntil
-    }
-
-    private func recordAccessibilityRefresh(
-        durationMs: Double,
-        resolved: ResolvedHostContext,
-        app: NSRunningApplication
-    ) -> Bool {
-        if durationMs >= accessibilitySlowRefreshThresholdMs && !resolved.policy.terminalSurface {
-            accessibilitySlowRefreshCount += 1
-        } else {
-            accessibilitySlowRefreshCount = 0
-        }
-
-        guard accessibilitySlowRefreshCount >= accessibilitySlowRefreshLimit else {
-            return false
-        }
-
-        accessibilitySlowRefreshCount = 0
-        accessibilityDegradedPID = app.processIdentifier
-        accessibilityDegradedUntil = ProcessInfo.processInfo.systemUptime + accessibilityBackoffSeconds
-        logger.notice(
-            "AX degraded pid=\(app.processIdentifier, privacy: .public) backoffSeconds=\(accessibilityBackoffSeconds, privacy: .public)"
-        )
-
-        teardownAccessibilityObserver()
-        let recoveryGeneration = accessibilityGeneration
-        let baseContext = installBaseHostContext(reason: "axDegraded")
-        guard shouldRefineWithAccessibility(baseContext.policy) else {
-            return true
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + accessibilityBackoffSeconds) { [weak self, weak app] in
-            guard let self,
-                  let app,
-                  recoveryGeneration == self.accessibilityGeneration,
-                  app.processIdentifier == self.currentFrontmostApplication?.processIdentifier,
-                  self.shouldUseAccessibility(for: app)
-            else {
-                return
-            }
-
-            let baseContext = self.installBaseHostContext(reason: "axBackoffExpired")
-            self.configureAccessibilityObserver(
-                for: app,
-                basePolicy: baseContext.policy,
-                reason: "axBackoffExpired"
-            )
-            self.requestAccessibilityRefresh(reason: "axBackoffExpired", force: true)
-        }
-        return true
     }
 
     private func installHostContext(_ resolved: ResolvedHostContext, reason: String) {
@@ -1170,8 +1080,10 @@ private final class TypeClawAgent: NSObject {
 
         cachedHostContextSnapshot = resolved.snapshot
         currentReplacementFocus = ReplacementFocus(resolved)
-        if !inputSourceStateReady, !resolved.snapshot.automaticProcessingDisabled {
-            syncLayoutWithCurrentInputSource()
+        if !resolved.snapshot.automaticProcessingDisabled {
+            // Enabling accessibility can replace the initially bound element
+            // before focus notifications have been registered.
+            syncLayoutWithCurrentInputSource(verifyField: true)
         }
     }
 
@@ -1221,12 +1133,28 @@ private final class TypeClawAgent: NSObject {
                 inputMonitoringRevocationNotified = false
                 reenableEventTap(reason: "inputMonitoringRestored")
                 logger.notice("input monitoring access restored")
+            } else if let eventTap, tapReenableWorkItem == nil, !CGEvent.tapIsEnabled(tap: eventTap) {
+                reenableEventTap(reason: "monitoringProbe")
             }
+            reconcileApplication()
         case kIOHIDAccessTypeDenied, kIOHIDAccessTypeUnknown:
             handleInputMonitoringAccessRevoked()
         default:
             logger.error("input monitoring access status unknown during runtime probe")
             handleInputMonitoringAccessRevoked()
+        }
+    }
+
+    // Repair a missed activation off the event tap. Never revive a cancelled edit.
+    private func reconcileApplication() {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        if AccessibilityRefresh.needsActivation(
+            frontmost: app.processIdentifier,
+            observed: currentFrontmostApplication?.processIdentifier,
+            hasContext: currentReplacementFocus != nil,
+            refreshing: accessibilityRefresh.isPending
+        ) {
+            activate(app)
         }
     }
 
@@ -1436,7 +1364,6 @@ private final class TypeClawAgent: NSObject {
         inputSourceStateReady = false
         cancelPendingReplacement(reason: "hostStateReset")
         cancelPendingInputSourceSelection(reason: "hostStateReset")
-        accessibilitySlowRefreshCount = 0
         teardownAccessibilityObserver()
     }
 

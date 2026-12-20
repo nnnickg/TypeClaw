@@ -36,7 +36,7 @@ jobs:
         run: cargo build --release --locked -p typeclaw-windows
 
       - name: Package Windows comparison
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/windows-typing-regression'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/cross-platform-typing'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,7 +58,7 @@ jobs:
             Set-Content -Encoding ascii "$out/SHA256SUMS"
 
       - name: Upload portable Windows comparison
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/windows-typing-regression'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/cross-platform-typing'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TypeClaw-Windows11-x64-${{ github.sha }}
@@ -67,7 +67,7 @@ jobs:
           retention-days: 14
 
       - name: Check isolated Chromium UIA provider
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/windows-typing-regression'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/fix/cross-platform-typing'
         timeout-minutes: 2
         run: cargo test --locked -p typeclaw-windows chromium_provider -- --ignored --nocapture
 
