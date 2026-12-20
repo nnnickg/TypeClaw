@@ -29,32 +29,32 @@ public struct EditorCaret {
     }
 
     public static func focusResult(pid: pid_t) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+        let result = readFocus(pid: pid)
+        if case .success(let element) = result, let error = FocusLookup.securityFailure(element) {
+            return .failure(error)
+        }
+        return result
+    }
+
+    private static func readFocus(pid: pid_t, system: Bool = false) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
         guard pid > 0 else { return .failure(.invalidPID) }
         guard AXIsProcessTrusted() else { return .failure(.untrusted) }
         guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
+        if system { return FocusLookup.read(AXUIElementCreateSystemWide()) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.02)
-        let primary = FocusLookup.read(app)
-        if case .success(let element) = primary, let error = FocusLookup.securityFailure(element) {
-            return .failure(error)
-        }
-        return primary
+        return FocusLookup.read(app)
     }
 
-    /// Keep the app-scoped lookup for ordinary fields. The explicit foreground
-    /// and policy checks are supplied by the host for the cross-process query.
     public static func focusResult(
         pid: pid_t, recovering: Bool = false, foreground: () -> Bool, policyMatches: (AXUIElement) -> Bool,
         report: (pid_t?, LayoutTrace.FocusFailure?) -> Void
     ) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
-        let primary = focusResult(pid: pid)
+        // Recovery checks security as part of full editor validation.
+        let primary = recovering ? readFocus(pid: pid) : focusResult(pid: pid)
         return FocusLookup.resolve(
             app: primary, pid: pid, recovering: recovering,
-            system: {
-                guard AXIsProcessTrusted() else { return .failure(.untrusted) }
-                guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
-                return FocusLookup.read(AXUIElementCreateSystemWide())
-            },
+            rereadApp: { readFocus(pid: pid) }, system: { readFocus(pid: pid, system: true) },
             owner: FocusLookup.owner, same: { CFEqual($0, $1) },
             foreground: foreground,
             validate: { element in

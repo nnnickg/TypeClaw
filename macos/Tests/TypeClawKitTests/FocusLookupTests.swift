@@ -8,7 +8,8 @@ final class FocusLookupTests: XCTestCase {
     private let missing = Reading.failure(.lookup(AXError.noValue.rawValue))
 
     private func resolve(
-        _ primary: Reading, recovering: Bool = false, system: [Reading] = [], owner: pid_t? = 42,
+        _ primary: Reading, recovering: Bool = false, reread: Reading? = nil,
+        system: [Reading] = [], owner: pid_t? = 42,
         foreground: [Bool] = [true, true], invalid: Failure? = nil
     ) -> Reading {
         var reads = system.makeIterator()
@@ -16,6 +17,11 @@ final class FocusLookupTests: XCTestCase {
         var comparisons = 0
         let result = FocusLookup.resolve(
             app: primary, pid: 42, recovering: recovering,
+            rereadApp: {
+                XCTAssertTrue(recovering)
+                XCTAssertNotEqual(primary, missing)
+                return reread ?? primary
+            },
             system: {
                 guard let read = reads.next() else {
                     XCTFail("Unexpected system focus lookup")
@@ -44,14 +50,21 @@ final class FocusLookupTests: XCTestCase {
         XCTAssertEqual(resolve(.success(7), recovering: true), .success(7))
     }
 
-    func testEnhancedAccessibilityRequiresReadbackAndNeverTogglesAnActiveFlag() {
+    func testRecoveredPrimaryCannotChangeDuringValidationOrFallThroughToSystem() {
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: .success(8)), .failure(.focusChanged))
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: missing), missing)
+        XCTAssertEqual(resolve(.success(7), recovering: true, foreground: [true, false]), .failure(.frontmostChanged))
+        XCTAssertEqual(resolve(missing, recovering: true, system: [.success(7), .success(7)]), .success(7))
+    }
+
+    func testAccessibilityFlagRequiresReadbackAndNeverTogglesAnActiveFlag() {
         for (initial, writable, later, expectedWrites, ready) in [
             (nil, true, true, 0, false), (true, true, false, 0, true),
             (false, false, true, 0, false), (false, true, false, 1, false),
             (false, true, true, 1, true)
         ] as [(Bool?, Bool, Bool, Int, Bool)] {
             var writes = 0
-            let result = AccessibilityActivation.requestEnhanced(
+            let result = AccessibilityActivation.requestFlag(
                 read: { writes == 0 ? initial : later }, writable: { writable }, enable: { writes += 1 })
             XCTAssertEqual(result, ready)
             XCTAssertEqual(writes, expectedWrites)

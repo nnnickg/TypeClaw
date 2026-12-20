@@ -2,35 +2,33 @@ import ApplicationServices
 import Carbon
 import Foundation
 
-/// A system-wide result is usable only while two independent reads name
+/// Recovered focus is usable only while two independent reads name
 /// the same focused editor. No window, ancestor or remembered field is a substitute.
 enum FocusLookup {
     typealias Failure = LayoutTrace.FocusFailure
 
     static func resolve<Element>(
         app: Result<Element, Failure>, pid: pid_t, recovering: Bool = false,
-        system: () -> Result<Element, Failure>,
+        rereadApp: () -> Result<Element, Failure>, system: () -> Result<Element, Failure>,
         owner: (Element) -> pid_t?, same: (Element, Element) -> Bool,
         foreground: () -> Bool, validate: (Element) -> Failure?,
         report: (pid_t?, Failure?) -> Void
     ) -> Result<Element, Failure> {
-        if recovering, case .success(let field) = app {
-            guard foreground() else { return .failure(.frontmostChanged) }
-            guard owner(field) == pid else { return .failure(.wrongOwner) }
-            if let failure = validate(field) { return .failure(failure) }
-            return app
+        let useSystem: Bool
+        switch app {
+        case .success where recovering: useSystem = false
+        case .failure(.lookup(AXError.noValue.rawValue)): useSystem = true
+        default: return app
         }
-        guard case .failure(.lookup(let status)) = app,
-              status == AXError.noValue.rawValue else { return app }
         var candidatePID: pid_t?
         func reject(_ failure: Failure) -> Result<Element, Failure> {
-            report(candidatePID, failure)
+            if useSystem { report(candidatePID, failure) }
             return .failure(failure)
         }
 
         guard foreground() else { return reject(.frontmostChanged) }
         let candidate: Element
-        switch system() {
+        switch useSystem ? system() : app {
         case .failure(let error): return reject(error)
         case .success(let element): candidate = element
         }
@@ -38,13 +36,13 @@ enum FocusLookup {
         guard candidatePID == pid else { return reject(.wrongOwner) }
         if let failure = validate(candidate) { return reject(failure) }
 
-        switch system() {
+        switch useSystem ? system() : rereadApp() {
         case .failure(let error): return reject(error)
         case .success(let current):
             guard same(candidate, current), owner(current) == pid else { return reject(.focusChanged) }
         }
         guard foreground() else { return reject(.frontmostChanged) }
-        report(candidatePID, nil)
+        if useSystem { report(candidatePID, nil) }
         return .success(candidate)
     }
 

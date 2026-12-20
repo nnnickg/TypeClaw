@@ -141,7 +141,8 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityObserver: AXObserver?
     private var accessibilityObservedApplication: AXUIElement?
     private let accessibilityRefresh = AccessibilityRefresh()
-    private var awaitingWebTree = false
+    private let accessibilityActivation = AccessibilityActivation()
+    private var requiresVerifiedFocus = false
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
     private var pendingOptionManualSwitch = false
@@ -716,8 +717,8 @@ private final class TypeClawAgent: NSObject {
             DispatchQueue.main.async { [weak self] in self?.reconcileApplication() }
             return .failure(.frontmostChanged)
         }
-        return EditorCaret.focusResult(
-            pid: pid, recovering: awaitingWebTree,
+        let result = EditorCaret.focusResult(
+            pid: pid, recovering: requiresVerifiedFocus,
             foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
             policyMatches: { [self] candidate in
                 guard let policyElement else { return false }
@@ -727,6 +728,12 @@ private final class TypeClawAgent: NSObject {
                 layoutTrace?.compareSystem(owner: owner, failure: failure)
             }
         )
+        // A tree that appears later can replace its focused element silently.
+        // Keep validating it through the write, even after a successful bind.
+        if case .failure(.lookup(AXError.noValue.rawValue)) = result {
+            requiresVerifiedFocus = true
+        }
+        return result
     }
 
     @discardableResult
@@ -1040,6 +1047,15 @@ private final class TypeClawAgent: NSObject {
             return
         }
 
+        // Publishing a focused element and supporting notifications are
+        // independent capabilities. Do not gate discovery on the observer.
+        accessibilityActivation.start(pid: app.processIdentifier, bundleURL: app.bundleURL,
+                                      active: { app.isActive }) { [weak self] in
+            guard let self, self.currentFrontmostApplication?.processIdentifier == app.processIdentifier,
+                  !IsSecureEventInputEnabled() else { return }
+            self.requestAccessibilityRefresh(reason: "editorReady", force: true, allowUnobserved: true)
+        }
+
         var observer: AXObserver?
         let observerStatus = AXObserverCreate(
             app.processIdentifier,
@@ -1057,16 +1073,6 @@ private final class TypeClawAgent: NSObject {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
-        // Electron can hide its web editor tree until an accessibility client
-        // requests it. Only opt in on hosts that advertise this capability.
-        let manual = "AXManualAccessibility" as CFString
-        var enabled: CFTypeRef?
-        var writable: DarwinBoolean = false
-        if AXUIElementCopyAttributeValue(appElement, manual, &enabled) == .success,
-           enabled as? Bool == false,
-           AXUIElementIsAttributeSettable(appElement, manual, &writable) == .success, writable.boolValue {
-            _ = AXUIElementSetAttributeValue(appElement, manual, kCFBooleanTrue)
-        }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         var registeredNotification = false
         for notification in [
@@ -1091,22 +1097,6 @@ private final class TypeClawAgent: NSObject {
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         accessibilityObserver = observer
         accessibilityObservedApplication = appElement
-        // During activation the previous process may still own system focus,
-        // or the new process may be too busy to answer its first AX request.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak observer] in
-            guard let self, let observer, self.accessibilityObserver === observer,
-                  self.policyElement == nil, app.isActive, !IsSecureEventInputEnabled(),
-                  AccessibilityActivation.prepare(appElement, bundleURL: app.bundleURL)
-            else { return }
-            self.awaitingWebTree = true
-            // Chromium debounces enhanced accessibility for two seconds. A focus
-            // notification may arrive sooner, or the tree may appear silently.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { [weak self, weak observer] in
-                guard let self, let observer, self.accessibilityObserver === observer,
-                      self.awaitingWebTree, app.isActive, !IsSecureEventInputEnabled() else { return }
-                self.requestAccessibilityRefresh(reason: "webTree", force: true)
-            }
-        }
         logger.debug(
             "AX observer attached reason=\(reason, privacy: .public) pid=\(app.processIdentifier, privacy: .public)"
         )
@@ -1118,7 +1108,7 @@ private final class TypeClawAgent: NSObject {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         observesFieldChanges = false
-        awaitingWebTree = false
+        accessibilityActivation.cancel()
         accessibilityObserver = nil
         accessibilityObservedApplication = nil
     }
@@ -1155,7 +1145,9 @@ private final class TypeClawAgent: NSObject {
         if !resolved.snapshot.automaticProcessingDisabled {
             // Enabling accessibility can replace the initially bound element
             // before focus notifications have been registered.
-            if syncLayoutWithCurrentInputSource(verifyField: true), policyElement != nil { awaitingWebTree = false }
+            if syncLayoutWithCurrentInputSource(verifyField: true), policyElement != nil {
+                accessibilityActivation.cancel()
+            }
         }
     }
 
@@ -1433,6 +1425,7 @@ private final class TypeClawAgent: NSObject {
 
     private func resetCachedHostState() {
         layoutTrace?.reset()
+        requiresVerifiedFocus = false
         previousKeyTime = 0
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown

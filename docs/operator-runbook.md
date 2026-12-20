@@ -43,11 +43,13 @@ current request. A second `lookup_failed` includes the system AX status.
 A verified lookup permits input-source binding. It does not prove a write
 or a source change. Verify the next character in the same field.
 
-If both lookups report `-25212` during activation, a Chromium host may
-still be hiding its editor tree. For hosts advertising `ChromiumBaseVersion`
-and a writable `AXEnhancedUserInterface`, TypeClaw requests accessibility
-and checks the flag again. Allow about three seconds on first activation.
-The flag alone never authorizes an edit. The focused editor must pass the
+TypeClaw checks for a writable `AXManualAccessibility` on activation, even
+when the app cannot send focus notifications. If both focus APIs still
+report `-25212`, only hosts advertising `ChromiumBaseVersion` qualify for
+`AXEnhancedUserInterface`. Both flags require readback. TypeClaw checks
+for delayed focus in the background for about four seconds and cancels
+pending checks when you switch apps. Fresh input can still discover a
+field later. A recovered field must pass two focus reads and the normal
 field policy and range checks. Input during initialization is never replayed.
 
 ## Config
