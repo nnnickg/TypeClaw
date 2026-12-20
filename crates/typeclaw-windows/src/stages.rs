@@ -101,6 +101,13 @@ impl Focus {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Arrival {
+    pub at: Instant,
+    pub focus: Focus,
+    pub wait_us: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Switch {
     pub ticket: u64,
     pub original: Focus,
@@ -241,7 +248,7 @@ impl Attempts {
         file: &mut impl Write,
         ticket: u64,
         next: Focus,
-        at: Instant,
+        arrival: Arrival,
         same_field: impl FnOnce(u64) -> Option<bool>,
     ) -> io::Result<()> {
         let Some((attempt, field, switch)) = self.pending.filter(|(_, _, s)| s.ticket == ticket)
@@ -257,14 +264,19 @@ impl Attempts {
         };
         writeln!(
             file,
-            "attempt={attempt} field={field} stage=NextPhysical next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{}",
+            "attempt={attempt} field={field} stage=NextPhysical next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{} arrival_hkl=0x{:08X} same_window_during_wait={} guard_us={}",
             next.hkl,
             next.hwnd != 0,
             next.hwnd == original.hwnd,
             next.thread == original.thread,
             next.hkl == switch.target,
-            switch.confirmed.is_some_and(|time| at >= time),
-            next.foreground_details()
+            switch.confirmed.is_some_and(|time| arrival.at >= time),
+            next.foreground_details(),
+            arrival.focus.hkl,
+            next.hwnd != 0
+                && next.hwnd == arrival.focus.hwnd
+                && next.thread == arrival.focus.thread,
+            arrival.wait_us
         )
     }
 
@@ -546,7 +558,12 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
         Ok(true),
         crate::selection::Collision::None,
     )?;
-    log.next_key(&mut out, 6, before, now, |_| None)?;
+    let arrival = Arrival {
+        at: now,
+        focus: before,
+        wait_us: 42,
+    };
+    log.next_key(&mut out, 6, before, arrival, |_| None)?;
     log.next_key(
         &mut out,
         7,
@@ -556,10 +573,10 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
             hkl: 3,
             foreground: Some((234, 3)),
         },
-        now,
+        arrival,
         |id| Some(id != 5),
     )?;
-    log.next_key(&mut out, 7, target, now, |_| None)?;
+    log.next_key(&mut out, 7, target, arrival, |_| None)?;
     let lines = String::from_utf8_lossy(&out);
     assert_eq!(lines.lines().count(), 2);
     assert!(lines.contains("edit=verified requested=0x00000002 observed=0x00000002"));
@@ -570,6 +587,7 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
     );
     assert!(lines.contains("foreground_hkl=0x00000003 foreground_same_thread=true"));
     assert!(lines.contains("attempt=1 field=5 stage=NextPhysical next_hkl=0x00000003 focus_known=true same_hwnd=false same_thread=false matches_target=false after_confirmation=true same_field_at_read=false"));
+    assert!(lines.contains("arrival_hkl=0x00000001 same_window_during_wait=false guard_us=42"));
     assert!(!lines.contains("321") && !lines.contains("234"));
     Ok(())
 }

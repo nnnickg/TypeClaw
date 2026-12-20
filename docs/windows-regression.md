@@ -101,8 +101,13 @@ sample (`Snapshot`), and a conversion without a unique mapping (`Ambiguous`).
 `edit=verified` records successful text and caret verification independently
 of the layout. Compare `requested`, `observed` and `confirmed` on that line
 with `next_hkl` on the matching `NextPhysical` line. This one-shot sample
-uses the focused window's thread at the next physical key-down, including
-modifiers. `after_confirmation=false` means the key arrived before the worker
+includes modifiers. For keyboard batches the watch starts at admission,
+before UIA readback. `arrival_hkl` is the focused thread layout at hook entry.
+`next_hkl` is the layout after input coordination and before passing the key on.
+`guard_us` measures time around coordination in microseconds. A key arriving
+during a committed batch can wait up to the 150 ms readback budget. Ordinary
+typing and native controls do not use this longer collision deadline.
+`same_window_during_wait` compares both the focus window and thread. `after_confirmation=false` means the key arrived before the worker
 confirmed a switch or the switch never confirmed. Compare `same_hwnd` and
 `same_thread` as well. A browser can share these across fields.
 `foreground_hkl` samples the foreground window thread on both lines.

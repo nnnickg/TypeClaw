@@ -39,7 +39,9 @@ fn authorize(request: &Request) -> Permit {
     {
         return Err(Reason::StaleRequest);
     }
-    gate.commit()?;
+    gate.commit_batch()?;
+    // Capture a physical continuation even during the first UIA readback.
+    crate::stages::watch(request.generation);
     Ok(gate)
 }
 
@@ -134,8 +136,25 @@ fn prefix() -> usize {
 }
 
 pub fn post(request: &Request, old: &str, new: &str, trailing: usize) -> Permit {
+    dispatch(request, |marker| build(old, new, trailing, marker))
+}
+
+#[cfg(test)]
+pub fn scratch_continue(request: &Request) -> Permit {
+    dispatch(request, |marker| {
+        let mut batch = Vec::new();
+        for unit in " port".encode_utf16() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                batch.push(event(marker, VIRTUAL_KEY(0), unit, flags));
+            }
+        }
+        Ok(batch)
+    })
+}
+
+fn dispatch(request: &Request, make: impl FnOnce(usize) -> Result<Vec<INPUT>, Reason>) -> Permit {
     let marker = (prefix() << 16) | (NEXT.fetch_add(1, Ordering::Relaxed) & 0xffff);
-    let batch = build(old, new, trailing, marker)?;
+    let batch = make(marker)?;
     let (done, rx) = mpsc::sync_channel(1);
     {
         let mut slot = PENDING.lock().map_err(|_| Reason::StaleRequest)?;

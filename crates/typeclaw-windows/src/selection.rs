@@ -11,6 +11,7 @@ const SELECTING: u8 = 2;
 const CANCELLED: u8 = 3;
 const WRITING: u8 = 4;
 const SETTING_VALUE: u8 = 5;
+const BATCH: u8 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -57,7 +58,7 @@ impl Coordination {
     }
 
     pub fn committed(&self) -> bool {
-        matches!(self.0.load(SeqCst), WRITING | SETTING_VALUE)
+        matches!(self.0.load(SeqCst), WRITING | SETTING_VALUE | BATCH)
     }
 
     pub fn cancelled(&self) -> bool {
@@ -93,6 +94,14 @@ impl Coordination {
             };
             let (collision, timeout, limit) = match state {
                 CANCELLED => (Collision::Cancelled, Collision::SelectionTimeout, 32),
+                // The entire batch is already queued. Let the worker verify
+                // delivery and confirm the source before admitting a key.
+                // This is a ceiling on collisions, never a fixed delay.
+                BATCH => (
+                    Collision::InFlight,
+                    Collision::WriteTimeout,
+                    u64::from(typeclaw_core::edit::READBACK_TIMEOUT_MS),
+                ),
                 SETTING_VALUE => (Collision::InFlight, Collision::ValueTimeout, 150),
                 _ => (Collision::InFlight, Collision::WriteTimeout, 32),
             };
@@ -128,9 +137,17 @@ impl Selection<'_> {
     }
 
     pub fn commit(&self) -> Result<(), Reason> {
+        self.admit(WRITING)
+    }
+
+    pub fn commit_batch(&self) -> Result<(), Reason> {
+        self.admit(BATCH)
+    }
+
+    fn admit(&self, state: u8) -> Result<(), Reason> {
         self.0
             .0
-            .compare_exchange(SELECTING, WRITING, SeqCst, SeqCst)
+            .compare_exchange(SELECTING, state, SeqCst, SeqCst)
             .map(|_| ())
             .map_err(|_| Reason::StaleRequest)
     }
@@ -269,5 +286,44 @@ fn dispatched_value_is_never_replayed_after_a_provider_error() -> Result<(), Rea
         Err(Reason::StaleRequest)
     );
     assert_eq!(writes, 1);
+    Ok(())
+}
+
+#[test]
+fn committed_batch_holds_the_next_key_until_layout_confirmation() -> Result<(), Reason> {
+    let gate = Coordination::new();
+    let batch = gate.begin()?;
+    batch.commit_batch()?;
+    assert!(gate.committed());
+    std::thread::scope(|s| {
+        let key = s.spawn(|| {
+            // Simulate a provider still acknowledging a visible edit after
+            // the old native selection deadline. No physical input here.
+            gate.colliding(Instant::now() - Duration::from_millis(40))
+                .is_some()
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while gate.collision() == Collision::None && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        drop(batch);
+        assert!(key.join().is_ok_and(|held| held));
+        assert_eq!(gate.collision(), Collision::InFlight);
+    });
+    Ok(())
+}
+
+#[test]
+fn stalled_batch_still_releases_physical_input_at_the_deadline() -> Result<(), Reason> {
+    let gate = Coordination::new();
+    let batch = gate.begin()?;
+    batch.commit_batch()?;
+    assert!(
+        gate.colliding(Instant::now() - Duration::from_millis(151))
+            .is_none()
+    );
+    assert_eq!(gate.collision(), Collision::WriteTimeout);
+    drop(batch);
+    assert!(gate.incoming().is_some());
     Ok(())
 }

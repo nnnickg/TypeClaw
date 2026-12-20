@@ -40,14 +40,32 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
     for (label, value, offset) in [
+        ("sequence", "before port", 11),
         ("textarea", "before port", 11),
         ("extra", "before port after", 10),
         ("rich", "before port after", 10),
         ("end", "port", 4),
         ("middle", "port", 3),
     ] {
+        if label == "sequence" && !crate::batch::enabled() {
+            continue;
+        }
         let path = root.join(format!("{label}.html"));
-        if label == "rich" {
+        if label == "sequence" {
+            fs::write(
+                &path,
+                r#"<!doctype html><title>TypeClaw scratch</title>
+            <div id="box" role="textbox" contenteditable="true" aria-label="TypeClaw scratch"><b>before </b>port</div>
+            <script>
+            box.addEventListener('input', () => {
+                if (box.querySelector('b')?.textContent !== 'before ') {
+                    box.setAttribute('aria-label', 'formatting lost');
+                }
+            });
+            box.focus(); getSelection().collapse(box.lastChild,4);
+            </script>"#,
+            )?;
+        } else if label == "rich" {
             fs::write(
                 &path,
                 r#"<!doctype html><title>TypeClaw scratch</title>
@@ -141,6 +159,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                     11 - offset
                 },
                 value != "port",
+                label == "sequence",
             ),
             (None, _) => Err("no verified scratch browser focus".into()),
             (_, None) => Err("could not verify scratch browser elevation".into()),
@@ -168,15 +187,26 @@ fn run_case(
     layouts: &Layouts,
     trailing: usize,
     extra: bool,
+    sequence: bool,
 ) -> Result<(), String> {
     let mut fields = field::Contexts::default();
     // Repeated interior toggles exercise asynchronous caret restoration.
-    for (expected, replacement) in [("port", "зщке"), ("зщке", "port")]
-        .into_iter()
-        .cycle()
-        .take(if trailing == 1 && !extra { 30 } else { 3 })
-    {
+    let mut prefix = String::from("before ");
+    let turns = if sequence {
+        12
+    } else if trailing == 1 && !extra {
+        30
+    } else {
+        3
+    };
+    for turn in 0..turns {
         let mut request = Request::fixture(hwnd);
+        let toggle = if sequence { turn % 3 } else { turn };
+        let (expected, replacement) = if toggle % 2 == 0 {
+            ("port", "зщке")
+        } else {
+            ("зщке", "port")
+        };
         let mut trace = Progress::default();
         let result = (|| {
             let mut field = Field::discover(ui, hwnd, &request, config, &mut fields, &mut trace)?;
@@ -222,7 +252,7 @@ fn run_case(
                 }
                 .map_err(|_| Reason::NoRange)?;
                 let suffix = if trailing == 0 { "" } else { " after" };
-                if doc != format!("before {replacement}{suffix}").as_str()
+                if doc != format!("{prefix}{replacement}{suffix}").as_str()
                     || !unsafe { edit.field.element.CurrentName() }
                         .is_ok_and(|name| name == "TypeClaw scratch")
                 {
@@ -237,12 +267,32 @@ fn run_case(
             if extra && !after.snapshot.confirms_restored(&word, replacement) {
                 return Err(Reason::EditFailed(0));
             }
+            if sequence && turn % 3 == 2 {
+                // Append a complete burst immediately after verified delivery.
+                // No real keystrokes or OS layout changes in this fixture.
+                drop(_guard);
+                edit.current()?;
+                after.check_caret(edit.field)?;
+                let _continuation = crate::batch::scratch_continue(edit.request)?;
+                prefix.push_str(replacement);
+                prefix.push(' ');
+                let expected = typeclaw_core::edit::Snapshot::new(format!("{prefix}port"), "");
+                crate::readback::wait(
+                    Reason::EditFailed(0),
+                    || match edit.capture() {
+                        Ok(pos) if pos.snapshot == expected => Ok(Some(())),
+                        Ok(_) | Err(Reason::NoRange) => Ok(None),
+                        Err(reason) => Err(reason),
+                    },
+                    std::thread::sleep,
+                )?;
+            }
             hwnd = edit.field.hwnd;
             fields.confirmed_window(trace.field, hwnd);
             Ok(true)
         })();
         println!(
-            "stage={:?} bridge={:?} (text, editable)={:?}",
+            "turn={turn} stage={:?} bridge={:?} (text, editable)={:?}",
             trace.stage, trace.bridge, trace.ia2
         );
         if !result.map_err(|err| format!("{:?} {:?} {:?}", trace.stage, err, trace.value))? {

@@ -30,7 +30,7 @@ enum Work {
     Sample {
         ticket: u64,
         focus: crate::stages::Focus,
-        at: Instant,
+        arrival: crate::stages::Arrival,
     },
 }
 
@@ -349,8 +349,31 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     if injected && key.dwExtraInfo == MENU_MASK {
         return false;
     }
+    let sample = if down && !injected {
+        crate::stages::take_watch().map(|ticket| (ticket, crate::stages::Focus::current()))
+    } else {
+        None
+    };
+    let sampled_at = sample.map(|_| Instant::now());
+    let report = || {
+        if let Some((ticket, focus)) = sample
+            && let Some(tx) = WORK.get()
+        {
+            let arrival = crate::stages::Arrival {
+                focus,
+                at: started,
+                wait_us: sampled_at.map_or(0, |time| time.elapsed().as_micros() as u64),
+            };
+            let _ = tx.try_send(Work::Sample {
+                ticket,
+                focus: crate::stages::Focus::current(),
+                arrival,
+            });
+        }
+    };
     let extended = key.flags.contains(LLKHF_EXTENDED);
     if !injected && !extended && [VK_LMENU, VK_MENU].contains(&VIRTUAL_KEY(key.vkCode as u16)) {
+        report();
         let hwnd = if held(&[
             VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RMENU, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
         ]) {
@@ -389,6 +412,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         }
     } else {
         let _input = down.then(|| crate::selection::EDIT.incoming());
+        report();
         ALT.with_borrow_mut(AltTap::cancel);
         if down
             && !injected
@@ -415,17 +439,6 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let started = Instant::now();
         let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if down
-            && !key.flags.contains(LLKHF_INJECTED)
-            && let Some(ticket) = crate::stages::take_watch()
-            && let Some(tx) = WORK.get()
-        {
-            let _ = tx.try_send(Work::Sample {
-                ticket,
-                focus: crate::stages::Focus::current(),
-                at: started,
-            });
-        }
         let handled = handle_key(key, down, started);
         if let Some(t) = METRICS.get() {
             t.hook.elapsed(started);
@@ -496,10 +509,14 @@ fn worker(
     while let Some(work) = next.take().or_else(|| rx.recv().ok()) {
         let request = match work {
             Work::Edit(request) => request,
-            Work::Sample { ticket, focus, at } => {
+            Work::Sample {
+                ticket,
+                focus,
+                arrival,
+            } => {
                 if let Some(file) = log.as_mut()
                     && attempts
-                        .next_key(file, ticket, focus, at, |field| {
+                        .next_key(file, ticket, focus, arrival, |field| {
                             session.same_field(&ui, field)
                         })
                         .is_err()

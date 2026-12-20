@@ -328,6 +328,7 @@ impl Session {
             let edited = plan.delete != 0;
             trace.stage = Stage::Revalidate;
             let _selection = edit.apply(&before, &word, plan, trace)?;
+            let batch = trace.stage == Stage::BatchReadback;
             trace.replaced = edited;
             trace.stage = Stage::BeforeLayout;
             edit.current()?;
@@ -347,7 +348,11 @@ impl Session {
                 observed: None,
                 confirmed: None,
             });
-            crate::stages::watch(request.generation);
+            // Batch admission armed this before the edit became visible.
+            // Re-arming here could report the second key as the first.
+            if !batch {
+                crate::stages::watch(request.generation);
+            }
             // The OS may change HKL before the worker sees confirmation.
             // Only the menu hint spans that gap. Edit authorization never does.
             request.remember(request.hkl, Some(target));
