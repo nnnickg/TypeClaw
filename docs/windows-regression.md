@@ -65,8 +65,10 @@ contents, window handles and timestamps.
 | --- | --- |
 | InputMethod / FieldSafety | Layout-level IMM guard or focused-field safety and composition check |
 | ProcessPolicy / OwnerPolicy / Ancestor… / LogRole / TerminalClass | An exclusion or protection check. Only the type of signal is reported. |
-| WindowAnchor / TextPattern / SelectionSupport / Caret / Range | Could not verify the focused editor, its selection or the target word |
+| WindowAnchor / SelectionSupport / Caret / Range | Could not verify the focused editor, its selection or the target word |
 | SourcePair / Plan / ManualMatch | Source resolution, spelling decision or mismatch between the two manual snapshots |
+| TextControl | No base text pattern and no verified Edit or Document role for further discovery |
+| TextPattern | No usable text range provider on the focused element |
 | RangeSimpleChild / RangeClient / RangeFocus | No independent accessible object for this editor. Parent edits are prohibited. |
 | RangeBridge / RangeBridgeIdentity | The focused MSAA object could not be mapped back to the same UIA field. The two interface flags describe only the candidate object. |
 | RangeText / RangeEditable / RangeIdentity | Missing IA2 reading or editing interface, or the interfaces have different COM identities. No write. |
@@ -91,6 +93,9 @@ uses the focused window's thread at the next physical key-down, including
 modifiers. `after_confirmation=false` means the key arrived before the worker
 confirmed a switch or the switch never confirmed. Compare `same_hwnd` and
 `same_thread` as well. A browser can share these across fields.
+`foreground_hkl` samples the foreground window thread on both lines.
+`foreground_same_thread` compares it with the focused editor thread.
+Only the focused editor layout determines confirmation.
 `same_field_at_read` compares UIA elements on the worker after the hook.
 It does not establish field identity at the instant the key arrived. The taskbar
 indicator and actual rendered character must be checked visually. For that

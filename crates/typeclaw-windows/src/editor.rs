@@ -337,6 +337,7 @@ impl Session {
                 hwnd: hwnd.0 as usize,
                 thread: edit.field.thread,
                 hkl: request.hkl,
+                foreground: None,
             };
             trace.stage = Stage::LayoutRequest;
             trace.switch = Some(Switch {
@@ -374,7 +375,7 @@ impl Session {
                     edit.field.validate_focused_element()?;
                     let checked = Focus::current();
                     switch.observed = Some(checked);
-                    if checked != observed {
+                    if !checked.same_editor_layout(observed) {
                         return Err(Reason::FocusChanged);
                     }
                 }

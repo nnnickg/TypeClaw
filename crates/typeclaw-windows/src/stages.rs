@@ -10,7 +10,8 @@ use std::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use typeclaw_core::typing::{Action, PlanError};
 use windows::Win32::UI::{
-    Input::KeyboardAndMouse::GetKeyboardLayout, WindowsAndMessaging::GetWindowThreadProcessId,
+    Input::KeyboardAndMouse::GetKeyboardLayout,
+    WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -35,9 +36,48 @@ pub struct Focus {
     pub hwnd: usize,
     pub thread: u32,
     pub hkl: usize,
+    pub foreground: Option<(u32, usize)>,
 }
 
 impl Focus {
+    pub fn same_editor_layout(self, other: Self) -> bool {
+        (self.hwnd, self.thread, self.hkl) == (other.hwnd, other.thread, other.hkl)
+    }
+
+    fn foreground_details(self) -> String {
+        self.foreground.map_or_else(
+            || " foreground_hkl=unknown".into(),
+            |(id, hkl)| {
+                format!(
+                    " foreground_hkl=0x{hkl:08X} foreground_same_thread={}",
+                    id == self.thread
+                )
+            },
+        )
+    }
+
+    fn sample_foreground(thread: u32, hkl: usize) -> Option<(u32, usize)> {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        unsafe {
+            let window = GetForegroundWindow();
+            if window.is_invalid() {
+                return None;
+            }
+            let id = GetWindowThreadProcessId(window, None);
+            if id == 0 {
+                return None;
+            }
+            let layout = if id == thread {
+                hkl
+            } else {
+                GetKeyboardLayout(id).0 as usize
+            };
+            (layout != 0 && GetForegroundWindow() == window).then_some((id, layout))
+        }
+    }
+
     pub fn current() -> Self {
         let Some(hwnd) = crate::host::focus() else {
             return Self::default();
@@ -47,6 +87,7 @@ impl Focus {
             return Self::default();
         }
         let hkl = unsafe { GetKeyboardLayout(thread).0 as usize };
+        let foreground = Self::sample_foreground(thread, hkl);
         if crate::host::focus() != Some(hwnd) {
             return Self::default();
         }
@@ -54,6 +95,7 @@ impl Focus {
             hwnd: hwnd.0 as usize,
             thread,
             hkl,
+            foreground,
         }
     }
 }
@@ -84,6 +126,7 @@ pub enum Stage {
     LogRole,
     TerminalClass,
     WindowAnchor,
+    TextControl,
     TextPattern,
     SelectionSupport,
     Writable,
@@ -211,13 +254,14 @@ impl Attempts {
         };
         writeln!(
             file,
-            "attempt={attempt} field={field} stage=NextPhysical next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}",
+            "attempt={attempt} field={field} stage=NextPhysical next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{}",
             next.hkl,
             next.hwnd != 0,
             next.hwnd == original.hwnd,
             next.thread == original.thread,
             next.hkl == switch.target,
-            switch.confirmed.is_some_and(|time| at >= time)
+            switch.confirmed.is_some_and(|time| at >= time),
+            next.foreground_details()
         )
     }
 
@@ -331,6 +375,7 @@ impl Attempts {
                     obs.hwnd == s.original.hwnd,
                     obs.thread == s.original.thread
                 ));
+                details.push_str(&obs.foreground_details());
                 if s.confirmed.is_some() {
                     details.push_str(&format!(" confirmed=0x{:08X}", obs.hkl));
                 }
@@ -469,8 +514,14 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
         hwnd: 321,
         thread: 123,
         hkl: 1,
+        foreground: Some((124, 1)),
     };
     let target = Focus { hkl: 2, ..before };
+    assert!(target.same_editor_layout(Focus {
+        foreground: None,
+        ..target
+    }));
+    assert!(!target.same_editor_layout(before));
     let mut log = Attempts::default();
     let mut out = Vec::new();
     log.write(
@@ -500,6 +551,7 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
             hwnd: 432,
             thread: 234,
             hkl: 3,
+            foreground: Some((234, 3)),
         },
         now,
         |id| Some(id != 5),
@@ -508,7 +560,12 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
     let lines = String::from_utf8_lossy(&out);
     assert_eq!(lines.lines().count(), 2);
     assert!(lines.contains("edit=verified requested=0x00000002 observed=0x00000002"));
-    assert!(lines.contains("confirmed=0x00000002"));
+    assert!(
+        lines.contains(
+            "foreground_hkl=0x00000001 foreground_same_thread=false confirmed=0x00000002"
+        )
+    );
+    assert!(lines.contains("foreground_hkl=0x00000003 foreground_same_thread=true"));
     assert!(lines.contains("attempt=1 field=5 stage=NextPhysical next_hkl=0x00000003 focus_known=true same_hwnd=false same_thread=false matches_target=false after_confirmation=true same_field_at_read=false"));
     assert!(!lines.contains("321") && !lines.contains("234"));
     Ok(())

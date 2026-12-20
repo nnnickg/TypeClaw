@@ -100,6 +100,12 @@ fn composing(element: &IUIAutomationElement) -> Option<bool> {
         }
         let edit: IUIAutomationTextEditPattern =
             element.GetCurrentPatternAs(UIA_TextEditPatternId).ok()?;
+        active_composition(&edit)
+    }
+}
+
+fn active_composition(edit: &IUIAutomationTextEditPattern) -> Option<bool> {
+    unsafe {
         // S_OK + null is a successful "no composition". The generated method
         // collapses that case and a failed RPC into the same Result variant.
         let mut raw = std::ptr::null_mut();
@@ -121,12 +127,15 @@ fn delayed_pattern(
     hwnd: HWND,
     element: &IUIAutomationElement,
     request: &Request,
+    trace: &mut Progress,
 ) -> Result<IUIAutomationTextPattern, Reason> {
     unsafe {
+        trace.stage = Stage::TextControl;
         let role = element.CurrentControlType().map_err(|_| Reason::NoRange)?;
         if ![UIA_EditControlTypeId, UIA_DocumentControlTypeId].contains(&role) {
             return Err(Reason::NoRange);
         }
+        trace.stage = Stage::TextPattern;
         // A newer letter in this field can supersede the write, but
         // discovery still needs to account for the start of the word.
         request.same_context()?;
@@ -144,17 +153,25 @@ fn delayed_pattern(
                     return Err(Reason::FocusChanged);
                 }
                 check_focus(&now)?;
-                let available = now
-                    .GetCurrentPropertyValue(UIA_IsTextPatternAvailablePropertyId)
-                    .ok()
-                    .and_then(boolean)
-                    .ok_or(Reason::NoRange)?;
-                if !available {
-                    return Ok(None);
+                // Both derived interfaces inherit TextPattern. Never infer write
+                // permission from range access or bypass composition checks.
+                if let Ok(base) = now.GetCurrentPatternAs(UIA_TextPatternId) {
+                    return Ok(Some(base));
                 }
-                now.GetCurrentPatternAs(UIA_TextPatternId)
-                    .map(Some)
-                    .map_err(|_| Reason::NoRange)
+                if let Ok(extended) =
+                    now.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+                {
+                    return Ok(Some(extended.into()));
+                }
+                if let Ok(edit) =
+                    now.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+                {
+                    if active_composition(&edit) != Some(false) {
+                        return Err(Reason::Composition);
+                    }
+                    return Ok(Some(edit.into()));
+                }
+                Ok(None)
             },
             std::thread::sleep,
         )
@@ -304,7 +321,7 @@ impl Field {
             let pattern: IUIAutomationTextPattern =
                 match element.GetCurrentPatternAs(UIA_TextPatternId) {
                     Ok(pattern) => pattern,
-                    Err(_) if !native => delayed_pattern(ui, hwnd, &element, request)?,
+                    Err(_) if !native => delayed_pattern(ui, hwnd, &element, request, trace)?,
                     Err(_) => return Err(Reason::NoRange),
                 };
             trace.stage = Stage::SelectionSupport;
