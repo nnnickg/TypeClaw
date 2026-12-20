@@ -67,14 +67,35 @@ contents, window handles and timestamps.
 | ProcessPolicy / OwnerPolicy / Ancestor… / LogRole / TerminalClass | An exclusion or protection check. Only the type of signal is reported. |
 | WindowAnchor / TextPattern / SelectionSupport / Caret / Range | Could not verify the focused editor, its selection or the target word |
 | SourcePair / Plan / ManualMatch | Source resolution, spelling decision or mismatch between the two manual snapshots |
-| RangeCapability | The focused element lacks a usable IAccessible2 text and range editing pair. No edit was sent. |
+| RangeSimpleChild / RangeClient / RangeFocus | No independent accessible object for this editor. Parent edits are prohibited. |
+| RangeBridge / RangeBridgeIdentity | The focused MSAA object could not be mapped back to the same UIA field. The two interface flags describe only the candidate object. |
+| RangeText / RangeEditable / RangeIdentity | Missing IA2 reading or editing interface, or the interfaces have different COM identities. No write. |
 | RangeCommit / RangeWrite / RangeReadback | Cross-check the provider offsets and UIA caret, replace one interval, then verify the result and surrounding text |
 | ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
 | ValueIdentity | A post-write HWND change requires the same root, process, thread, nested windows, UIA element and owner, then a fresh field safety check. Unknown identity stops recovery. |
+| ValueDocument / ValueFinal | Check the bounded document and caret, then recheck the exact value after any caret repair. |
 | ValueWrite / ValueReadback | One provider call failed or its result could not be confirmed |
 | ValuePartial / ValueUnexpected / ValueAppliedAfterError | Observed a prefix, different content, or the expected result despite a provider error. No retry. |
 | VerifyEdit / RestoreCaret / LayoutRequest / LayoutConfirm | Text, caret or actual layout verification |
 | SelectionTimeout / WriteTimeout / ValueTimeout | Input arrived during preparation, a committed edit or a pending value setter and exceeded its wait budget |
+
+A manual `Plan` failure distinguishes a missing token (`NoToken`), a different
+word (`TokenMismatch`), a different caret (`CaretMismatch`), an invalid field
+sample (`Snapshot`), and a conversion without a unique mapping (`Ambiguous`).
+`ManualMatch` fails earlier if the field or caret changed across the tap.
+
+`edit=verified` records successful text and caret verification independently
+of the layout. Compare `requested`, `observed` and `confirmed` on that line
+with `next_hkl` on the matching `NextPhysical` line. This one-shot sample
+uses the focused window's thread at the next physical key-down, including
+modifiers. `after_confirmation=false` means the key arrived before the worker
+confirmed a switch or the switch never confirmed. Compare `same_hwnd` and
+`same_thread` as well. A browser can share these across fields.
+`same_field_at_read` compares UIA elements on the worker after the hook.
+It does not establish field identity at the instant the key arrived. The taskbar
+indicator and actual rendered character must be checked visually. For that
+test type `port`, tap Left Alt, and immediately press physical P without a
+separator so the sample refers to P. An absent sample is unverified.
 
 An optional `class_rule` identifies a fixed terminal policy marker. For example,
 `class_rule=shell_container` means an ancestor of a focused editor matched

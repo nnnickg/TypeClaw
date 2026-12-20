@@ -215,8 +215,7 @@ impl Edit<'_> {
         replacement: &str,
         trace: &mut Progress,
     ) -> Result<Selection<'static>, Reason> {
-        trace.stage = Stage::RangeCapability;
-        let editor = ia2::Editor::focused(self.field).ok_or(Reason::RangeEditUnavailable)?;
+        let editor = ia2::Editor::focused(self.field, trace)?;
         trace.stage = Stage::RangeCommit;
         let span = editor.span(&before.snapshot, word, self.limit)?;
         let current = self.capture()?;
@@ -226,6 +225,10 @@ impl Edit<'_> {
         current.word_range(word, self.field)?;
         self.current()?;
         current.check_caret(self.field)?;
+        if editor.span(&current.snapshot, word, self.limit)? != span {
+            return Err(Reason::StaleRequest);
+        }
+        self.current()?;
         let root = unsafe { GetAncestor(self.field.hwnd, GA_ROOT) };
         let gate = EDIT.begin()?;
         self.request.current()?;
@@ -363,9 +366,9 @@ impl Edit<'_> {
             },
             std::thread::sleep,
         )?;
-        trace.stage = Stage::VerifyEdit;
+        trace.stage = Stage::ValueDocument;
         let state = self.wait(|| {
-            let capture = Position::capture(self.field, self.limit);
+            let capture = Position::capture_value(self.field, text.len() as i32);
             if let Some(obs) = &mut trace.value {
                 obs.collapsed = match &capture {
                     Ok(_) => Some(true),
@@ -399,7 +402,7 @@ impl Edit<'_> {
                 self.request.current().map(|_| ())
             })?;
             self.wait(|| {
-                let pos = Position::capture(self.field, self.limit)?;
+                let pos = Position::capture_value(self.field, text.len() as i32)?;
                 if pos.snapshot.whole_trailing(replacement) == Some(word.trailing) {
                     return Ok(Some(pos));
                 }
@@ -412,7 +415,8 @@ impl Edit<'_> {
             state
         };
         self.current()?;
-        if read()? != text {
+        trace.stage = Stage::ValueFinal;
+        if observe(self.field, trace)? != ValueMatch::New {
             return Err(Reason::EditFailed(0));
         }
         verified.check_caret(self.field)?;

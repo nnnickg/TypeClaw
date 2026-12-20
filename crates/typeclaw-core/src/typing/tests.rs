@@ -444,6 +444,64 @@ fn only_an_exact_unmodified_space_can_complete_a_queued_automatic_edit() {
 }
 
 #[test]
+fn manual_snapshot_recovers_a_lost_token_and_preserves_the_caret() {
+    for (left, right, trailing) in [("before port", "", 0), ("before por", "t after", 1)] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        typing.reset(&mut engine);
+        for (old, new, id) in [
+            ("port", "зщке", 2),
+            ("зщке", "port", 1),
+            ("port", "зщке", 2),
+        ] {
+            let split = old
+                .char_indices()
+                .nth(4 - trailing)
+                .map_or(old.len(), |(i, _)| i);
+            let sample = Snapshot::new(
+                format!("before {}", &old[..split]),
+                &format!("{}{}", &old[split..], &right[trailing..]),
+            );
+            if old == "port" {
+                assert_eq!(sample, Snapshot::new(left.into(), right));
+            }
+            typing.observe(&mut engine, Action::Arm);
+            typing.observe(&mut engine, Action::Manual);
+            let word = typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!((word.text, word.trailing), (old, trailing));
+            let edit = typing.submit().unwrap();
+            assert_eq!((edit.text.as_str(), edit.trailing), (new, trailing));
+            assert!(typing.confirm(&mut engine, id));
+        }
+    }
+}
+
+#[test]
+fn manual_recovery_rejects_conflicts_and_ambiguous_snapshots() {
+    use PhysicalKey::*;
+    for (typed, left, right, why) in [
+        (false, "before ", "port", PlanError::NoToken),
+        (false, "before p2rt", "", PlanError::Ambiguous),
+        (true, "before por", "t after", PlanError::CaretMismatch),
+        (true, "before sort", "", PlanError::TokenMismatch),
+        (true, "before ", "", PlanError::Snapshot),
+    ] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        if typed {
+            press(&mut typing, &mut engine, &[P, O, R, T]);
+        }
+        typing.observe(&mut engine, Action::Manual);
+        assert_eq!(
+            typing.prepare_detailed(&engine, &Snapshot::new(left.into(), right), false),
+            Err(why)
+        );
+    }
+}
+
+#[test]
 fn a_different_source_or_expired_request_never_confirms_a_switch() {
     for (id, elapsed) in [(1, 250), (3, 1), (0, 10)] {
         let (mut engine, pair) = fixture().unwrap();

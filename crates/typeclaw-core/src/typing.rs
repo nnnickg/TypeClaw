@@ -60,6 +60,16 @@ pub enum Check {
     Reject,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    Wait(u32),
+    NoToken,
+    Snapshot,
+    TokenMismatch,
+    CaretMismatch,
+    Ambiguous,
+}
+
 #[derive(Default)]
 enum Plan {
     #[default]
@@ -259,8 +269,21 @@ impl Typing {
         sample: &'a Snapshot,
         retry: bool,
     ) -> Result<Word<'a>, Check> {
+        self.prepare_detailed(engine, sample, retry)
+            .map_err(|reason| match reason {
+                PlanError::Wait(ms) => Check::Wait(ms),
+                _ => Check::Reject,
+            })
+    }
+
+    pub fn prepare_detailed<'a>(
+        &mut self,
+        engine: &Engine,
+        sample: &'a Snapshot,
+        retry: bool,
+    ) -> Result<Word<'a>, PlanError> {
         let limit = engine.config().max_token_len;
-        let plan = self.pending().ok_or(Check::Reject)?;
+        let plan = self.pending().ok_or(PlanError::NoToken)?;
         if !retry && self.trigger != Trigger::Manual && !engine.host_context().bypasses_engine() {
             let original = plan.inverse_text.as_str();
             let prior = match self.trigger {
@@ -277,32 +300,36 @@ impl Typing {
                     .word(limit)
                     .is_some_and(|w| w.trailing == 0 && w.text == prior)
             {
-                return Err(Check::Wait(5));
+                return Err(PlanError::Wait(5));
             }
         }
         if self.trigger == Trigger::AfterSpace {
-            let word = sample.through_space(limit).ok_or(Check::Reject)?;
-            let (offset, delimiter) = word.text.char_indices().next_back().ok_or(Check::Reject)?;
-            if !self.verify_word(engine, &word.text[..offset], 0, false) {
-                return Err(Check::Reject);
-            }
+            let word = sample.through_space(limit).ok_or(PlanError::Snapshot)?;
+            let (offset, delimiter) = word
+                .text
+                .char_indices()
+                .next_back()
+                .ok_or(PlanError::Snapshot)?;
+            self.check_word(engine, &word.text[..offset], 0, false, false)?;
             let Plan::Pending(plan) = &mut self.plan else {
-                return Err(Check::Reject);
+                return Err(PlanError::Snapshot);
             };
             plan.text.push(delimiter);
             plan.inverse_text.push(delimiter);
             plan.delete += 1;
             return Ok(word);
         }
-        let word = sample.word(limit).ok_or(Check::Reject)?;
-        self.verify_word(
-            engine,
-            word.text,
-            word.trailing,
-            self.trigger == Trigger::Manual,
-        )
-        .then_some(word)
-        .ok_or(Check::Reject)
+        let word = sample.word(limit).ok_or(PlanError::Snapshot)?;
+        // A failed automatic transaction may have discarded the physical token.
+        // Only a fresh manual snapshot can recover it. Never replace a conflicting
+        // token or infer a word at the beginning of the following token.
+        let manual = self.trigger == Trigger::Manual;
+        let recover = manual
+            && plan.delete == 0
+            && !self.disallow_empty
+            && word.trailing < word.text.encode_utf16().count();
+        self.check_word(engine, word.text, word.trailing, manual, recover)?;
+        Ok(word)
     }
 
     /// A suffix may be stale after deletion. Only a manual request may
@@ -314,36 +341,52 @@ impl Typing {
         trailing: usize,
         manual: bool,
     ) -> bool {
-        let Some(plan) = self.pending() else {
-            return false;
-        };
+        self.check_word(engine, text, trailing, manual, false)
+            .is_ok()
+    }
+
+    fn check_word(
+        &mut self,
+        engine: &Engine,
+        text: &str,
+        trailing: usize,
+        manual: bool,
+        recover: bool,
+    ) -> Result<(), PlanError> {
+        let plan = self.pending().ok_or(PlanError::NoToken)?;
         let units = text.encode_utf16().count();
         if engine.host_context().bypasses_engine()
             || units > engine.config().max_token_len
             || trailing > units
             || text.chars().any(char::is_whitespace)
         {
-            return false;
+            return Err(PlanError::Snapshot);
         }
         if text.is_empty() {
-            return manual && !self.disallow_empty && plan.delete == 0;
+            return (manual && !self.disallow_empty && plan.delete == 0)
+                .then_some(())
+                .ok_or(PlanError::Snapshot);
         }
         if plan.inverse_text == text && plan.trailing == trailing {
-            return units == plan.delete && plan.text.encode_utf16().count() == units;
+            return (units == plan.delete && plan.text.encode_utf16().count() == units)
+                .then_some(())
+                .ok_or(PlanError::Ambiguous);
         }
-        if !manual || !self.edited {
-            return false;
+        if !manual || !(self.edited || recover) {
+            return Err(if plan.delete == 0 {
+                PlanError::NoToken
+            } else if plan.inverse_text != text {
+                PlanError::TokenMismatch
+            } else {
+                PlanError::CaretMismatch
+            });
         }
-        let Some(pair) = self.pair() else {
-            return false;
-        };
-        let Some(converted) = text
+        let pair = self.pair().ok_or(PlanError::NoToken)?;
+        let converted = text
             .chars()
             .map(|ch| pair.convert_edited_char(ch))
             .collect::<Option<String>>()
-        else {
-            return false;
-        };
+            .ok_or(PlanError::Ambiguous)?;
         self.plan = Plan::Pending(Replacement {
             target: pair.target.layout,
             delete: units,
@@ -352,7 +395,7 @@ impl Typing {
             trailing,
         });
         self.trailing = trailing;
-        true
+        Ok(())
     }
 
     pub fn submit(&mut self) -> Option<&Replacement> {

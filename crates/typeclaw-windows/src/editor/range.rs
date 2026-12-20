@@ -182,7 +182,7 @@ pub(super) fn plain_word(
         let run = word.Clone().map_err(|_| Reason::NoRange)?;
         Ok(run.ExpandToEnclosingUnit(TextUnit_Format).is_ok()
             && compare(&run, START, word, START)? <= 0
-            && compare(&run, END, word, END)? >= 0)
+            && (compare(&run, END, word, END)? >= 0 || verify_ends(field, &run, word).is_ok()))
     }
 }
 
@@ -247,16 +247,12 @@ impl Position {
         Self::from_point(field, limit, selected(&field.pattern)?)
     }
 
-    fn from_point(
-        field: &Field,
-        limit: i32,
-        point: IUIAutomationTextRange,
-    ) -> Result<Self, Reason> {
+    fn validate_point(field: &Field, point: &IUIAutomationTextRange) -> Result<(), Reason> {
         unsafe {
-            if !collapsed(&point)? {
+            if !collapsed(point)? {
                 return Err(Reason::SelectedRange);
             }
-            field.writable(&point)?;
+            field.writable(point)?;
             if !field.native
                 && let Ok(pattern) = field
                     .element
@@ -266,10 +262,62 @@ impl Position {
                 let caret = pattern
                     .GetCaretRange(&mut active)
                     .map_err(|_| Reason::NoRange)?;
-                if !active.as_bool() || !same_range(&caret, &point) {
+                if !active.as_bool() || !same_range(&caret, point) {
                     return Err(Reason::NoRange);
                 }
             }
+        }
+        Ok(())
+    }
+
+    // Once a plain field has been proven to contain just one word, use
+    // document endpoints. A character move from a reset caret can reach
+    // the preceding or following accessible block.
+    pub fn capture_value(field: &Field, units: i32) -> Result<Self, Reason> {
+        let point = selected(&field.pattern)?;
+        Self::validate_point(field, &point)?;
+        unsafe {
+            let doc = field.pattern.DocumentRange().map_err(|_| Reason::NoRange)?;
+            field.writable(&doc)?;
+            let value = read(&doc, units)?;
+            let caret = if compare(&point, START, &doc, START)? == 0 {
+                0
+            } else if compare(&point, END, &doc, END)? >= 0 {
+                verify_ends(field, &point, &doc)?;
+                value.len()
+            } else {
+                let prefix = doc.Clone().map_err(|_| Reason::NoRange)?;
+                prefix
+                    .MoveEndpointByRange(END, &point, START)
+                    .map_err(|_| Reason::NoRange)?;
+                if compare(&prefix, START, &doc, START)? != 0
+                    || compare(&prefix, END, &point, START)? != 0
+                {
+                    return Err(Reason::NoRange);
+                }
+                let left = read(&prefix, units)?;
+                if !value.starts_with(&left) {
+                    return Err(Reason::NoRange);
+                }
+                left.len()
+            };
+            let pos = Self {
+                snapshot: Snapshot::new(value[..caret].into(), &value[caret..]),
+                native: None,
+                point,
+            };
+            pos.check_caret(field)?;
+            Ok(pos)
+        }
+    }
+
+    fn from_point(
+        field: &Field,
+        limit: i32,
+        point: IUIAutomationTextRange,
+    ) -> Result<Self, Reason> {
+        Self::validate_point(field, &point)?;
+        unsafe {
             let side = |endpoint, distance| {
                 let part = point.Clone().map_err(|_| Reason::NoRange)?;
                 let n = part

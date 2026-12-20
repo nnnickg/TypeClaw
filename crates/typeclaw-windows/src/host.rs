@@ -25,7 +25,16 @@ use windows::{
     core::{Interface, PCWSTR, w},
 };
 
-static WORK: OnceLock<SyncSender<Request>> = OnceLock::new();
+enum Work {
+    Edit(Request),
+    Sample {
+        ticket: u64,
+        focus: crate::stages::Focus,
+        at: Instant,
+    },
+}
+
+static WORK: OnceLock<SyncSender<Work>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 static MANUAL: AtomicU64 = AtomicU64::new(0);
@@ -151,8 +160,8 @@ impl Request {
     fn wait_for_input(
         &self,
         delay_ms: u32,
-        rx: &mpsc::Receiver<Request>,
-        next: &mut Option<Request>,
+        rx: &mpsc::Receiver<Work>,
+        next: &mut Option<Work>,
     ) -> Result<(), Reason> {
         // A new letter or Alt-down interrupts the delay. Keep it for the
         // next iteration so the worker observes every stroke in order.
@@ -191,13 +200,16 @@ fn alt_down_preempts_a_pending_burst_without_losing_the_request() -> Result<(), 
         alt_unverified: false,
     };
     let previous = request(Action::Backspace, 1);
-    tx.send(request(Action::Arm, 2)).map_err(|_| "queue")?;
+    tx.send(Work::Edit(request(Action::Arm, 2)))
+        .map_err(|_| "queue")?;
     let mut next = None;
     assert_eq!(
         previous.wait_for_input(500, &rx, &mut next),
         Err(Reason::StaleRequest)
     );
-    let next = next.ok_or("lost Alt-down")?;
+    let Some(Work::Edit(next)) = next else {
+        return Err("lost Alt-down");
+    };
     assert_eq!((next.action, next.generation), (Action::Arm, 2));
     Ok(())
 }
@@ -240,7 +252,7 @@ fn schedule(hwnd: HWND, action: Action, created: Instant, alt_unverified: bool) 
     }
     if let Some(sender) = WORK.get()
         && sender
-            .try_send(Request {
+            .try_send(Work::Edit(Request {
                 generation,
                 hkl: source(hwnd),
                 boundary: BOUNDARY.load(Ordering::Acquire),
@@ -248,7 +260,7 @@ fn schedule(hwnd: HWND, action: Action, created: Instant, alt_unverified: bool) 
                 action,
                 alt_unverified,
                 created,
-            })
+            }))
             .is_err()
     {
         MANUAL.store(0, Ordering::Release);
@@ -399,11 +411,19 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let started = Instant::now();
         let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        let handled = handle_key(
-            key,
-            matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
-            started,
-        );
+        let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if down
+            && !key.flags.contains(LLKHF_INJECTED)
+            && let Some(ticket) = crate::stages::take_watch()
+            && let Some(tx) = WORK.get()
+        {
+            let _ = tx.try_send(Work::Sample {
+                ticket,
+                focus: crate::stages::Focus::current(),
+                at: started,
+            });
+        }
+        let handled = handle_key(key, down, started);
         if let Some(t) = METRICS.get() {
             t.hook.elapsed(started);
         }
@@ -448,7 +468,7 @@ pub(crate) unsafe fn automation_client() -> windows::core::Result<IUIAutomation>
 
 fn worker(
     config: ResolvedHostConfig,
-    rx: mpsc::Receiver<Request>,
+    rx: mpsc::Receiver<Work>,
     mut log: Option<std::fs::File>,
     ready: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
@@ -470,7 +490,22 @@ fn worker(
     let mut session = editor::Session::default();
     let mut attempts = crate::stages::Attempts::default();
     let mut next = None;
-    while let Some(request) = next.take().or_else(|| rx.recv().ok()) {
+    while let Some(work) = next.take().or_else(|| rx.recv().ok()) {
+        let request = match work {
+            Work::Edit(request) => request,
+            Work::Sample { ticket, focus, at } => {
+                if let Some(file) = log.as_mut()
+                    && attempts
+                        .next_key(file, ticket, focus, at, |field| {
+                            session.same_field(&ui, field)
+                        })
+                        .is_err()
+                {
+                    log = None;
+                }
+                continue;
+            }
+        };
         crate::selection::EDIT.reset_collision();
         let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine, |delay| {
             request.wait_for_input(delay, &rx, &mut next)

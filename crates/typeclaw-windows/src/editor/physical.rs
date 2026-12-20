@@ -14,6 +14,7 @@ use typeclaw_core::{
 };
 use typeclaw_host_config::HostEnvironment;
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 
 fn scratch(label: &str) -> Option<HWND> {
     let hwnd = focus()?;

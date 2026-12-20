@@ -8,7 +8,7 @@ use crate::{
     diagnostics::Reason,
     host::Request,
     layouts::Layouts,
-    stages::{Progress, Route, Stage},
+    stages::{Focus, Progress, Route, Stage, Switch},
 };
 use field::Field;
 #[cfg(test)]
@@ -16,7 +16,7 @@ use field::executable;
 use std::path::Path;
 use typeclaw_core::{
     Engine, HostContext, ObservationAction,
-    typing::{Action, Check, Replacement, Typing},
+    typing::{Action, Check, PlanError, Replacement, Typing},
 };
 use typeclaw_host_config::{HostSurfaceFactsView, ResolvedHostConfig};
 use windows::{
@@ -26,7 +26,6 @@ use windows::{
         UI::{
             Accessibility::*,
             Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
-            Input::KeyboardAndMouse::GetKeyboardLayout,
             WindowsAndMessaging::*,
         },
     },
@@ -181,6 +180,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn same_field(&self, ui: &IUIAutomation, field: u64) -> Option<bool> {
+        self.fields.same_field(ui, field)
+    }
+
     pub fn reject(&mut self, action: Action, reason: Reason) {
         self.armed = None;
         // A transient read failure loses this gesture, not the verified
@@ -293,9 +296,12 @@ impl Session {
         trace.stage = Stage::Plan;
         let mut retried = false;
         let word = loop {
-            match self.typing.prepare(engine, &before.snapshot, retried) {
+            match self
+                .typing
+                .prepare_detailed(engine, &before.snapshot, retried)
+            {
                 Ok(word) => break word,
-                Err(Check::Wait(ms)) => {
+                Err(PlanError::Wait(ms)) => {
                     trace.stage = Stage::Word;
                     std::thread::sleep(std::time::Duration::from_millis(ms.into()));
                     let next = edit.capture()?;
@@ -307,7 +313,8 @@ impl Session {
                     trace.stage = Stage::Plan;
                     retried = true;
                 }
-                Err(Check::Reject) => {
+                Err(reason) => {
+                    trace.plan_error = Some(reason);
                     self.typing.reset(engine);
                     return Err(Reason::NoCorrectionPlan(request.hkl));
                 }
@@ -321,11 +328,25 @@ impl Session {
             let edited = plan.delete != 0;
             trace.stage = Stage::Revalidate;
             let _selection = edit.apply(&before, &word, plan, trace)?;
+            trace.replaced = edited;
             trace.stage = Stage::BeforeLayout;
             edit.current()?;
             let request = &*edit.request;
             let hwnd = edit.field.hwnd;
+            let original = Focus {
+                hwnd: hwnd.0 as usize,
+                thread: edit.field.thread,
+                hkl: request.hkl,
+            };
             trace.stage = Stage::LayoutRequest;
+            trace.switch = Some(Switch {
+                ticket: request.generation,
+                original,
+                target,
+                observed: None,
+                confirmed: None,
+            });
+            crate::stages::watch(request.generation);
             // The OS may change HKL before the worker sees confirmation.
             // Only the menu hint spans that gap. Edit authorization never does.
             request.remember(request.hkl, Some(target));
@@ -341,16 +362,31 @@ impl Session {
             trace.stage = Stage::LayoutConfirm;
             let sent = std::time::Instant::now();
             loop {
-                if crate::host::focus() != Some(hwnd) {
+                let observed = Focus::current();
+                let switch = trace.switch.as_mut().ok_or(Reason::FocusUnavailable)?;
+                switch.observed = Some(observed);
+                if observed.hwnd != original.hwnd || observed.thread != original.thread {
                     return Err(Reason::FocusChanged);
                 }
-                let actual = unsafe { GetKeyboardLayout(edit.field.thread).0 as usize };
+                let actual = observed.hkl;
+                if actual == target && !edit.field.native {
+                    // A browser can change fields without changing its HWND or HKL.
+                    edit.field.validate_focused_element()?;
+                    let checked = Focus::current();
+                    switch.observed = Some(checked);
+                    if checked != observed {
+                        return Err(Reason::FocusChanged);
+                    }
+                }
                 match self.typing.check_source(
                     engine,
                     actual as u64,
                     sent.elapsed().as_millis() as u64,
                 ) {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        switch.confirmed = Some(std::time::Instant::now());
+                        break;
+                    }
                     Err(Check::Wait(ms)) => {
                         std::thread::sleep(std::time::Duration::from_millis(ms.into()))
                     }

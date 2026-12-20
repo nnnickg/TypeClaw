@@ -97,27 +97,118 @@ impl Span {
     }
 }
 
+// IA2 providers may expose their interfaces through IServiceProvider
+// instead of direct QueryInterface on the MSAA proxy.
+fn service<T: Interface>(acc: &IAccessible) -> Option<T> {
+    const IA2: GUID = GUID::from_u128(0xe89f726e_c4f4_4c19_bb19_b647d7fa8478);
+    if let Ok(value) = acc.cast() {
+        return Some(value);
+    }
+    let provider: IServiceProvider = acc.cast().ok()?;
+    unsafe {
+        provider
+            .QueryService(&IAccessible::IID)
+            .or_else(|_| provider.QueryService(&IA2))
+            .ok()
+    }
+}
+
+// Native UIA providers may expose a Legacy pattern but no GetIAccessible.
+// Resolve the focused MSAA object independently and prove it round-trips
+// to this exact UIA element. Never authorize a window or simple child.
+fn focused_accessible(field: &Field, trace: &mut Progress) -> Option<IAccessible> {
+    use windows::Win32::System::Variant::{VT_DISPATCH, VT_I4};
+    unsafe {
+        trace.stage = Stage::RangeClient;
+        let mut raw = std::ptr::null_mut();
+        AccessibleObjectFromWindow(
+            field.hwnd,
+            OBJID_CLIENT.0 as u32,
+            &IAccessible::IID,
+            &mut raw,
+        )
+        .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let client = IAccessible::from_raw(raw);
+        trace.stage = Stage::RangeFocus;
+        let focus = client.accFocus().ok()?;
+        let data = &focus.Anonymous.Anonymous;
+        let acc: IAccessible = match data.vt {
+            VT_DISPATCH => data.Anonymous.pdispVal.as_ref()?.cast().ok()?,
+            VT_I4 if data.Anonymous.lVal == 0 => client,
+            _ => return None,
+        };
+        trace.stage = Stage::RangeBridge;
+        // Query interface availability only. Do not call the provider's text
+        // methods unless both identity checks below succeed.
+        trace.ia2 = Some((
+            service::<Text>(&acc).is_some(),
+            service::<Editable>(&acc).is_some(),
+        ));
+        let element = field.ui.ElementFromIAccessible(&acc, 0).ok()?;
+        trace.stage = Stage::RangeBridgeIdentity;
+        field
+            .ui
+            .CompareElements(&field.element, &element)
+            .ok()?
+            .as_bool()
+            .then_some(acc)
+    }
+}
+
 impl Editor {
-    pub fn focused(field: &Field) -> Option<Self> {
+    pub fn focused(field: &Field, trace: &mut Progress) -> Result<Self, Reason> {
         unsafe {
-            let legacy: IUIAutomationLegacyIAccessiblePattern = field
+            let legacy = field
                 .element
-                .GetCurrentPatternAs(UIA_LegacyIAccessiblePatternId)
-                .ok()?;
-            // Never edit the parent of an MSAA simple child.
-            if legacy.CurrentChildId().ok()? != 0 {
-                return None;
-            }
-            let acc = legacy.GetIAccessible().ok()?;
-            let text: Text = acc
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                );
+            let acc = if let Ok(legacy) = legacy {
+                trace.stage = Stage::RangeSimpleChild;
+                if legacy.CurrentChildId().ok() != Some(0) {
+                    return Err(Reason::RangeEditUnavailable);
+                }
+                trace.bridge = Some("legacy_unavailable");
+                legacy.GetIAccessible().ok()
+            } else {
+                trace.bridge = Some("no_legacy_pattern");
+                None
+            };
+            let acc = if let Some(acc) = acc {
+                trace.bridge = Some("legacy");
+                acc
+            } else {
+                focused_accessible(field, trace).ok_or(Reason::RangeEditUnavailable)?
+            };
+            trace.stage = Stage::RangeText;
+            let text: Text = service(&acc).ok_or(Reason::RangeEditUnavailable)?;
+            trace.stage = Stage::RangeEditable;
+            let edit: Editable = text
                 .cast()
-                .or_else(|_| {
-                    acc.cast::<IServiceProvider>()?
-                        .QueryService(&IAccessible::IID)
-                })
-                .ok()?;
-            let edit = text.cast().ok()?;
-            Some(Self { text, edit })
+                .ok()
+                .or_else(|| service(&acc))
+                .ok_or(Reason::RangeEditUnavailable)?;
+            // A service may return a related object. Never apply offsets from
+            // the text object to an editable parent or another service.
+            trace.stage = Stage::RangeIdentity;
+            let owner = text
+                .cast::<IUnknown>()
+                .map_err(|_| Reason::ElementUnavailable)?;
+            if owner
+                != edit
+                    .cast::<IUnknown>()
+                    .map_err(|_| Reason::ElementUnavailable)?
+                || owner
+                    != acc
+                        .cast::<IUnknown>()
+                        .map_err(|_| Reason::ElementUnavailable)?
+            {
+                return Err(Reason::ElementChanged);
+            }
+            Ok(Self { text, edit })
         }
     }
 

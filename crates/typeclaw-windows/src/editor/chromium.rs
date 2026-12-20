@@ -1,4 +1,4 @@
-// A real UIA provider probe on disposable runners only. No keyboard events,
+// A real UIA provider probe in disposable profiles only. No keyboard events,
 // layout changes, existing profiles or user windows.
 use super::*;
 use std::{
@@ -11,10 +11,12 @@ use typeclaw_core::{Layout, data::LanguageBundle};
 use windows::Win32::System::Com::*;
 
 #[test]
-#[ignore = "isolated Chromium UIA provider on a hosted Windows runner"]
+#[ignore = "isolated Chromium UIA provider in an isolated profile"]
 fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
-    if env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
-        return Err("requires disposable hosted runner".into());
+    if env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+        && env::var("TYPECLAW_SCRATCH_CHROME").as_deref() != Ok("1")
+    {
+        return Err("set TYPECLAW_SCRATCH_CHROME=1 to launch a disposable Chrome profile".into());
     }
     let chrome =
         Path::new(&env::var("ProgramFiles")?).join(r"Google\Chrome\Application\chrome.exe");
@@ -30,20 +32,31 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
     for (label, value, offset) in [
+        ("extra", "before port after", 10),
+        ("rich", "before port after", 10),
         ("end", "port", 4),
         ("middle", "port", 3),
-        ("extra", "before port after", 10),
     ] {
         let path = root.join(format!("{label}.html"));
-        fs::write(
-            &path,
-            format!(
+        if label == "rich" {
+            fs::write(
+                &path,
                 r#"<!doctype html><title>TypeClaw scratch</title>
+            <div id="box" role="textbox" contenteditable="true" aria-label="TypeClaw scratch"><b>before </b>port<i> after</i></div>
+            <script>box.focus(); getSelection().collapse(box.childNodes[1],3);</script>"#,
+            )?;
+        } else {
+            fs::write(
+                &path,
+                format!(
+                    r#"<!doctype html><title>TypeClaw scratch</title>
+          <p>Separate block preceding the editor.</p>
           <input id="scratch" aria-label="TypeClaw scratch" value="{value}">
           <p>Separate block following the editor.</p>
           <script>const box = document.querySelector("input"); box.focus(); box.setSelectionRange({offset},{offset});</script>"#
-            ),
-        )?;
+                ),
+            )?;
+        }
         let mut browser = Command::new(&chrome)
             .arg(format!("--user-data-dir={}", root.join(label).display()))
             .args([
@@ -99,8 +112,12 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 hwnd,
                 &config,
                 &layouts,
-                if label == "extra" { 1 } else { 4 - offset },
-                label == "extra",
+                if matches!(label, "extra" | "rich") {
+                    1
+                } else {
+                    4 - offset
+                },
+                matches!(label, "extra" | "rich"),
             ),
             (None, _) => Err("no verified scratch browser focus".into()),
             (_, None) => Err("could not verify scratch browser elevation".into()),
@@ -162,7 +179,6 @@ fn run_case(
             let applied = edit.apply(&before, &word, &plan, &mut trace);
             if extra
                 && matches!(applied, Err(Reason::RangeEditUnavailable))
-                && trace.stage == Stage::RangeCapability
                 && edit.capture()?.matches(&before)
             {
                 println!("::warning::No range edit capability. Verified unchanged input only.");
@@ -190,7 +206,10 @@ fn run_case(
             fields.confirmed_window(trace.field, hwnd);
             Ok(true)
         })();
-        println!("stage={:?} identity={:?}", trace.stage, trace.transition);
+        println!(
+            "stage={:?} bridge={:?} (text, editable)={:?}",
+            trace.stage, trace.bridge, trace.ia2
+        );
         if !result.map_err(|err| format!("{:?} {:?} {:?}", trace.stage, err, trace.value))? {
             break;
         }

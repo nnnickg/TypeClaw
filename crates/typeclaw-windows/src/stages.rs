@@ -1,4 +1,3 @@
-use typeclaw_core::typing::Action;
 // One opt-in file per scratch session. The worker emits outcomes only,
 // coalescing ordinary typing within each field. No event or UIA strings.
 use crate::{diagnostics::Reason, host::Request};
@@ -7,6 +6,66 @@ use std::{
     io::{self, Write},
     time::{Duration, Instant},
 };
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use typeclaw_core::typing::{Action, PlanError};
+use windows::Win32::UI::{
+    Input::KeyboardAndMouse::GetKeyboardLayout, WindowsAndMessaging::GetWindowThreadProcessId,
+};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static WATCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn watch(ticket: u64) {
+    if ENABLED.load(Ordering::Relaxed) {
+        WATCH.store(ticket, Ordering::Release);
+    }
+}
+
+pub fn take_watch() -> Option<u64> {
+    if WATCH.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let id = WATCH.swap(0, Ordering::AcqRel);
+    (id != 0).then_some(id)
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct Focus {
+    pub hwnd: usize,
+    pub thread: u32,
+    pub hkl: usize,
+}
+
+impl Focus {
+    pub fn current() -> Self {
+        let Some(hwnd) = crate::host::focus() else {
+            return Self::default();
+        };
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if thread == 0 {
+            return Self::default();
+        }
+        let hkl = unsafe { GetKeyboardLayout(thread).0 as usize };
+        if crate::host::focus() != Some(hwnd) {
+            return Self::default();
+        }
+        Self {
+            hwnd: hwnd.0 as usize,
+            thread,
+            hkl,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Switch {
+    pub ticket: u64,
+    pub original: Focus,
+    pub target: usize,
+    pub observed: Option<Focus>,
+    pub confirmed: Option<Instant>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stage {
@@ -41,7 +100,14 @@ pub enum Stage {
     NativeEdit,
     OfficeSelect,
     OfficeWrite,
-    RangeCapability,
+    RangeSimpleChild,
+    RangeClient,
+    RangeFocus,
+    RangeBridge,
+    RangeBridgeIdentity,
+    RangeText,
+    RangeEditable,
+    RangeIdentity,
     RangeCommit,
     RangeWrite,
     RangeReadback,
@@ -51,6 +117,8 @@ pub enum Stage {
     ValueCommit,
     ValueWrite,
     ValueReadback,
+    ValueDocument,
+    ValueFinal,
     ValueIdentity,
     ValuePartial,
     ValueUnexpected,
@@ -104,6 +172,11 @@ pub struct Progress {
     pub field: u64,
     pub alt_unverified: bool,
     pub class_marker: Option<&'static str>,
+    pub plan_error: Option<PlanError>,
+    pub replaced: bool,
+    pub switch: Option<Switch>,
+    pub ia2: Option<(bool, bool)>,
+    pub bridge: Option<&'static str>,
     pub value: Option<ValueObservation>,
     pub waited_for_focus: bool,
     pub transition: Option<FocusComparison>,
@@ -112,10 +185,42 @@ pub struct Progress {
 #[derive(Default)]
 pub struct Attempts {
     number: u64,
+    pending: Option<(u64, u64, Switch)>,
     previous: Option<(Instant, bool, Progress, Option<Reason>)>,
 }
 
 impl Attempts {
+    pub fn next_key(
+        &mut self,
+        file: &mut impl Write,
+        ticket: u64,
+        next: Focus,
+        at: Instant,
+        same_field: impl FnOnce(u64) -> Option<bool>,
+    ) -> io::Result<()> {
+        let Some((attempt, field, switch)) = self.pending.filter(|(_, _, s)| s.ticket == ticket)
+        else {
+            return Ok(());
+        };
+        self.pending = None;
+        let original = switch.original;
+        let field_match = match same_field(field) {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        writeln!(
+            file,
+            "attempt={attempt} field={field} stage=NextPhysical next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}",
+            next.hkl,
+            next.hwnd != 0,
+            next.hwnd == original.hwnd,
+            next.thread == original.thread,
+            next.hkl == switch.target,
+            switch.confirmed.is_some_and(|time| at >= time)
+        )
+    }
+
     fn write(
         &mut self,
         file: &mut impl Write,
@@ -203,9 +308,37 @@ impl Attempts {
                 c.same_root, c.same_process, c.same_thread, c.nested, flag(c.same_element), flag(c.same_owner)
             )
         });
+        let mut details = String::new();
+        if let Some(reason) = progress.plan_error {
+            details.push_str(&format!(" plan={reason:?}"));
+        }
+        if let Some(bridge) = progress.bridge {
+            details.push_str(&format!(" bridge={bridge}"));
+        }
+        if let Some((text, editable)) = progress.ia2 {
+            details.push_str(&format!(" msaa_text={text} msaa_editable={editable}"));
+        }
+        if progress.replaced {
+            details.push_str(" edit=verified");
+        }
+        if let Some(s) = progress.switch {
+            self.pending = Some((self.number, progress.field, s));
+            details.push_str(&format!(" requested=0x{:08X}", s.target));
+            if let Some(obs) = s.observed {
+                details.push_str(&format!(
+                    " observed=0x{:08X} same_hwnd={} same_thread={}",
+                    obs.hkl,
+                    obs.hwnd == s.original.hwnd,
+                    obs.thread == s.original.thread
+                ));
+                if s.confirmed.is_some() {
+                    details.push_str(&format!(" confirmed=0x{:08X}", obs.hkl));
+                }
+            }
+        }
         writeln!(
             file,
-            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}{readback}{focus}{transition}",
+            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}{readback}{focus}{transition}{details}",
             self.number,
             progress.field,
             mode,
@@ -220,10 +353,12 @@ impl Attempts {
 }
 
 pub fn open() -> io::Result<Option<File>> {
-    std::env::var_os("TYPECLAW_STAGE_LOG")
+    let file = std::env::var_os("TYPECLAW_STAGE_LOG")
         .filter(|p| !p.is_empty())
         .map(File::create_new)
-        .transpose()
+        .transpose()?;
+    ENABLED.store(file.is_some(), Ordering::Relaxed);
+    Ok(file)
 }
 
 pub fn report(
@@ -324,5 +459,57 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
             "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified class_rule=shell_container value=Other units=1 selection=selected waited_for_focus=true hwnd_changed=true same_root=true same_process=true same_thread=true nested=true same_element=true same_owner=true\n"
         )
     );
+    Ok(())
+}
+
+#[test]
+fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Result<()> {
+    let now = Instant::now();
+    let before = Focus {
+        hwnd: 321,
+        thread: 123,
+        hkl: 1,
+    };
+    let target = Focus { hkl: 2, ..before };
+    let mut log = Attempts::default();
+    let mut out = Vec::new();
+    log.write(
+        &mut out,
+        (now, Action::Manual, 1),
+        Progress {
+            field: 5,
+            stage: Stage::Confirmed,
+            replaced: true,
+            switch: Some(Switch {
+                ticket: 7,
+                original: before,
+                target: 2,
+                observed: Some(target),
+                confirmed: Some(now),
+            }),
+            ..Progress::default()
+        },
+        Ok(true),
+        crate::selection::Collision::None,
+    )?;
+    log.next_key(&mut out, 6, before, now, |_| None)?;
+    log.next_key(
+        &mut out,
+        7,
+        Focus {
+            hwnd: 432,
+            thread: 234,
+            hkl: 3,
+        },
+        now,
+        |id| Some(id != 5),
+    )?;
+    log.next_key(&mut out, 7, target, now, |_| None)?;
+    let lines = String::from_utf8_lossy(&out);
+    assert_eq!(lines.lines().count(), 2);
+    assert!(lines.contains("edit=verified requested=0x00000002 observed=0x00000002"));
+    assert!(lines.contains("confirmed=0x00000002"));
+    assert!(lines.contains("attempt=1 field=5 stage=NextPhysical next_hkl=0x00000003 focus_known=true same_hwnd=false same_thread=false matches_target=false after_confirmation=true same_field_at_read=false"));
+    assert!(!lines.contains("321") && !lines.contains("234"));
     Ok(())
 }
