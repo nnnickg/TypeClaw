@@ -5,11 +5,13 @@ use crate::host::focus;
 use std::{
     env, fs,
     process::Command,
-    sync::Arc,
     thread::sleep,
     time::{Duration, Instant, SystemTime},
 };
-use typeclaw_core::Layout;
+use typeclaw_core::{
+    Layout, PhysicalKey,
+    sources::{Source, Stroke},
+};
 use typeclaw_host_config::HostEnvironment;
 use windows::Win32::System::Com::*;
 
@@ -38,24 +40,96 @@ fn wait(seconds: u64, mut ready: impl FnMut() -> bool) -> bool {
     false
 }
 
+struct Fixture {
+    english: Vec<usize>,
+    secondary: Source,
+    prefix: String,
+    suffix: String,
+}
+
+impl Fixture {
+    fn load() -> Result<Self, Box<dyn std::error::Error>> {
+        let mut env = HostEnvironment::from_process();
+        env.home = env::var_os("USERPROFILE").map(Into::into).or(env.home);
+        let config = ResolvedHostConfig::load_with_environment(None, &env)?;
+        let mut layouts = Layouts::default();
+        let bundle = config.load_language_bundle()?;
+        layouts.refresh(&bundle);
+        let installed = layouts.sources.installed;
+        let mut targets = installed.iter().filter(|s| s.layout == Layout::Secondary);
+        let secondary = targets
+            .next()
+            .ok_or("No keyboard matches the configured pack")?
+            .clone();
+        if targets.next().is_some() {
+            return Err("Enable a single matching secondary keyboard for this check".into());
+        }
+        let english = installed
+            .iter()
+            .filter(|s| s.layout == Layout::English)
+            .map(|s| s.id as usize)
+            .collect();
+        let keys = env::var("TYPECLAW_TEST_AUTO").unwrap_or_default();
+        let keys = if keys.is_empty() && config.secondary_language == "uk" {
+            "ghsd+bn"
+        } else {
+            &keys
+        };
+        let (prefix, suffix) = auto_keys(keys).ok_or(
+            "Set TYPECLAW_TEST_AUTO to a dummy switching prefix + remaining letters for this pack",
+        )?;
+        Ok(Self {
+            english,
+            secondary,
+            prefix: prefix.into(),
+            suffix: suffix.into(),
+        })
+    }
+
+    fn render(&self, keys: &str) -> Result<String, &'static str> {
+        keys.chars()
+            .map(|ch| {
+                self.secondary
+                    .output(Stroke {
+                        key: PhysicalKey::from_char(ch).ok_or("Invalid physical key")?,
+                        shift: false,
+                        caps: false,
+                    })
+                    .ok_or("Unsupported secondary key position")
+            })
+            .collect()
+    }
+}
+
+fn auto_keys(keys: &str) -> Option<(&str, &str)> {
+    let (prefix, suffix) = keys.split_once('+')?;
+    (!prefix.is_empty()
+        && !suffix.is_empty()
+        && keys.len() <= 17
+        && prefix
+            .bytes()
+            .chain(suffix.bytes())
+            .all(|key| key.is_ascii_lowercase()))
+    .then_some((prefix, suffix))
+}
+
 #[test]
-#[ignore = "requires a running agent, Windows Notepad, multiple English maps, Russian and physical input"]
+fn physical_fixture_requires_two_bounded_letter_sequences() {
+    assert_eq!(auto_keys("abcd+ef"), Some(("abcd", "ef")));
+    for bad in ["+ab", "a+", "a+b+c", "a+2", "abcd", "abc+defghijklmnopq"] {
+        assert!(auto_keys(bad).is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires a running agent, Notepad, multiple English sources and physical input"]
 fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
-    let mut env = HostEnvironment::from_process();
-    env.home = env::var_os("USERPROFILE").map(Into::into).or(env.home);
-    let config = ResolvedHostConfig::load_with_environment(None, &env)?;
-    if config.secondary_language != "ru" {
-        return Err("Select the Russian pack before this check".into());
+    let fixture = Fixture::load()?;
+    if fixture.english.len() < 2 {
+        return Err("Enable multiple compatible English keyboards for this check".into());
     }
-    let bundle = Arc::try_unwrap(config.load_language_bundle()?).map_err(|_| "Shared bundle")?;
-    let mut layouts = Layouts::default();
-    layouts.refresh(&bundle);
-    let installed = &layouts.sources.installed;
-    let mut secondaries = installed.iter().filter(|s| s.layout == Layout::Secondary);
-    let ru = secondaries.next().ok_or("No compatible Russian source")?.id as usize;
-    if secondaries.next().is_some() || installed.len() < 3 {
-        return Err("Enable multiple English sources and one Russian source".into());
-    }
+    let secondary = fixture.secondary.id as usize;
+    let complete = fixture.render(&format!("{}{}", fixture.prefix, fixture.suffix))?;
     let ui: IUIAutomation = unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
@@ -94,10 +168,13 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
             && selection(hwnd) == Ok((end, end))
             && range::scratch_text(&ui, hwnd, 16).as_deref() == Some(expected)
     };
-    for source in installed.iter().filter(|s| s.layout == Layout::English) {
-        let us = source.id as usize;
-        for (input, expected) in [("por", "зщк"), ("port", "зщке"), ("gjxt", "поче")] {
-            let manual = input != "gjxt";
+    for &us in &fixture.english {
+        for (input, manual) in [
+            ("por", true),
+            ("port", true),
+            (fixture.prefix.as_str(), false),
+        ] {
+            let expected = fixture.render(input)?;
             println!("Clear the scratch tab. Use Win+Space to select 0x{us:08X}. Wait for READY.");
             if !wait(60, || hkl() == us && matches("")) {
                 println!("observed hkl=0x{:08X}", hkl());
@@ -116,23 +193,26 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("Tap Left Alt alone now.");
             } else {
-                println!("READY hkl=0x{us:08X} - type gjxt and pause.");
+                println!("READY hkl=0x{us:08X} - type {input} and pause.");
             }
-            if !wait(20, || hkl() == ru && matches(expected)) {
+            if !wait(20, || hkl() == secondary && matches(&expected)) {
                 println!(
-                    "observed hkl=0x{:08X} expected hkl=0x{ru:08X} text_match={}",
+                    "observed hkl=0x{:08X} expected hkl=0x{secondary:08X} text_match={}",
                     hkl(),
-                    matches(expected)
+                    matches(&expected)
                 );
                 return Err("First stage failed. Check the diagnostic reasons.".into());
             }
             if !manual {
-                println!("Prefix and Russian layout verified. Press physical V then E now.");
-                if !wait(15, || hkl() == ru && matches("почему")) {
+                println!(
+                    "Prefix and secondary layout verified. Type {} now.",
+                    fixture.suffix
+                );
+                if !wait(15, || hkl() == secondary && matches(&complete)) {
                     println!(
                         "observed hkl=0x{:08X} text_match={}",
                         hkl(),
-                        matches("почему")
+                        matches(&complete)
                     );
                     return Err("Final stage failed. Check the diagnostic reasons.".into());
                 }
@@ -143,7 +223,7 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Round trip failed".into());
                 }
             }
-            println!("PASS hkl=0x{us:08X} -> 0x{ru:08X}");
+            println!("PASS hkl=0x{us:08X} -> 0x{secondary:08X}");
         }
     }
     println!("Close the scratch tab without saving. Continue with the other fields.");

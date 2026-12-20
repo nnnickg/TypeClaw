@@ -144,10 +144,7 @@ mod tests {
         sources::{MAP_LEN, Source, WIDTH},
     };
     fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
-        with_bundle(LanguageBundle::embedded()?)
-    }
-
-    fn with_bundle(bundle: LanguageBundle) -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+        let bundle = LanguageBundle::embedded()?;
         let source = |id, layout| {
             let mut m = [0; MAP_LEN];
             for (i, ch) in m.iter_mut().enumerate() {
@@ -181,13 +178,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires TYPECLAW_TEST_RU with a local ru/ pack"]
-    fn edit_after_russian_automatic_switch() -> Result<(), Box<dyn std::error::Error>> {
+    fn edit_after_automatic_switch() -> Result<(), Box<dyn std::error::Error>> {
         use PhysicalKey::*;
-        let path =
-            std::path::PathBuf::from(std::env::var_os("TYPECLAW_TEST_RU").ok_or("missing pack")?)
-                .join("ru");
-        let (mut engine, mut pair) = with_bundle(LanguageBundle::from_secondary_pack_dir(&path)?)?;
+        let (mut engine, mut pair) = fixture()?;
         let mut token = Token::default();
         let stroke = |key| {
             Action::Letter(Stroke {
@@ -196,45 +189,45 @@ mod tests {
                 caps: false,
             })
         };
-        for key in [G, J, X, T] {
+        for key in [G, H, S, D] {
             token.observe(1, 1, 0, stroke(key), 12);
         }
-        let snap = Snapshot::new("gjxt".into(), "");
+        let snap = Snapshot::new("ghsd".into(), "");
         assert_eq!(
             token
                 .plan(&mut engine, &pair, &snap.word(12).ok_or("word")?, false)
                 .ok_or("automatic")?
                 .text,
-            "поче"
+            "прив"
         );
         // If more keys arrive before selection, rescore the full burst.
         let mut burst = Token::default();
-        for key in [G, J, X, T, V, E] {
+        for key in [G, H, S, D, B, N] {
             burst.observe(1, 1, 0, stroke(key), 12);
         }
-        let whole = Snapshot::new("gjxtve".into(), "");
+        let whole = Snapshot::new("ghsdbn".into(), "");
         let word = whole.word(12).ok_or("word")?;
         assert_eq!(
             burst
                 .plan(&mut engine, &pair, &word, false)
                 .ok_or("burst")?
                 .text,
-            "почему"
+            "привіт"
         );
-        burst.observe(2, 1, 0, stroke(E), 12);
+        burst.observe(2, 1, 0, stroke(N), 12);
         assert!(burst.plan(&mut engine, &pair, &word, false).is_none());
         token.switched(2);
         std::mem::swap(&mut pair.active, &mut pair.target);
-        for action in [stroke(V), stroke(E), Action::Backspace] {
+        for action in [stroke(B), stroke(N), Action::Backspace] {
             token.observe(1, 2, 0, action, 12);
         }
-        let snap = Snapshot::new("почем".into(), "");
+        let snap = Snapshot::new("приві".into(), "");
         assert_eq!(
             token
                 .plan(&mut engine, &pair, &snap.word(12).ok_or("word")?, true)
                 .ok_or("manual")?
                 .text,
-            "gjxtv"
+            "ghsdb"
         );
         Ok(())
     }

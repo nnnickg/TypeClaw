@@ -13,17 +13,18 @@ Assumptions:
 - The tested app is not listed in `apps.disable_bundle_ids` or
   `apps.disable_auto_bundle_ids`, except for explicit policy checks.
 
-For the Russian pack, run the [same keyboard scenarios](windows-acceptance.md)
+With your selected pack, run the [same keyboard scenarios](windows-acceptance.md)
 in each applicable field below. Use Option for Left Alt, Command+Z for
 Ctrl+Z and Fn+Delete for Forward Delete on a compact keyboard. Use the
 [Mac source and punctuation fixtures](layouts.md) for your installed maps.
 After a round trip, check the exact input source in the input menu.
 
-Core cases for every normal text field:
+For the automatic checks, choose a word that your pack recognizes and type
+its physical keys on the English layout. The table uses the built-in pack.
 
 | Input | Expected visible text | Purpose |
 | --- | --- | --- |
-| `ghsdbn` | secondary word, e.g. `привіт` by configured pack | automatic token replacement |
+| `ghsdbn` | `привіт` with the built-in pack | automatic token replacement |
 | `[fnf` | secondary candidate when valid, otherwise unchanged | punctuation-position keys stay engine-owned, not ad hoc text parsing |
 | `hello ghsdbn` | `hello ` plus replaced secondary word | space resets observed token before next replacement |
 | `http` | `http` | English technical token remains untouched |

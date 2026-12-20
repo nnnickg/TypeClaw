@@ -1,7 +1,7 @@
 @echo off
 setlocal
 echo TypeClaw Windows 11 physical checks - disposable documents only.
-echo Quit the installed tray agent. Keep the existing Russian pack and config.
+echo Quit the installed tray agent. Keep your configured secondary pack and keyboard.
 echo See windows-acceptance.md in this folder for all steps and expected results.
 choice /c YN /m "Start the portable test agent"
 if errorlevel 2 exit /b 0

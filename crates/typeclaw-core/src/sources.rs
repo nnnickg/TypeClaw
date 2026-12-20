@@ -208,7 +208,7 @@ mod tests {
         // A comma with Caps Lock still looks like a comma but maps to Б.
         assert_eq!(pair.convert_edited_char(','), None);
         assert_eq!(pair.convert_edited_char('2'), None);
-        assert_eq!(pair.convert_edited_char('ё'), None);
+        assert_eq!(pair.convert_edited_char('λ'), None);
         std::mem::swap(&mut pair.active, &mut pair.target);
         assert_eq!(pair.convert_edited_char('з'), Some('p'));
         assert_eq!(pair.convert_edited_char('З'), Some('P'));
