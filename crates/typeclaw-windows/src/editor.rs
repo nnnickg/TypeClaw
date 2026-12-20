@@ -122,6 +122,7 @@ fn replace(
     trailing: u32,
     plan: &Correction,
     mut current: impl FnMut(bool) -> Result<(), Reason>,
+    can_restore: impl FnOnce() -> bool,
 ) -> Result<(), Reason> {
     let end = caret.checked_add(trailing).ok_or(Reason::EditFailed(0))?;
     let start = u32::try_from(plan.delete)
@@ -141,7 +142,14 @@ fn replace(
     if selection(hwnd)? != (start, end) {
         return Err(Reason::EditFailed(0));
     }
-    current(true)?;
+    if let Err(reason) = current(true) {
+        // Only undo our own selection before dispatch. Never roll back a
+        // delivered or timed-out write, or move a selection made by the user.
+        if can_restore() && selection(hwnd) == Ok((start, end)) {
+            select(hwnd, caret, caret)?;
+        }
+        return Err(reason);
+    }
     if selection(hwnd)? != (start, end) {
         return Err(Reason::StaleRequest);
     }
@@ -202,6 +210,9 @@ impl Session {
             .map_or(u64::MAX, |(_, _, at)| {
                 request.created.saturating_duration_since(at).as_micros() as u64
             });
+        if request.action != Action::Manual {
+            request.remember();
+        }
         if request.action == Action::Delete
             || (!field.automatic && matches!(request.action, Action::Letter(_) | Action::Backspace))
         {
@@ -231,7 +242,6 @@ impl Session {
         if request.action == Action::Arm {
             let position = edit.capture()?;
             self.armed = Some((id, request.generation, position));
-            request.arm();
             return Ok(false);
         }
         let manual = request.action == Action::Manual;
@@ -242,7 +252,7 @@ impl Session {
         let before = edit.capture()?;
         if manual {
             let (previous, sequence, position) = pressed.ok_or(Reason::FocusChanged)?;
-            if previous != id || sequence + 1 != request.generation || !before.matches(&position) {
+            if previous != id || sequence != request.generation || !before.matches(&position) {
                 return Err(Reason::StaleRequest);
             }
         }
@@ -256,7 +266,7 @@ impl Session {
             .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
         debug_assert_eq!(plan.target, pair.target.layout);
         let result = (|| {
-            edit.apply(&before, &word, &plan)?;
+            let _selection = edit.apply(&before, &word, &plan)?;
             edit.current()?;
             let target = pair.target.id as usize;
             unsafe {
@@ -333,6 +343,83 @@ mod tests {
     }
 
     #[test]
+    fn late_prefix_cancellation_leaves_all_physical_input_and_no_selection()
+    -> windows::core::Result<()> {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!("ghbd"),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                25,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let plan = Correction {
+                target: Layout::Secondary,
+                delete: 4,
+                text: "прив".into(),
+            };
+            assert_eq!(select(hwnd, 4, 4), Ok(()));
+            let result = replace(
+                hwnd,
+                4,
+                0,
+                &plan,
+                |selected| {
+                    if selected {
+                        Err(Reason::StaleRequest)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || true,
+            );
+            assert_eq!(result, Err(Reason::StaleRequest));
+            assert_eq!(selection(hwnd), Ok((4, 4)));
+            for key in b"tn" {
+                SendMessageW(hwnd, WM_CHAR, Some(WPARAM(*key as usize)), Some(LPARAM(1)));
+            }
+            let mut buf = [0; 32];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "ghbdtn");
+            assert_eq!(selection(hwnd), Ok((6, 6)));
+            let plan = Correction {
+                target: Layout::Secondary,
+                delete: 6,
+                text: "привет".into(),
+            };
+            assert_eq!(replace(hwnd, 6, 0, &plan, |_| Ok(()), || true), Ok(()));
+            let len = GetWindowTextW(hwnd, &mut buf);
+            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "привет");
+            assert_eq!(selection(hwnd), Ok((6, 6)));
+            // Never erase an intervening user selection, even in the same HWND.
+            let _ = replace(
+                hwnd,
+                6,
+                0,
+                &plan,
+                |selected| {
+                    if selected {
+                        select(hwnd, 1, 3)?;
+                        return Err(Reason::StaleRequest);
+                    }
+                    Ok(())
+                },
+                || true,
+            );
+            assert_eq!(selection(hwnd), Ok((1, 3)));
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replaces_only_the_verified_range_and_supports_undo() -> windows::core::Result<()> {
         use windows::Win32::UI::Controls::EM_UNDO;
         unsafe {
@@ -357,24 +444,31 @@ mod tests {
             };
             assert!(select(hwnd, 11, 11).is_ok());
             assert_eq!(
-                replace(hwnd, 3, 0, &plan, |_| Ok(())),
+                replace(hwnd, 3, 0, &plan, |_| Ok(()), || true),
                 Err(Reason::EditFailed(0))
             );
             assert_eq!(
-                replace(hwnd, 10, 0, &plan, |_| Ok(())),
+                replace(hwnd, 10, 0, &plan, |_| Ok(()), || true),
                 Err(Reason::StaleRequest)
             );
             let mut checks = 0;
             assert_eq!(
-                replace(hwnd, 11, 0, &plan, |_| {
-                    checks += 1;
-                    (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
-                }),
+                replace(
+                    hwnd,
+                    11,
+                    0,
+                    &plan,
+                    |_| {
+                        checks += 1;
+                        (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
+                    },
+                    || false
+                ),
                 Err(Reason::FocusChanged)
             );
             assert_eq!(selection(hwnd), Ok((7, 11)));
             assert!(select(hwnd, 11, 11).is_ok());
-            assert!(replace(hwnd, 11, 0, &plan, |_| Ok(())).is_ok());
+            assert!(replace(hwnd, 11, 0, &plan, |_| Ok(()), || true).is_ok());
             let read = || {
                 let mut buf = [0; 64];
                 let len = GetWindowTextW(hwnd, &mut buf);
@@ -384,7 +478,7 @@ mod tests {
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");
             assert!(select(hwnd, 9, 9).is_ok());
-            assert!(replace(hwnd, 9, 2, &plan, |_| Ok(())).is_ok());
+            assert!(replace(hwnd, 9, 2, &plan, |_| Ok(()), || true).is_ok());
             assert_eq!(read(), "prefix зщке suffix");
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");

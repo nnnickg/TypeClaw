@@ -8,7 +8,7 @@ use crate::{
 };
 use std::cell::RefCell;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
     mpsc::{self, SyncSender},
 };
@@ -22,13 +22,46 @@ use windows::{
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::{Interface, PCWSTR, w},
 };
 
 static WORK: OnceLock<SyncSender<Request>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-static ARMED: AtomicU64 = AtomicU64::new(0);
+static MANUAL: AtomicU64 = AtomicU64::new(0);
+static VERIFIED: Mutex<Option<Surface>> = Mutex::new(None);
+
+// This short-lived hint only controls native menu suppression. It cannot
+// authorize reading or editing a field.
+#[derive(Clone, Copy)]
+struct Surface {
+    id: (usize, usize),
+    boundary: u64,
+    generation: u64,
+    at: Instant,
+}
+
+impl Surface {
+    fn matches(self, id: (usize, usize), boundary: u64, generation: u64, at: Instant) -> bool {
+        self.id == id
+            && self.boundary == boundary
+            && (self.generation == generation || self.generation.wrapping_add(1) == generation)
+            && at.saturating_duration_since(self.at) < Duration::from_millis(500)
+    }
+}
+
+fn verified(id: (usize, usize), now: Instant) -> bool {
+    VERIFIED.try_lock().is_ok_and(|slot| {
+        slot.is_some_and(|s| {
+            s.matches(
+                id,
+                BOUNDARY.load(Ordering::Acquire),
+                GENERATION.load(Ordering::Acquire),
+                now,
+            )
+        })
+    })
+}
 static BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
 fn source(hwnd: HWND) -> usize {
@@ -51,8 +84,15 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn arm(&self) {
-        ARMED.store(self.generation, Ordering::Release);
+    pub fn remember(&self) {
+        if let Ok(mut slot) = VERIFIED.lock() {
+            *slot = Some(Surface {
+                id: (self.focus, self.hkl),
+                boundary: self.boundary,
+                generation: self.generation,
+                at: self.created,
+            });
+        }
     }
 
     pub fn same_context(&self) -> Result<HWND, Reason> {
@@ -71,7 +111,9 @@ impl Request {
 
     pub fn current(&self) -> Result<HWND, Reason> {
         let hwnd = self.same_context()?;
-        if GENERATION.load(Ordering::Acquire) != self.generation {
+        if GENERATION.load(Ordering::Acquire) != self.generation
+            || crate::selection::EDIT.cancelled()
+        {
             return Err(Reason::StaleRequest);
         }
         Ok(hwnd)
@@ -142,8 +184,30 @@ pub(crate) fn focus() -> Option<HWND> {
         .then_some(info.hwndFocus)
 }
 
+fn next_generation(counter: &AtomicU64, action: Action) -> u64 {
+    // The release and the queued Alt-down must identify the same gesture.
+    if action == Action::Manual {
+        counter.load(Ordering::Acquire)
+    } else {
+        counter.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+#[test]
+fn quick_release_keeps_the_pending_arm_valid_until_another_action() {
+    let counter = AtomicU64::new(0);
+    let arm = next_generation(&counter, Action::Arm);
+    let release = next_generation(&counter, Action::Manual);
+    assert_eq!(arm, release);
+    assert_ne!(arm, next_generation(&counter, Action::Backspace));
+    assert_ne!(arm, next_generation(&counter, Action::Arm));
+}
+
 fn schedule(hwnd: HWND, action: Action, created: Instant) {
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let generation = next_generation(&GENERATION, action);
+    if action == Action::Manual {
+        MANUAL.store(generation, Ordering::Release);
+    }
     if let Some(sender) = WORK.get()
         && sender
             .try_send(Request {
@@ -156,6 +220,7 @@ fn schedule(hwnd: HWND, action: Action, created: Instant) {
             })
             .is_err()
     {
+        MANUAL.store(0, Ordering::Release);
         BOUNDARY.fetch_add(1, Ordering::AcqRel);
         if let Some(t) = METRICS.get() {
             t.dropped.fetch_add(1, Ordering::Relaxed);
@@ -246,25 +311,33 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         };
         let id = hwnd.map(|h| (h.0 as usize, source(h)));
         if down {
-            ALT.with_borrow_mut(|tap| tap.press(id));
-            ARMED.store(0, Ordering::Release);
+            let pending = MANUAL.load(Ordering::Acquire);
+            let duplicate = pending != 0
+                && pending == GENERATION.load(Ordering::Acquire)
+                && id.is_some_and(|id| verified(id, started));
+            if !ALT.with_borrow_mut(|tap| tap.press(id, duplicate)) || duplicate {
+                return false;
+            }
             if let Some(hwnd) = hwnd {
                 schedule(hwnd, Action::Arm, started);
             } else {
                 GENERATION.fetch_add(1, Ordering::AcqRel);
             }
         } else if ALT.with_borrow_mut(|tap| tap.release(id))
-            && let Some(hwnd) = hwnd
+            && let (Some(hwnd), Some(id)) = (hwnd, id)
         {
-            let armed = ARMED.swap(0, Ordering::AcqRel);
-            if armed == 0 || armed != GENERATION.load(Ordering::Acquire) {
+            let mask = verified(id, started);
+            if !mask {
                 record(Reason::AltUnverified);
-            } else if release_without_menu() {
-                schedule(hwnd, Action::Manual, started);
-                return true;
             }
+            let masked = mask && release_without_menu();
+            if !ALT.with_borrow(|tap| tap.duplicate()) && (!mask || masked) {
+                schedule(hwnd, Action::Manual, started);
+            }
+            return masked;
         }
     } else {
+        let _input = down.then(|| crate::selection::EDIT.incoming());
         ALT.with_borrow_mut(AltTap::cancel);
         if down
             && !injected
@@ -285,7 +358,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     false
 }
 
-// Never block the keyboard on UI Automation or editor calls.
+// UI Automation and editor calls stay on the worker. Measure collision waits too.
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let started = Instant::now();
@@ -314,6 +387,29 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
+#[test]
+fn worker_limits_provider_timeouts() -> windows::core::Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let settings: IUIAutomation2 = automation_client()?.cast()?;
+        assert_eq!(settings.ConnectionTimeout()?, 150);
+        assert_eq!(settings.TransactionTimeout()?, 150);
+        drop(settings);
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+unsafe fn automation_client() -> windows::core::Result<IUIAutomation> {
+    unsafe {
+        let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        let settings: IUIAutomation2 = ui.cast()?;
+        settings.SetConnectionTimeout(150)?;
+        settings.SetTransactionTimeout(150)?;
+        Ok(ui)
+    }
+}
+
 fn worker(
     config: ResolvedHostConfig,
     rx: mpsc::Receiver<Request>,
@@ -331,7 +427,7 @@ fn worker(
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
             .map_err(|e| e.to_string())?;
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?
+        automation_client().map_err(|e| e.to_string())?
     };
     ready.send(Ok(())).map_err(|e| e.to_string())?;
     let mut session = editor::Session::default();
@@ -340,6 +436,10 @@ fn worker(
         let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine, |delay| {
             request.wait_for_input(delay, &rx, &mut next)
         });
+        if request.action == Action::Manual {
+            let _ =
+                MANUAL.compare_exchange(request.generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
         if let Some(t) = METRICS.get() {
             match result {
                 Ok(true) => t.corrected.elapsed(request.created),
@@ -390,7 +490,7 @@ pub fn run() -> Result<(), String> {
     let mut env = HostEnvironment::from_process();
     env.home = std::env::var_os("USERPROFILE").map(Into::into).or(env.home);
     let config = ResolvedHostConfig::load_with_environment(None, &env)?;
-    let (tx, rx) = mpsc::sync_channel(8);
+    let (tx, rx) = mpsc::sync_channel(64);
     let (ready, status) = mpsc::channel();
     thread::spawn(move || {
         if let Err(e) = worker(config, rx, ready.clone()) {
@@ -465,4 +565,21 @@ fn message_loop() -> windows::core::Result<()> {
         let _ = UnhookWindowsHookEx(clicks);
         result
     }
+}
+
+#[test]
+fn menu_hint_is_bound_to_recent_verified_input() {
+    let at = Instant::now();
+    let surface = Surface {
+        id: (1, 2),
+        boundary: 3,
+        generation: 4,
+        at,
+    };
+    assert!(surface.matches((1, 2), 3, 5, at));
+    assert!(!surface.matches((2, 2), 3, 5, at));
+    assert!(!surface.matches((1, 3), 3, 5, at));
+    assert!(!surface.matches((1, 2), 4, 5, at));
+    assert!(!surface.matches((1, 2), 3, 6, at));
+    assert!(!surface.matches((1, 2), 3, 5, at + Duration::from_secs(1)));
 }

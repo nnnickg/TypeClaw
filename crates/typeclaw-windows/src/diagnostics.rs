@@ -15,6 +15,7 @@ pub enum Reason {
     Composition,
     Excluded,
     NoRange,
+    SelectionTimeout,
     AltUnverified,
     NoCorrectionPlan(usize),
     EditFailed(u32),
@@ -40,6 +41,7 @@ fn write_reasons(
             Reason::Composition => ("ime_or_composition", None, 0),
             Reason::Excluded => ("excluded_surface", None, 0),
             Reason::NoRange => ("unverified_text_range", None, 0),
+            Reason::SelectionTimeout => ("selection_timeout", None, 0),
             Reason::AltUnverified => ("alt_not_verified", None, 0),
             Reason::EditorRejected => ("editor_rejected", None, 0),
             Reason::NoCorrectionPlan(id) => ("no_correction_plan", Some(id), 0),
@@ -105,6 +107,7 @@ mod tests {
                 Composition,
                 Excluded,
                 NoRange,
+                SelectionTimeout,
                 AltUnverified,
             ],
         )?;
@@ -119,7 +122,7 @@ mod tests {
                 "layout_request_failed hkl=0x00000021 error=0x00000005\n",
                 "alt_release_failed\n",
                 "protected_or_read_only\nime_or_composition\nexcluded_surface\n",
-                "unverified_text_range\nalt_not_verified\n",
+                "unverified_text_range\nselection_timeout\nalt_not_verified\n",
             )
         );
         Ok(())

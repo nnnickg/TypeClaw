@@ -101,9 +101,10 @@ impl Position {
                 return Err(Reason::NoRange);
             }
             field.writable(&point)?;
-            if let Ok(pattern) = field
-                .element
-                .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            if !field.native
+                && let Ok(pattern) = field
+                    .element
+                    .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
             {
                 let mut active = Default::default();
                 let caret = pattern
@@ -199,6 +200,14 @@ impl Position {
             return Err(Reason::StaleRequest);
         }
         Ok(range)
+    }
+
+    pub fn restore_original(&self, field: &Field) -> Result<(), Reason> {
+        field.writable(&self.point)?;
+        if !collapsed(&self.point)? {
+            return Err(Reason::StaleRequest);
+        }
+        unsafe { self.point.Select().map_err(|_| Reason::EditFailed(0)) }
     }
 
     pub fn restore(

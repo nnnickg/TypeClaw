@@ -40,9 +40,9 @@ executable. Your personal configuration and language packs are separate.
 
 - The hook queues physical positions and deletion events. A worker checks the
   focused window, executable policy, privilege level, UI Automation element,
-  password status, composition, editability and caret. Left Alt is intercepted
-  only after the worker verifies a field on key down. A slow provider can miss
-  a fast tap. Chords and injected input never request a correction.
+  password status, composition, editability and caret. Left Alt down and up
+  share a request generation. Only a recent field check enables menu suppression.
+  The worker independently validates the field and caret before editing. Chords and injected input never request a correction.
 - The worker samples up to the token limit plus one character on each side.
   Manual correction after deletion uses the entire current word, including
   any suffix following the caret. All possible positions for a character must
@@ -54,17 +54,19 @@ executable. Your personal configuration and language packs are separate.
   Other editors must expose a writable, selectable
   [UI Automation text range](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-about-text-and-textrange-patterns).
   TypeClaw selects that range and delivers WM_CHAR directly to the focused
-  Unicode window, verifying each prefix. No clipboard, whole-document rewrite,
+  Unicode window, checking focus between characters and verifying the final text. No clipboard, whole-document rewrite,
   global text injection or duplicate writes. The editor controls Undo grouping.
 - Both hosts schedule corrections after 15 ms, or 80 ms for automatic
   correction when keys arrive less than 60 ms apart. New input interrupts
   the wait. UI Automation runs on the worker. If a text provider starts
   late, the worker can recheck the same focused element. After selection,
   insertion or caret restoration, it can repeat a read only while the exact
-  previous state remains visible. A focus change or unexpected range cancels
+  previous state or an expected partial result remains visible. A focus change or unexpected range cancels
   the remaining steps. A rejected or interrupted edit can leave
   a selection or partial text. Only verified text and caret restoration allow
-  a layout request. Its actual thread HKL is checked separately.
+  a layout request. Its actual thread HKL is checked separately. A physical
+  key colliding with a selection waits up to 32 ms for cleanup or completion.
+  See the [Windows regression check](windows-regression.md).
 - Test in scratch documents only. See the [physical results and checklist](windows-acceptance.md)
   for unverified fields and expected exclusions.
 
@@ -114,7 +116,8 @@ Quit the tray agent to stop logging. Start normally for a non-diagnostic run.
 | `excluded_surface` | App exclusion or terminal. |
 | `ime_or_composition` | IME or active or unverifiable composition. |
 | `unverified_text_range` | Missing writable range, unreliable caret, selection or oversized token. |
-| `alt_not_verified` | The worker could not confirm the field before Alt release. |
+| `alt_not_verified` | No recent field check for menu suppression at Alt release. |
+| `selection_timeout` | A selection or committed edit outlasted the collision wait. |
 | `editor_rejected` | The control, app policy or UI Automation safety checks blocked processing. |
 | `no_correction_plan` | The engine declined the token. This is expected for many short prefixes. |
 | `edit_failed` | An edit message or verification failed. |
@@ -124,13 +127,14 @@ Quit the tray agent to stop logging. Start normally for a non-diagnostic run.
 ## Timing
 
 Set `TYPECLAW_TIMINGS` to a fresh file path before launching. Right-click the
-tray icon to flush aggregate counts, conservative p95 bounds and maxima in
+tray icon to flush aggregate counts, conservative p50 and p95 bounds and maxima in
 microseconds. Hook time covers TypeClaw handling through the interception
 decision, excluding other hooks. The target is p95 below 1,000 µs.
+Replacement time ends at verified text and caret restoration.
 Confirmed time runs from the triggering key down or Alt release through queue
 delay, readback, caret restoration and the observed HKL. Empty toggles are
 excluded. Failed attempts are also included in rejected or stale requests.
-Overflows count hook samples at least 1 ms or worker samples at least 1 s.
+Overflows count hook samples at least 1 ms, replacement samples at least 100 ms or other worker samples at least 1 s.
 Queue drops are separate. No per-event timing is stored.
 
 ## Physical Notepad check

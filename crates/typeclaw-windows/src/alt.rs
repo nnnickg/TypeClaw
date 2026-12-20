@@ -3,15 +3,23 @@
 #[derive(Default)]
 pub struct AltTap {
     down: bool,
+    duplicate: bool,
     focus: Option<(usize, usize)>,
 }
 
 impl AltTap {
-    pub fn press(&mut self, focus: Option<(usize, usize)>) {
-        if !self.down {
-            self.down = true;
-            self.focus = focus;
+    pub fn press(&mut self, focus: Option<(usize, usize)>, duplicate: bool) -> bool {
+        if self.down {
+            return false;
         }
+        self.down = true;
+        self.focus = focus;
+        self.duplicate = duplicate;
+        true
+    }
+
+    pub fn duplicate(&self) -> bool {
+        self.duplicate
     }
 
     pub fn cancel(&mut self) {
@@ -37,8 +45,8 @@ mod tests {
     #[test]
     fn one_switch_per_standalone_release() {
         let mut tap = AltTap::default();
-        tap.press(Some((1, 10)));
-        tap.press(Some((1, 10)));
+        tap.press(Some((1, 10)), false);
+        tap.press(Some((1, 10)), false);
         assert!(tap.release(Some((1, 10))));
         assert!(!tap.release(Some((1, 10))));
     }
@@ -46,12 +54,26 @@ mod tests {
     #[test]
     fn chord_or_click_cannot_rearm_until_release() {
         let mut tap = AltTap::default();
-        tap.press(Some((1, 10)));
+        tap.press(Some((1, 10)), false);
         tap.cancel();
-        tap.press(Some((1, 10)));
+        tap.press(Some((1, 10)), false);
         assert!(!tap.release(Some((1, 10))));
-        tap.press(Some((1, 10)));
+        tap.press(Some((1, 10)), false);
         assert!(tap.release(Some((1, 10))));
+    }
+
+    #[test]
+    fn repeat_and_pending_tap_do_not_rearm_or_eat_chords() {
+        let mut tap = AltTap::default();
+        let id = Some((1, 10));
+        assert!(tap.press(id, true));
+        assert!(!tap.press(id, false));
+        assert!(tap.duplicate() && tap.release(id));
+        assert!(tap.press(id, true));
+        tap.cancel();
+        assert!(!tap.release(id));
+        assert!(tap.press(id, false));
+        assert!(!tap.duplicate() && tap.release(id));
     }
 
     #[test]
@@ -64,7 +86,7 @@ mod tests {
             (Some((1, 10)), Some((1, 20))),
             (None, None),
         ] {
-            tap.press(start);
+            tap.press(start, false);
             assert!(!tap.release(end));
         }
     }

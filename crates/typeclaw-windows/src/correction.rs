@@ -187,6 +187,8 @@ mod tests {
         for (input, typed, expected) in [
             ("port", None, "зщке"),
             ("Port", None, "Зщке"),
+            ("ghbd", Some(PhysicalKey::D), "прив"),
+            ("ghbdtn", Some(PhysicalKey::N), "привет"),
             ("gjxt", Some(PhysicalKey::T), "поче"),
             ("gjxtve", Some(PhysicalKey::E), "почему"),
             ("hf,jnf", Some(PhysicalKey::F), "работа"),

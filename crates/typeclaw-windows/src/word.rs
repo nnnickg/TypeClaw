@@ -117,6 +117,13 @@ impl Snapshot {
         })
     }
 
+    pub fn confirms_prefix(&self, old: &Word, replacement: &str) -> bool {
+        replacement
+            .char_indices()
+            .skip(1)
+            .any(|(end, _)| self.confirms(old, &replacement[..end]))
+    }
+
     // Compare the surrounding text too. As the caret moves the bounded
     // samples can include more context on one side and less on the other.
     pub fn confirms(&self, old: &Word, inserted: &str) -> bool {
@@ -173,6 +180,9 @@ mod tests {
         assert!(Snapshot::new("xxa з".into(), " end!").confirms(&w, "з"));
         assert!(Snapshot::new(" зщке".into(), " end!").confirms(&w, "зщке"));
         assert!(!Snapshot::new("xxb з".into(), " end!").confirms(&w, "з"));
+        assert!(Snapshot::new("xxa з".into(), " end!").confirms_prefix(&w, "зщке"));
+        assert!(!Snapshot::new("xxa е".into(), " end!").confirms_prefix(&w, "зщке"));
+        assert!(!Snapshot::new("xxa з".into(), " new!").confirms_prefix(&w, "зщке"));
         assert!(!Snapshot::new(" зщке".into(), " end").confirms(
             &Snapshot::new("por".into(), "t").word(12).ok_or("word")?,
             "зщке"
@@ -277,6 +287,41 @@ mod tests {
                 .text,
             "po"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retyped_end_round_trips_after_either_deletion() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut engine, mut pair) = fixture()?;
+        for deletion in [Action::Backspace, Action::Delete] {
+            let mut token = Token::default();
+            let t = Action::Letter(Stroke {
+                key: PhysicalKey::T,
+                shift: false,
+                caps: false,
+            });
+            for action in [deletion, t, Action::Arm, Action::Manual] {
+                token.observe(1, 1, 0, action, 12);
+            }
+            let before = Snapshot::new("port".into(), "");
+            let word = before.word(12).ok_or("word")?;
+            assert!(token.plan(&mut engine, &pair, &word, false).is_none());
+            let converted = token
+                .plan(&mut engine, &pair, &word, true)
+                .ok_or("manual")?;
+            assert_eq!(converted.text, "зщке");
+            token.switched(2);
+            std::mem::swap(&mut pair.active, &mut pair.target);
+            let after = Snapshot::new(converted.text, "");
+            for action in [Action::Arm, Action::Manual] {
+                token.observe(1, 2, 0, action, 12);
+            }
+            let reverse = token
+                .plan(&mut engine, &pair, &after.word(12).ok_or("word")?, true)
+                .ok_or("reverse")?;
+            assert_eq!(reverse.text, "port");
+            std::mem::swap(&mut pair.active, &mut pair.target);
+        }
         Ok(())
     }
 

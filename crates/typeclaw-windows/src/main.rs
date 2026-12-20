@@ -14,6 +14,8 @@ mod host;
 mod layouts;
 #[cfg(any(windows, test))]
 mod readback;
+#[cfg(windows)]
+mod selection;
 #[cfg(any(windows, test))]
 mod timing;
 #[cfg(any(windows, test))]

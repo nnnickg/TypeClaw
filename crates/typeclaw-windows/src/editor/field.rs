@@ -256,7 +256,13 @@ impl Field {
     }
 
     pub fn validate(&self, ui: &IUIAutomation, request: &Request) -> Result<(), Reason> {
-        if request.current()? != self.hwnd {
+        request.current()?;
+        self.validate_identity(ui, request)?;
+        request.current().map(|_| ())
+    }
+
+    pub fn validate_identity(&self, ui: &IUIAutomation, request: &Request) -> Result<(), Reason> {
+        if request.same_context()? != self.hwnd {
             return Err(Reason::FocusChanged);
         }
         unsafe {
@@ -273,7 +279,7 @@ impl Field {
         if self.native {
             editable(self.hwnd).ok_or(Reason::Protected)?;
         }
-        request.current().map(|_| ())
+        request.same_context().map(|_| ())
     }
 
     pub fn writable(&self, range: &IUIAutomationTextRange) -> Result<(), Reason> {
@@ -334,6 +340,58 @@ fn check_focus(element: &IUIAutomationElement) -> Result<(), Reason> {
     Ok(())
 }
 
+// WebView hosts may surface a child rendering window before the focused
+// ancestor. A child alone is never proof of ownership.
+fn anchored(candidate: HWND, focus: HWND, root: HWND, depth: u32) -> Result<bool, Reason> {
+    if candidate.is_invalid() {
+        return Ok(false);
+    }
+    unsafe {
+        if candidate == focus
+            || (candidate == root && depth > 0 && !root.is_invalid())
+            || IsChild(candidate, focus).as_bool()
+        {
+            Ok(true)
+        } else if IsChild(focus, candidate).as_bool() {
+            Ok(false)
+        } else {
+            Err(Reason::FocusChanged)
+        }
+    }
+}
+
+#[test]
+fn rendering_child_needs_anchor_and_sibling_is_foreign() -> windows::core::Result<()> {
+    use windows::core::w;
+    unsafe {
+        let create = |parent: Option<HWND>| {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                if parent.is_some() { WS_CHILD } else { WS_POPUP },
+                0,
+                0,
+                20,
+                20,
+                parent,
+                None,
+                None,
+                None,
+            )
+        };
+        let root = create(None)?;
+        let focus = create(Some(root))?;
+        let child = create(Some(focus))?;
+        let sibling = create(Some(root))?;
+        assert_eq!(anchored(child, focus, root, 0), Ok(false));
+        assert_eq!(anchored(focus, focus, root, 1), Ok(true));
+        assert_eq!(anchored(sibling, focus, root, 1), Err(Reason::FocusChanged));
+        DestroyWindow(root)?;
+    }
+    Ok(())
+}
+
 // Web documents can expose many different focused elements with no HWND.
 // Require an accessible ancestor in this exact window, and inspect its role
 // chain for embedded terminals before asking for any text range.
@@ -368,7 +426,7 @@ fn check_ancestry(
             if config
                 .resolve_input_policy_view(&facts)
                 .disable_manual_switch
-                || role == "log"
+                || role.eq_ignore_ascii_case("log")
                 || class.to_ascii_lowercase().contains("xterm")
             {
                 return Err(Reason::Excluded);
@@ -376,14 +434,8 @@ fn check_ancestry(
             let parent = item
                 .CurrentNativeWindowHandle()
                 .map_err(|_| Reason::NoRange)?;
-            if !parent.is_invalid() {
-                if parent == hwnd
-                    || (parent == root && depth > 0 && !root.is_invalid())
-                    || IsChild(parent, hwnd).as_bool()
-                {
-                    return Ok(());
-                }
-                return Err(Reason::FocusChanged);
+            if anchored(parent, hwnd, root, depth)? {
+                return Ok(());
             }
             item = walker
                 .GetParentElement(&item)
