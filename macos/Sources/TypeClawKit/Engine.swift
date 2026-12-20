@@ -98,19 +98,45 @@ public final class TypeClawEngine {
         Int(typeclaw_engine_token_len(raw))
     }
 
-    public func convertEditedWord(_ text: String) -> String? {
-        guard !text.isEmpty else { return nil }
-        var result = ""
-        for scalar in text.unicodeScalars {
-            let value = typeclaw_engine_convert_edited_char(raw, scalar.value)
-            guard value != 0, let converted = UnicodeScalar(value) else { return nil }
-            result.unicodeScalars.append(converted)
-        }
-        return result
+    public var sampleRadius: Int { typeclaw_engine_sample_radius(raw) }
+    public var pendingDeleteCount: Int { Int(typeclaw_engine_pending_replacement_delete_count(raw)) }
+    public var queuedAutomatic: Bool { typeclaw_engine_queued_automatic(raw) != 0 }
+
+    public func correctionDelay(intervalUs: UInt64) -> Int {
+        Int(typeclaw_engine_delay_ms(raw, intervalUs))
+    }
+
+    public func prepareEdit(_ sample: [UInt16], caret: Int, retry: Bool = false) -> TcEditCheck {
+        typeclaw_engine_prepare_edit(raw, sample, sample.count, caret, retry ? 1 : 0)
+    }
+
+    public func checkSource(_ source: UInt64, elapsedMs: UInt64) -> TcEditCheck {
+        typeclaw_engine_check_source(raw, source, elapsedMs)
+    }
+
+    public func observeSpace() throws -> TypeClawObservationAction {
+        try observe(event: TcEvent(tag: UInt8(TC_EVENT_SPACE), physical: 0, modifiers: 0, codepoint: 0))
+    }
+
+    public func confirmSource(_ source: UInt64) -> Bool {
+        typeclaw_engine_confirm_source(raw, source) != 0
+    }
+
+    public func forgetToggle() {
+        typeclaw_engine_forget_toggle(raw)
+    }
+
+    public func observeForwardDelete() throws {
+        _ = try observe(event: TcEvent(tag: UInt8(TC_EVENT_DELETE), physical: 0, modifiers: 0, codepoint: 0))
+    }
+
+    public func observeArrow(left: Bool) throws {
+        let tag = UInt8(left ? TC_EVENT_LEFT : TC_EVENT_RIGHT)
+        _ = try observe(event: TcEvent(tag: tag, physical: 0, modifiers: 0, codepoint: 0))
     }
 
     public func takePendingReplacement() -> TypeClawReplacement? {
-        let deleteCount = Int(typeclaw_engine_pending_replacement_delete_count(raw))
+        let deleteCount = pendingDeleteCount
         let length = Int(typeclaw_engine_pending_replacement_utf8_len(raw))
         let inverseText = copyPendingReplacementInverseText()
         guard deleteCount > 0, length > 0 else {

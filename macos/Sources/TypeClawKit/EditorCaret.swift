@@ -1,11 +1,26 @@
 import ApplicationServices
 import Carbon
 import Foundation
+import TypeClawFFI
+
+/// One bounded AX read. Rust owns word boundaries and the edit interval.
+public struct EditorSample {
+    public let element: AXUIElement
+    public let position: Int
+    public let units: [UInt16]
+    public let caret: Int
+    fileprivate let count: Int
+
+    public func follows(_ previous: EditorSample) -> Bool {
+        CFEqual(element, previous.element) && position == previous.position + 1
+    }
+}
 
 /// Validate a bounded range, never fetch the field's full value.
 public struct EditorCaret {
     public let element: AXUIElement
     private let original: String
+    private let sample: EditorSample
     private let end: Int
     private let position: Int
 
@@ -34,40 +49,27 @@ public struct EditorCaret {
         return range
     }
 
-    // Only an explicit manual switch after deletion may inspect both sides of
-    // the caret. Require a complete word within the configured UTF-16 bound.
-    public static func editedWord(_ element: AXUIElement, limit: Int) -> (text: String, trailing: Int)? {
+    public static func capture(_ element: AXUIElement, radius: Int) -> EditorSample? {
         var total: CFTypeRef?
         guard let range = selection(element), range.length == 0,
               AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
               let count = total as? Int, range.location <= count else { return nil }
-        let start = max(0, range.location - limit - 1)
-        let end = min(count, range.location + limit + 1)
-        if end == start { return ("", 0) }
-        guard let sample = string(element, start, end - start), sample.utf16.count == end - start else { return nil }
-        return word(in: sample, caret: range.location - start, limit: limit)
+        let start = max(0, range.location - radius)
+        let end = min(count, range.location + radius)
+        let text = end == start ? "" : string(element, start, end - start)
+        guard let text, text.utf16.count == end - start else { return nil }
+        return EditorSample(element: element, position: range.location, units: Array(text.utf16),
+                            caret: range.location - start, count: count)
     }
 
-    static func word(in sample: String, caret: Int, limit: Int) -> (text: String, trailing: Int)? {
-        let text = sample as NSString
-        guard (0...text.length).contains(caret) else { return nil }
-        let boundary = CharacterSet.whitespacesAndNewlines
-        let left = text.rangeOfCharacter(from: boundary, options: .backwards, range: NSRange(location: 0, length: caret))
-        let right = text.rangeOfCharacter(from: boundary, range: NSRange(location: caret, length: text.length - caret))
-        let start = left.location == NSNotFound ? 0 : NSMaxRange(left)
-        let end = right.location == NSNotFound ? text.length : right.location
-        guard end - start <= limit else { return nil }
-        return (text.substring(with: NSRange(location: start, length: end - start)), end - caret)
-    }
-
-    public init?(_ element: AXUIElement, expecting text: String, trailing: Int = 0) {
-        guard let range = Self.selection(element), range.length == 0 else { return nil }
-        self.element = element
+    public init?(_ sample: EditorSample, expecting text: String, trailing: Int) {
+        self.sample = sample
+        element = sample.element
+        position = sample.position
         original = text
-        guard (0...text.utf16.count).contains(trailing) else { return nil }
-        position = range.location
         end = position + trailing
-        guard matches(text) else { return nil }
+        // Nonempty edits recheck the live sample immediately before selecting.
+        if text.isEmpty, !matches(original, location: position) { return nil }
     }
 
     private static func string(_ element: AXUIElement, _ location: Int, _ length: Int) -> String? {
@@ -79,38 +81,76 @@ public struct EditorCaret {
         return value as? String
     }
 
-    public func matches(_ text: String) -> Bool {
-        matches(text, location: position)
+    private func matches(_ text: String, location: Int) -> Bool {
+        guard let selection = Self.selection(element),
+              selection.location == location, selection.length == 0 else { return false }
+        return readWord()?.elementsEqual(text.utf16) == true
     }
 
-    private func matches(_ text: String, location: Int, selected: Bool = false) -> Bool {
-        let length = text.utf16.count
-        let start = end - length
+    private func readWord() -> ArraySlice<UInt16>? {
+        let length = original.utf16.count
+        let offset = position - sample.caret
+        let upper = end - offset
+        let lower = upper - length
         var total: CFTypeRef?
-        guard start >= 0, let selection = Self.selection(element),
-              selection.location == location, selection.length == (selected ? length : 0),
+        guard lower >= 0, upper <= sample.units.count,
               AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
-              let count = total as? Int, count >= end,
-              start == 0 || Self.string(element, start - 1, 1)?.first?.isWhitespace == true,
-              count == end || Self.string(element, end, 1)?.first?.isWhitespace == true else { return false }
-        return text.isEmpty || Self.string(element, start, length)?.utf16.elementsEqual(text.utf16) == true
+              total as? Int == sample.count else { return nil }
+        if sample.units.isEmpty { return [] }
+        guard let actual = Self.string(element, offset, sample.units.count) else { return nil }
+        let units = Array(actual.utf16)
+        guard units.count == sample.units.count,
+              units[..<lower].elementsEqual(sample.units[..<lower]),
+              units[upper...].elementsEqual(sample.units[upper...]) else { return nil }
+        return units[lower..<upper]
     }
 
     func requestSelection() -> Bool {
         let length = original.utf16.count
-        return length > 0 && matches(original) && setSelection(end - length, length)
+        return length > 0 && matches(original, location: position) && setSelection(end - length, length)
     }
 
     // A successful setter only acknowledges the request. Chromium may
     // continue to report the exact previous state for several milliseconds.
+    private func readback(from prior: CFRange, _ before: String,
+                          to expected: CFRange, _ after: String) -> EditReadback {
+        Self.readback(from: prior, before, to: expected, after,
+                      selection: { Self.selection(element) }, content: readWord)
+    }
+
+    static func readback(from prior: CFRange, _ before: String,
+                         to expected: CFRange, _ after: String,
+                         selection: () -> CFRange?, content: () -> ArraySlice<UInt16>?) -> EditReadback {
+        func matches(_ range: CFRange?, _ target: CFRange) -> Bool {
+            range?.location == target.location && range?.length == target.length
+        }
+        let range = selection()
+        let wasPrior = matches(range, prior)
+        let atTarget = matches(range, expected)
+        guard wasPrior || atTarget, let units = content() else { return .invalid }
+        let old = units.elementsEqual(before.utf16)
+        let new = units.elementsEqual(after.utf16)
+        // Content can change between the two AX calls. Only recheck the
+        // destination caret when the word already matches exactly.
+        let rechecked = !atTarget && !old && new && expected.length == 0 && matches(selection(), expected)
+        switch typeclaw_edit_classify(wasPrior ? 1 : 0, atTarget ? 1 : 0, old ? 1 : 0,
+                                     new ? 1 : 0, rechecked ? 1 : 0) {
+        case UInt8(TC_READ_PENDING): return .pending
+        case UInt8(TC_READ_CONFIRMED): return .confirmed
+        default: return .invalid
+        }
+    }
+
+    private var word: CFRange { CFRange(location: end - original.utf16.count, length: original.utf16.count) }
+    private var caret: CFRange { CFRange(location: position, length: 0) }
+    private var inserted: CFRange { CFRange(location: end, length: 0) }
+
     func selectionState() -> EditReadback {
-        if matches(original) { return .pending }
-        return matches(original, location: end - original.utf16.count, selected: true) ? .confirmed : .invalid
+        readback(from: caret, original, to: word, original)
     }
 
     func insertionState(_ text: String) -> EditReadback {
-        if matches(original, location: end - original.utf16.count, selected: true) { return .pending }
-        return matches(text, location: end) ? .confirmed : .invalid
+        readback(from: word, original, to: inserted, text)
     }
 
     var needsRestoration: Bool { position != end }
@@ -120,8 +160,7 @@ public struct EditorCaret {
     }
 
     func restoredState(_ text: String) -> EditReadback {
-        if matches(text, location: end) { return .pending }
-        return matches(text) ? .confirmed : .invalid
+        readback(from: inserted, text, to: caret, text)
     }
 
     private func setSelection(_ location: Int, _ length: Int) -> Bool {

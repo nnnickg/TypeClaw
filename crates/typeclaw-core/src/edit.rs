@@ -1,4 +1,4 @@
-//! Editor timing shared by the native hosts. Delays apply to queued work only.
+//! Bounded editor snapshots and timing shared by both native hosts.
 pub const READBACK_TIMEOUT_MS: u32 = 150;
 
 /// Give a burst time to finish before selecting what may be a word prefix.
@@ -20,9 +20,139 @@ pub fn readback_delay_ms(attempt: u32) -> u32 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Word<'a> {
+    prefix: &'a str,
+    limit: usize,
+    suffix: &'a str,
+    pub text: &'a str,
+    pub trailing: usize,
+}
+
+// Both samples include one extra character to distinguish a complete word
+// from the tail of a token longer than the configured maximum.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    text: String,
+    caret: usize,
+}
+
+impl Snapshot {
+    pub fn new(mut left: String, right: &str) -> Self {
+        let caret = left.len();
+        left.push_str(right);
+        Self { text: left, caret }
+    }
+
+    pub fn from_utf16(sample: &[u16], caret: usize) -> Option<Self> {
+        let (left, right) = sample.split_at_checked(caret)?;
+        Some(Self::new(
+            String::from_utf16(left).ok()?,
+            &String::from_utf16(right).ok()?,
+        ))
+    }
+
+    /// Include the verified space in the same edit. Otherwise the next
+    /// physical key could land between the replacement and its delimiter.
+    pub(crate) fn through_space(&self, limit: usize) -> Option<Word<'_>> {
+        let (left, right) = self.text.split_at(self.caret);
+        let prior = left.strip_suffix([' ', '\u{a0}'])?;
+        let head = prior.rsplit(char::is_whitespace).next()?;
+        if head.is_empty() || head.encode_utf16().count() > limit {
+            return None;
+        }
+        let start = prior.len() - head.len();
+        Some(Word {
+            prefix: &left[..start],
+            text: &left[start..],
+            suffix: right,
+            trailing: 0,
+            limit: limit + 2,
+        })
+    }
+
+    /// A whole-value setter can reset the caret to either boundary.
+    pub fn whole_trailing(&self, expected: &str) -> Option<usize> {
+        (self.text == expected).then(|| self.text[self.caret..].encode_utf16().count())
+    }
+
+    pub fn word(&self, limit: usize) -> Option<Word<'_>> {
+        let (left, right) = self.text.split_at(self.caret);
+        let head = left.rsplit(char::is_whitespace).next()?;
+        let tail = right.split(char::is_whitespace).next()?;
+        let text = &self.text[self.caret - head.len()..self.caret + tail.len()];
+        (text.encode_utf16().count() <= limit).then_some(Word {
+            limit: limit + 1,
+            prefix: &left[..left.len() - head.len()],
+            suffix: &right[tail.len()..],
+            text,
+            trailing: tail.encode_utf16().count(),
+        })
+    }
+
+    /// When the editor also restored the caret, the bounded context must
+    /// match on both sides without allowing any clipping adjustment.
+    pub fn confirms_restored(&self, old: &Word, replacement: &str) -> bool {
+        let (left, right) = self.text.split_at(self.caret);
+        let Some(head) = left.strip_prefix(old.prefix) else {
+            return false;
+        };
+        let Some(tail) = right.strip_suffix(old.suffix) else {
+            return false;
+        };
+        tail.encode_utf16().count() == old.trailing && replacement.strip_prefix(head) == Some(tail)
+    }
+
+    // Compare the surrounding text too. As the caret moves the bounded
+    // samples can include more context on one side and less on the other.
+    pub fn confirms(&self, old: &Word, inserted: &str) -> bool {
+        let (left, right) = self.text.split_at(self.caret);
+        let Some(prefix) = left.strip_suffix(inserted) else {
+            return false;
+        };
+        let old_head = old.text.encode_utf16().count() - old.trailing;
+        let old_left = old.prefix.encode_utf16().count() + old_head;
+        let old_right = old.suffix.encode_utf16().count() + old.trailing;
+        let left_ok = prefix == old.prefix
+            || (old_left == old.limit && prefix.ends_with(old.prefix))
+            || (left.encode_utf16().count() == old.limit && old.prefix.ends_with(prefix));
+        left_ok
+            && (right == old.suffix || (old_right == old.limit && right.starts_with(old.suffix)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_word_requires_exact_context_and_caret() -> Result<(), &'static str> {
+        let before = Snapshot::new("before por".into(), "t after");
+        let word = before.word(32).ok_or("word")?;
+        assert!(Snapshot::new("before tes".into(), "t after").confirms_restored(&word, "test"));
+        for (left, right) in [
+            ("before test", " after"),
+            ("before tes", "t other"),
+            ("other tes", "t after"),
+            ("before tes", "ttext after"),
+        ] {
+            assert!(!Snapshot::new(left.into(), right).confirms_restored(&word, "test"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn readback_only_allows_context_to_change_at_a_clipped_edge() -> Result<(), &'static str> {
+        let s = Snapshot::new("a por".into(), "t end");
+        let w = s.word(4).ok_or("word")?;
+        assert!(Snapshot::new("xxa з".into(), " end!").confirms(&w, "з"));
+        assert!(Snapshot::new(" зщке".into(), " end!").confirms(&w, "зщке"));
+        assert!(!Snapshot::new("xxb з".into(), " end!").confirms(&w, "з"));
+        assert!(!Snapshot::new(" зщке".into(), " end").confirms(
+            &Snapshot::new("por".into(), "t").word(12).ok_or("word")?,
+            "зщке"
+        ));
+        Ok(())
+    }
 
     #[test]
     fn only_rapid_automatic_edits_wait_for_a_pause() {
@@ -39,5 +169,31 @@ mod tests {
             [1, 2, 4, 8, 12, 12, 0, 0]
         );
         assert_eq!(readback_delay_ms(u32::MAX), 0);
+    }
+
+    #[test]
+    fn utf16_editor_samples_preserve_both_sides_without_splitting_a_scalar()
+    -> Result<(), &'static str> {
+        let units: Vec<_> = "💡 pot end".encode_utf16().collect();
+        for position in 3..=6 {
+            let s = Snapshot::from_utf16(&units, position).ok_or("sample")?;
+            let word = s.word(3).ok_or("word")?;
+            assert_eq!((word.text, word.trailing), ("pot", 6 - position));
+            assert!(s.word(2).is_none());
+        }
+        assert!(Snapshot::from_utf16(&units, 1).is_none());
+        assert!(Snapshot::from_utf16(&units, units.len() + 1).is_none());
+        assert_eq!(
+            Snapshot::new("port ".into(), "")
+                .word(4)
+                .ok_or("empty")?
+                .text,
+            ""
+        );
+        assert_eq!(
+            Snapshot::new(String::new(), "word ").whole_trailing("word "),
+            Some(5)
+        );
+        Ok(())
     }
 }

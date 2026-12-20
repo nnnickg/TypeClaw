@@ -165,10 +165,39 @@ final class TextReplacerTests: XCTestCase {
         }
     }
 
+    func testInsertionBetweenSelectionAndTextReadsRequiresExactNewCaretAndWord() {
+        let selected = CFRange(location: 2, length: 4)
+        let end = CFRange(location: 6, length: 0)
+        for (word, range, accepted) in [("зщке", end, true), ("зщке", selected, false),
+                                        ("зщке", CFRange(location: 5, length: 0), false),
+                                        ("зщк?", end, false), ("portзщке", end, false)] {
+            var reads = [selected, range]
+            let state = EditorCaret.readback(from: selected, "port", to: end, "зщке",
+                                             selection: { reads.removeFirst() },
+                                             content: { ArraySlice(word.utf16) })
+            XCTAssertEqual(state, accepted ? .confirmed : .invalid)
+        }
+    }
+
+    func testReadyInsertionCommitsBeforeNextKeyCancelsPendingWork() {
+        let editor = EventPoster()
+        var queue: [DispatchWorkItem] = []
+        var switches = 0
+        let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
+        replacer.replace(reason: "test", range: editor, with: "зщке", isStillValid: { true },
+                         didPost: { switches += 1 })
+        queue.removeFirst().perform()
+        replacer.cancelPending(reason: "newInput")
+        XCTAssertEqual(editor.postedText, ["зщке"])
+        XCTAssertEqual(switches, 1)
+        XCTAssertTrue(queue.isEmpty)
+    }
+
     func testNewInputCancelsDelayedSelectionOrInsertion() {
         for pendingSelection in [true, false] {
             let editor = EventPoster()
             if pendingSelection { editor.selectionReads = [.pending, .confirmed] }
+            else { editor.insertionReads = [.pending, .confirmed] }
             var queue: [DispatchWorkItem] = []
             let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
             replacer.replace(reason: "test", range: editor, with: "зщке", isStillValid: { true },
@@ -177,6 +206,38 @@ final class TextReplacerTests: XCTestCase {
             replacer.cancelPending(reason: "newInput")
             while !queue.isEmpty { queue.removeFirst().perform() }
             XCTAssertEqual(editor.postedText.count, pendingSelection ? 0 : 1)
+        }
+    }
+
+    func testSharedEditContract() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let file = root.appendingPathComponent("docs/edit-contract.tsv")
+        let cases = try String(contentsOf: file, encoding: .utf8)
+            .split(separator: "\n").filter { !$0.hasPrefix("#") }
+        XCTAssertFalse(cases.isEmpty)
+        func observations(_ field: Substring) -> [EditReadback] {
+            field.map { $0 == "c" ? .confirmed : ($0 == "p" ? .pending : .invalid) }
+        }
+        for row in cases {
+            let parts = row.split(separator: "\t")
+            guard parts.count == 7 else { return XCTFail("Invalid transaction case") }
+            let editor = EventPoster()
+            editor.selectionReads = observations(parts[1])
+            editor.insertionReads = observations(parts[2])
+            editor.needsRestoration = parts[3] != "-"
+            editor.restorationReads = observations(parts[3])
+            var switches = 0
+            var abandoned = 0
+            immediateReplacer(poster: editor).replace(
+                reason: "test", range: editor, with: "test", isStillValid: { true },
+                didAbandon: { abandoned += 1 }, didPost: { switches += 1 })
+            XCTAssertEqual(editor.selections, 1, String(parts[0]))
+            XCTAssertEqual(editor.postedText.count, Int(parts[4]) ?? -1, String(parts[0]))
+            XCTAssertEqual(editor.restores, Int(parts[5]) ?? -1, String(parts[0]))
+            XCTAssertEqual(switches, Int(parts[6]) ?? -1, String(parts[0]))
+            XCTAssertEqual(abandoned + switches, 1, String(parts[0]))
         }
     }
 

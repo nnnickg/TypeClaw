@@ -4,16 +4,16 @@ use crate::{
     editor,
     layouts::{self, Layouts},
     timing::{self, METRICS},
-    word::Action,
 };
 use std::cell::RefCell;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
     mpsc::{self, SyncSender},
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use typeclaw_core::typing::Action;
 use typeclaw_core::{Engine, data::LanguageBundle, sources::Stroke};
 use typeclaw_host_config::{HostEnvironment, ResolvedHostConfig};
 use windows::{
@@ -22,13 +22,57 @@ use windows::{
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{Accessibility::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::{Interface, PCWSTR, w},
 };
 
-static WORK: OnceLock<SyncSender<Request>> = OnceLock::new();
+enum Work {
+    Edit(Request),
+    Sample {
+        ticket: u64,
+        focus: crate::stages::Focus,
+        arrival: crate::stages::Arrival,
+    },
+}
+
+static WORK: OnceLock<SyncSender<Work>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-static ARMED: AtomicU64 = AtomicU64::new(0);
+static MANUAL: AtomicU64 = AtomicU64::new(0);
+static VERIFIED: Mutex<Option<Surface>> = Mutex::new(None);
+
+// This short-lived hint only controls native menu suppression. It cannot
+// authorize reading or editing a field.
+#[derive(Clone, Copy)]
+struct Surface {
+    id: (usize, usize),
+    switching_to: Option<usize>,
+    boundary: u64,
+    generation: u64,
+    at: Instant,
+}
+
+impl Surface {
+    fn matches(self, id: (usize, usize), boundary: u64, generation: u64, at: Instant) -> bool {
+        self.id.0 == id.0
+            && (self.id.1 == id.1 || self.switching_to == Some(id.1))
+            && self.boundary == boundary
+            && (self.generation == generation || self.generation.wrapping_add(1) == generation)
+            && at.saturating_duration_since(self.at) < Duration::from_millis(500)
+    }
+}
+
+fn verified(id: (usize, usize), now: Instant) -> bool {
+    VERIFIED.try_lock().is_ok_and(|slot| {
+        slot.is_some_and(|s| {
+            s.matches(
+                id,
+                BOUNDARY.load(Ordering::Acquire),
+                GENERATION.load(Ordering::Acquire),
+                now,
+            )
+        })
+    })
+}
 static BOUNDARY: AtomicU64 = AtomicU64::new(0);
 
 fn source(hwnd: HWND) -> usize {
@@ -41,6 +85,7 @@ fn source(hwnd: HWND) -> usize {
     }
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub boundary: u64,
     pub hkl: usize,
@@ -48,17 +93,39 @@ pub struct Request {
     focus: usize,
     pub created: Instant,
     pub action: Action,
+    pub alt_unverified: bool,
 }
 
 impl Request {
-    pub fn arm(&self) {
-        ARMED.store(self.generation, Ordering::Release);
+    #[cfg(test)]
+    pub fn fixture(hwnd: HWND) -> Self {
+        Self {
+            generation: GENERATION.load(Ordering::Acquire),
+            hkl: source(hwnd),
+            boundary: BOUNDARY.load(Ordering::Acquire),
+            focus: hwnd.0 as usize,
+            action: Action::Manual,
+            alt_unverified: false,
+            created: Instant::now(),
+        }
+    }
+
+    pub fn remember(&self, active: usize, switching_to: Option<usize>) {
+        if let Ok(mut slot) = VERIFIED.lock() {
+            *slot = Some(Surface {
+                id: (self.focus, active),
+                switching_to,
+                boundary: self.boundary,
+                generation: self.generation,
+                at: self.created,
+            });
+        }
     }
 
     pub fn same_context(&self) -> Result<HWND, Reason> {
-        let hwnd = focus().ok_or(Reason::FocusChanged)?;
+        let hwnd = focus().ok_or(Reason::FocusUnavailable)?;
         if hwnd.0 as usize != self.focus {
-            return Err(Reason::FocusChanged);
+            return Err(Reason::WindowChanged);
         }
         if source(hwnd) != self.hkl
             || BOUNDARY.load(Ordering::Acquire) != self.boundary
@@ -69,9 +136,22 @@ impl Request {
         Ok(hwnd)
     }
 
+    // A candidate for post-write checks only. Preserve the original source,
+    // input generation, boundary and expiry even if the HWND has changed.
+    pub fn value_candidate(&self, hwnd: HWND) -> Result<Self, Reason> {
+        let candidate = Self {
+            focus: hwnd.0 as usize,
+            ..*self
+        };
+        candidate.current()?;
+        Ok(candidate)
+    }
+
     pub fn current(&self) -> Result<HWND, Reason> {
         let hwnd = self.same_context()?;
-        if GENERATION.load(Ordering::Acquire) != self.generation {
+        if GENERATION.load(Ordering::Acquire) != self.generation
+            || crate::selection::EDIT.cancelled()
+        {
             return Err(Reason::StaleRequest);
         }
         Ok(hwnd)
@@ -80,8 +160,8 @@ impl Request {
     fn wait_for_input(
         &self,
         delay_ms: u32,
-        rx: &mpsc::Receiver<Request>,
-        next: &mut Option<Request>,
+        rx: &mpsc::Receiver<Work>,
+        next: &mut Option<Work>,
     ) -> Result<(), Reason> {
         // A new letter or Alt-down interrupts the delay. Keep it for the
         // next iteration so the worker observes every stroke in order.
@@ -117,15 +197,19 @@ fn alt_down_preempts_a_pending_burst_without_losing_the_request() -> Result<(), 
         focus: 0,
         created: Instant::now(),
         action,
+        alt_unverified: false,
     };
     let previous = request(Action::Backspace, 1);
-    tx.send(request(Action::Arm, 2)).map_err(|_| "queue")?;
+    tx.send(Work::Edit(request(Action::Arm, 2)))
+        .map_err(|_| "queue")?;
     let mut next = None;
     assert_eq!(
         previous.wait_for_input(500, &rx, &mut next),
         Err(Reason::StaleRequest)
     );
-    let next = next.ok_or("lost Alt-down")?;
+    let Some(Work::Edit(next)) = next else {
+        return Err("lost Alt-down");
+    };
     assert_eq!((next.action, next.generation), (Action::Arm, 2));
     Ok(())
 }
@@ -142,20 +226,44 @@ pub(crate) fn focus() -> Option<HWND> {
         .then_some(info.hwndFocus)
 }
 
-fn schedule(hwnd: HWND, action: Action, created: Instant) {
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+fn next_generation(counter: &AtomicU64, action: Action) -> u64 {
+    // The release and the queued Alt-down must identify the same gesture.
+    if action == Action::Manual {
+        counter.load(Ordering::Acquire)
+    } else {
+        counter.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+#[test]
+fn quick_release_keeps_the_pending_arm_valid_until_another_action() {
+    let counter = AtomicU64::new(0);
+    let arm = next_generation(&counter, Action::Arm);
+    let release = next_generation(&counter, Action::Manual);
+    assert_eq!(arm, release);
+    assert_ne!(arm, next_generation(&counter, Action::Backspace));
+    assert_ne!(arm, next_generation(&counter, Action::Arm));
+}
+
+fn schedule(hwnd: HWND, action: Action, created: Instant, alt_unverified: bool) {
+    let generation = next_generation(&GENERATION, action);
+    if action == Action::Manual {
+        MANUAL.store(generation, Ordering::Release);
+    }
     if let Some(sender) = WORK.get()
         && sender
-            .try_send(Request {
+            .try_send(Work::Edit(Request {
                 generation,
                 hkl: source(hwnd),
                 boundary: BOUNDARY.load(Ordering::Acquire),
                 focus: hwnd.0 as usize,
                 action,
+                alt_unverified,
                 created,
-            })
+            }))
             .is_err()
     {
+        MANUAL.store(0, Ordering::Release);
         BOUNDARY.fetch_add(1, Ordering::AcqRel);
         if let Some(t) = METRICS.get() {
             t.dropped.fetch_add(1, Ordering::Relaxed);
@@ -219,8 +327,11 @@ fn release_without_menu() -> bool {
 
 fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
     match VIRTUAL_KEY(key.vkCode as u16) {
+        VK_SPACE if !extended && !held(&[VK_SHIFT]) => Some(Action::Space),
         VK_BACK => Some(Action::Backspace),
         VK_DELETE => Some(Action::Delete),
+        VK_LEFT if extended && !held(&[VK_SHIFT]) => Some(Action::Left),
+        VK_RIGHT if extended && !held(&[VK_SHIFT]) => Some(Action::Right),
         _ if extended => None,
         _ => Some(Action::Letter(Stroke {
             key: layouts::physical(key.scanCode)?,
@@ -232,10 +343,41 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
 
 fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     let injected = key.flags.contains(LLKHF_INJECTED);
+    if injected && let Some(block) = crate::batch::filter(key.dwExtraInfo) {
+        return block;
+    }
     if injected && key.dwExtraInfo == MENU_MASK {
         return false;
     }
     let extended = key.flags.contains(LLKHF_EXTENDED);
+    let sample = if down && !injected {
+        crate::stages::take_watch(|| {
+            !extended
+                && key.vkCode != u32::from(VK_SPACE.0)
+                && layouts::physical(key.scanCode).is_some()
+                && !shortcut()
+        })
+        .map(|ticket| (ticket, crate::stages::Focus::current()))
+    } else {
+        None
+    };
+    let sampled_at = sample.map(|_| Instant::now());
+    let report = || {
+        if let Some((ticket, focus)) = sample
+            && let Some(tx) = WORK.get()
+        {
+            let arrival = crate::stages::Arrival {
+                focus,
+                at: started,
+                wait_us: sampled_at.map_or(0, |time| time.elapsed().as_micros() as u64),
+            };
+            let _ = tx.try_send(Work::Sample {
+                ticket,
+                focus: crate::stages::Focus::current(),
+                arrival,
+            });
+        }
+    };
     if !injected && !extended && [VK_LMENU, VK_MENU].contains(&VIRTUAL_KEY(key.vkCode as u16)) {
         let hwnd = if held(&[
             VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RMENU, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
@@ -246,25 +388,36 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         };
         let id = hwnd.map(|h| (h.0 as usize, source(h)));
         if down {
-            ALT.with_borrow_mut(|tap| tap.press(id));
-            ARMED.store(0, Ordering::Release);
+            let pending = MANUAL.load(Ordering::Acquire);
+            // A new generation during readback can strand converted
+            // text on the original layout, even for an automatic edit.
+            let duplicate = (crate::selection::EDIT.committed()
+                || (pending != 0 && pending == GENERATION.load(Ordering::Acquire)))
+                && id.is_some_and(|id| verified(id, started));
+            if !ALT.with_borrow_mut(|tap| tap.press(id, duplicate)) || duplicate {
+                return false;
+            }
             if let Some(hwnd) = hwnd {
-                schedule(hwnd, Action::Arm, started);
+                schedule(hwnd, Action::Arm, started, false);
             } else {
                 GENERATION.fetch_add(1, Ordering::AcqRel);
             }
         } else if ALT.with_borrow_mut(|tap| tap.release(id))
-            && let Some(hwnd) = hwnd
+            && let (Some(hwnd), Some(id)) = (hwnd, id)
         {
-            let armed = ARMED.swap(0, Ordering::AcqRel);
-            if armed == 0 || armed != GENERATION.load(Ordering::Acquire) {
+            let mask = verified(id, started);
+            if !mask {
                 record(Reason::AltUnverified);
-            } else if release_without_menu() {
-                schedule(hwnd, Action::Manual, started);
-                return true;
             }
+            let masked = mask && release_without_menu();
+            if !ALT.with_borrow(|tap| tap.duplicate()) && (!mask || masked) {
+                schedule(hwnd, Action::Manual, started, !mask);
+            }
+            return masked;
         }
     } else {
+        let _input = down.then(|| crate::selection::EDIT.incoming());
+        report();
         ALT.with_borrow_mut(AltTap::cancel);
         if down
             && !injected
@@ -272,7 +425,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             && let Some(action) = action(key, extended)
             && let Some(hwnd) = eligible_focus()
         {
-            schedule(hwnd, action, started);
+            schedule(hwnd, action, started, false);
         } else if down {
             if ![VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CAPITAL]
                 .contains(&VIRTUAL_KEY(key.vkCode as u16))
@@ -285,18 +438,18 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     false
 }
 
-// Never block the keyboard on UI Automation or editor calls.
+// UI Automation and editor calls stay on the worker. Measure collision waits too.
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let started = Instant::now();
         let key = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-        let handled = handle_key(
-            key,
-            matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN),
-            started,
-        );
+        let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let handled = handle_key(key, down, started);
         if let Some(t) = METRICS.get() {
-            t.hook.elapsed(started);
+            t.hook.record_sample(
+                started,
+                (down && !key.flags.contains(LLKHF_INJECTED)).then_some(&t.physical_down),
+            );
         }
         if handled {
             return LRESULT(1);
@@ -314,9 +467,33 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
+#[test]
+fn worker_limits_provider_timeouts() -> windows::core::Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let settings: IUIAutomation2 = automation_client()?.cast()?;
+        assert_eq!(settings.ConnectionTimeout()?, 150);
+        assert_eq!(settings.TransactionTimeout()?, 150);
+        drop(settings);
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn automation_client() -> windows::core::Result<IUIAutomation> {
+    unsafe {
+        let ui: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        let settings: IUIAutomation2 = ui.cast()?;
+        settings.SetConnectionTimeout(150)?;
+        settings.SetTransactionTimeout(150)?;
+        Ok(ui)
+    }
+}
+
 fn worker(
     config: ResolvedHostConfig,
-    rx: mpsc::Receiver<Request>,
+    rx: mpsc::Receiver<Work>,
+    mut log: Option<std::fs::File>,
     ready: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let bundle = if config.secondary_language == "uk" && config.data_directory.is_none() {
@@ -331,15 +508,40 @@ fn worker(
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
             .map_err(|e| e.to_string())?;
-        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?
+        automation_client().map_err(|e| e.to_string())?
     };
     ready.send(Ok(())).map_err(|e| e.to_string())?;
     let mut session = editor::Session::default();
+    let mut attempts = crate::stages::Attempts::default();
     let mut next = None;
-    while let Some(request) = next.take().or_else(|| rx.recv().ok()) {
+    while let Some(work) = next.take().or_else(|| rx.recv().ok()) {
+        let request = match work {
+            Work::Edit(request) => request,
+            Work::Sample {
+                ticket,
+                focus,
+                arrival,
+            } => {
+                if let Some(file) = log.as_mut()
+                    && attempts
+                        .next_key(file, ticket, focus, arrival, |field| {
+                            session.same_field(&ui, field)
+                        })
+                        .is_err()
+                {
+                    log = None;
+                }
+                continue;
+            }
+        };
+        crate::selection::EDIT.reset_collision();
         let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine, |delay| {
             request.wait_for_input(delay, &rx, &mut next)
         });
+        if request.action == Action::Manual {
+            let _ =
+                MANUAL.compare_exchange(request.generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
         if let Some(t) = METRICS.get() {
             match result {
                 Ok(true) => t.corrected.elapsed(request.created),
@@ -347,10 +549,9 @@ fn worker(
                 Ok(false) => {}
             }
         }
+        crate::stages::report(&mut log, &mut attempts, &request, session.trace, result);
         if let Err(reason) = result {
-            if !matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_)) {
-                session.reset();
-            }
+            session.reject(request.action, reason);
             record(reason);
         }
     }
@@ -390,10 +591,11 @@ pub fn run() -> Result<(), String> {
     let mut env = HostEnvironment::from_process();
     env.home = std::env::var_os("USERPROFILE").map(Into::into).or(env.home);
     let config = ResolvedHostConfig::load_with_environment(None, &env)?;
-    let (tx, rx) = mpsc::sync_channel(8);
+    let log = crate::stages::open().map_err(|e| format!("Cannot create stage log. {e}"))?;
+    let (tx, rx) = mpsc::sync_channel(64);
     let (ready, status) = mpsc::channel();
     thread::spawn(move || {
-        if let Err(e) = worker(config, rx, ready.clone()) {
+        if let Err(e) = worker(config, rx, log, ready.clone()) {
             let _ = ready.send(Err(e));
         }
     });
@@ -465,4 +667,92 @@ fn message_loop() -> windows::core::Result<()> {
         let _ = UnhookWindowsHookEx(clicks);
         result
     }
+}
+
+#[test]
+fn menu_hint_is_bound_to_recent_verified_input() {
+    let at = Instant::now();
+    let surface = Surface {
+        id: (1, 2),
+        switching_to: None,
+        boundary: 3,
+        generation: 4,
+        at,
+    };
+    assert!(surface.matches((1, 2), 3, 5, at));
+    assert!(!surface.matches((2, 2), 3, 5, at));
+    assert!(!surface.matches((1, 3), 3, 5, at));
+    assert!(!surface.matches((1, 2), 4, 5, at));
+    assert!(!surface.matches((1, 2), 3, 6, at));
+    assert!(!surface.matches((1, 2), 3, 5, at + Duration::from_secs(1)));
+}
+
+#[test]
+fn quick_second_tap_can_straddle_the_confirmed_layout_change() {
+    let at = Instant::now();
+    let pending = Surface {
+        id: (1, 10),
+        switching_to: Some(20),
+        boundary: 3,
+        generation: 4,
+        at,
+    };
+    let mut tap = AltTap::default();
+    assert!(tap.press(Some((1, 10)), pending.matches((1, 10), 3, 4, at)));
+    assert!(pending.matches((1, 20), 3, 4, at));
+    assert!(!pending.matches((1, 30), 3, 4, at));
+    assert!(!pending.matches((2, 20), 3, 4, at));
+    let confirmed = Surface {
+        id: (1, 20),
+        switching_to: None,
+        ..pending
+    };
+    assert!(tap.release(Some((1, 20))) && tap.duplicate());
+    assert!(confirmed.matches((1, 20), 3, 5, at));
+    assert!(!confirmed.matches((1, 10), 3, 5, at));
+    assert!(!confirmed.matches((1, 20), 4, 5, at));
+    assert!(tap.press(Some((1, 20)), false));
+    assert!(tap.release(Some((1, 20))) && !tap.duplicate());
+}
+
+#[cfg(test)]
+pub(crate) struct ScratchHook(u32, Option<std::thread::JoinHandle<()>>);
+
+#[cfg(test)]
+impl Drop for ScratchHook {
+    fn drop(&mut self) {
+        if unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
+            && let Some(handle) = self.1.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn scratch_hook() -> Result<ScratchHook, String> {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0) else {
+            return;
+        };
+        let Ok(mouse_hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0) else {
+            let _ = UnhookWindowsHookEx(hook);
+            return;
+        };
+        if tx
+            .send(windows::Win32::System::Threading::GetCurrentThreadId())
+            .is_ok()
+        {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = UnhookWindowsHookEx(mouse_hook);
+        let _ = UnhookWindowsHookEx(hook);
+    });
+    let id = rx.recv().map_err(|_| "scratch hook failed")?;
+    Ok(ScratchHook(id, Some(handle)))
 }

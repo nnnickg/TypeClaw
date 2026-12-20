@@ -14,6 +14,14 @@
 
 #define TC_EVENT_LITERAL 3
 
+#define TC_EVENT_DELETE 4
+
+#define TC_EVENT_LEFT 5
+
+#define TC_EVENT_RIGHT 6
+
+#define TC_EVENT_SPACE 7
+
 #define TC_MOD_CAPS 16
 
 #define TC_MOD_SHIFT 1
@@ -62,9 +70,39 @@
 
 #define TC_LAYOUT_SECONDARY 1
 
+#define TC_EDIT_STOP 0
+
+#define TC_EDIT_SELECT 1
+
+#define TC_EDIT_CHECK_SELECTION 2
+
+#define TC_EDIT_WRITE 3
+
+#define TC_EDIT_CHECK_WRITE 4
+
+#define TC_EDIT_RESTORE 5
+
+#define TC_EDIT_CHECK_RESTORE 6
+
+#define TC_EDIT_VERIFIED 7
+
+#define TC_READ_INVALID 0
+
+#define TC_READ_PENDING 1
+
+#define TC_READ_CONFIRMED 2
+
+typedef struct TcEditFlow TcEditFlow;
+
 typedef struct TcEngine TcEngine;
 
 typedef struct TcHostConfig TcHostConfig;
+
+typedef struct {
+    uint8_t ready;
+    uint32_t retry_ms;
+    size_t trailing;
+} TcEditCheck;
 
 typedef struct {
     size_t min_token_len;
@@ -151,6 +189,41 @@ uint64_t typeclaw_sources_bind(TcEngine *engine,
                                uint64_t secondary);
 
 /**
+ * # Safety
+ * The engine must be live.
+ */
+uint8_t typeclaw_engine_queued_automatic(const TcEngine *engine);
+
+/**
+ * # Safety
+ * The engine must be live.
+ */
+uint32_t typeclaw_engine_delay_ms(const TcEngine *engine, uint64_t interval_us);
+
+/**
+ * # Safety
+ * The engine must be live.
+ */
+size_t typeclaw_engine_sample_radius(const TcEngine *engine);
+
+/**
+ * Verify the bounded editor sample before taking a native replacement.
+ * # Safety
+ * The engine must be exclusively borrowed and sample readable for count UTF-16 units.
+ */
+TcEditCheck typeclaw_engine_prepare_edit(TcEngine *engine,
+                                         const uint16_t *sample,
+                                         size_t count,
+                                         size_t caret,
+                                         uint8_t retry);
+
+/**
+ * # Safety
+ * The engine must be live and exclusively borrowed. Pass the observed OS source.
+ */
+TcEditCheck typeclaw_engine_check_source(TcEngine *engine, uint64_t active, uint64_t elapsed_ms);
+
+/**
  * Continue a pending native token only before the host has started editing.
  *
  * # Safety
@@ -165,6 +238,38 @@ uint8_t typeclaw_engine_resume_uncommitted_token(TcEngine *engine);
  * The engine must be live and exclusively borrowed.
  */
 uint32_t typeclaw_engine_convert_edited_char(TcEngine *engine, uint32_t value);
+
+/**
+ * Whether the host must read both sides of the caret for this manual edit.
+ *
+ * # Safety
+ * The engine must be live.
+ */
+uint8_t typeclaw_engine_needs_word(const TcEngine *engine);
+
+/**
+ * Validate or reconstruct the pending manual replacement against a whole word.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed. Text must be NUL-terminated UTF-8.
+ */
+uint8_t typeclaw_engine_verify_manual_word(TcEngine *engine, const char *text, size_t trailing);
+
+/**
+ * Accept a delivered replacement only after the OS confirms the requested source.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_engine_confirm_source(TcEngine *engine, uint64_t source);
+
+/**
+ * Invalidate a confirmed manual toggle on shortcut or focus cancellation.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+void typeclaw_engine_forget_toggle(TcEngine *engine);
 
 /**
  * Allocates a new engine using the language bundle embedded into the library.
@@ -595,6 +700,43 @@ void typeclaw_engine_observe(TcEngine *engine, TcEvent event, TcObservation *out
  * `out_config` must be null or point to writable memory for one `TcEngineConfig`.
  */
 void typeclaw_engine_default_config(TcEngineConfig *out_config);
+
+/**
+ * One owned flow per selection-based edit. Release with typeclaw_edit_free.
+ */
+TcEditFlow *typeclaw_edit_begin(void);
+
+/**
+ * # Safety
+ * Pass null or one owned, not previously freed flow with no active calls.
+ */
+void typeclaw_edit_free(TcEditFlow *flow);
+
+/**
+ * Consume each setter exactly once. A failed setter must terminate the flow.
+ * # Safety
+ * The flow must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_edit_take(TcEditFlow *flow);
+
+/**
+ * Returns a delay for another read, or -1 to take the next operation.
+ * # Safety
+ * The flow must be live and exclusively borrowed.
+ */
+int32_t typeclaw_edit_observe(TcEditFlow *flow, uint8_t state, uint8_t restore, uint32_t read_ms);
+
+/**
+ * # Safety
+ * The flow must be live. The returned static code is never freed.
+ */
+const char *typeclaw_edit_status(const TcEditFlow *flow);
+
+uint8_t typeclaw_edit_classify(uint8_t prior,
+                               uint8_t expected,
+                               uint8_t old,
+                               uint8_t new_,
+                               uint8_t rechecked);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -14,6 +14,7 @@ use typeclaw_core::{
 };
 use typeclaw_host_config::HostEnvironment;
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 
 fn scratch(label: &str) -> Option<HWND> {
     let hwnd = focus()?;
@@ -101,7 +102,7 @@ impl Fixture {
     }
 }
 
-fn auto_keys(keys: &str) -> Option<(&str, &str)> {
+pub(super) fn auto_keys(keys: &str) -> Option<(&str, &str)> {
     let (prefix, suffix) = keys.split_once('+')?;
     (!prefix.is_empty()
         && !suffix.is_empty()
@@ -166,7 +167,7 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
         scratch(&label) == Some(hwnd)
             && editable(hwnd).is_some()
             && selection(hwnd) == Ok((end, end))
-            && range::scratch_text(&ui, hwnd, 16).as_deref() == Some(expected)
+            && range::scratch_text(&ui, hwnd, 18).as_deref() == Some(expected)
     };
     for &us in &fixture.english {
         for (input, manual) in [
@@ -223,7 +224,24 @@ fn notepad_physical() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("Round trip failed".into());
                 }
             }
-            println!("PASS hkl=0x{us:08X} -> 0x{secondary:08X}");
+            // One key cannot be rescued by a second automatic conversion.
+            let (next_hkl, next_text) = if manual && input == "por" {
+                (us, format!("{input} p"))
+            } else {
+                if manual {
+                    println!("Tap Left Alt once more. Wait for the next prompt.");
+                    if !wait(20, || hkl() == secondary && matches(&expected)) {
+                        return Err("Third toggle failed".into());
+                    }
+                }
+                let prior = if manual { &expected } else { &complete };
+                (secondary, format!("{prior} {}", fixture.render("p")?))
+            };
+            println!("Press Space then physical P. Stop after the single letter.");
+            if !wait(15, || hkl() == next_hkl && matches(&next_text)) {
+                return Err("Next key or active source did not match the confirmed layout".into());
+            }
+            println!("PASS start=0x{us:08X} next=0x{next_hkl:08X}");
         }
     }
     println!("Close the scratch tab without saving. Continue with the other fields.");
@@ -248,4 +266,144 @@ fn foreground_layout() {
         }
         sleep(Duration::from_millis(100));
     }
+}
+
+// Use the same observer with unmodified release binaries and the candidate.
+// Only sample the prompted trigger in this uniquely titled, empty scratch tab.
+// No input injection, hook installation, event trace or field content output.
+#[test]
+#[ignore = "physical Notepad latency against a separately running TypeClaw build"]
+fn physical_latency() -> Result<(), Box<dyn std::error::Error>> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_LMENU};
+    let fixture = Fixture::load()?;
+    let secondary = fixture.secondary.id as usize;
+    // The timing observer starts on the first press of this key in the trial.
+    let (&last, earlier) = fixture
+        .prefix
+        .as_bytes()
+        .split_last()
+        .ok_or("empty prefix")?;
+    if earlier.contains(&last) {
+        return Err("Choose a switching prefix whose final letter occurs only once".into());
+    }
+    let trigger = VIRTUAL_KEY(u16::from(last.to_ascii_uppercase()));
+    let ui: IUIAutomation = unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?;
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?
+    };
+    let label = format!(
+        "TypeClaw-latency-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_nanos()
+    );
+    let path = env::temp_dir().join(format!("{label}.txt"));
+    fs::File::create_new(&path)?;
+    println!("Use only the new blank Notepad tab. Select English US. Keep this console visible.");
+    let mut child = Command::new(
+        std::path::PathBuf::from(env::var_os("SystemRoot").ok_or("SystemRoot")?)
+            .join("System32/notepad.exe"),
+    )
+    .arg(&path)
+    .spawn()?;
+    let _ = child.try_wait();
+    if !wait(45, || scratch(&label).is_some()) {
+        return Err("No scratch editor".into());
+    }
+    let hwnd = scratch(&label).ok_or("focus_changed")?;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let layout = || unsafe { GetKeyboardLayout(thread).0 as usize };
+    let same = || scratch(&label) == Some(hwnd) && editable(hwnd).is_some();
+    let matches = |expected: &str| {
+        let n = expected.encode_utf16().count() as u32;
+        same()
+            && selection(hwnd) == Ok((n, n))
+            && range::scratch_text(&ui, hwnd, 16).as_deref() == Some(expected)
+    };
+    if !wait(45, || fixture.english.contains(&layout()) && matches("")) {
+        return Err("Select English in the blank tab".into());
+    }
+    let english = layout();
+    for (name, key, expected) in [
+        ("automatic", trigger, fixture.render(&fixture.prefix)?),
+        ("manual", VK_LMENU, fixture.render("port")?),
+    ] {
+        let mut samples = Vec::new();
+        let mut failures = 0;
+        for i in 1..=20 {
+            println!(
+                "{name} {i}/20: clear the tab and restore the original English layout. Wait for READY."
+            );
+            let down = || unsafe { GetAsyncKeyState(key.0 as i32) < 0 };
+            if !wait(45, || layout() == english && matches("") && !down()) {
+                return Err("Could not verify an empty English field".into());
+            }
+            if key == VK_LMENU {
+                println!("READY: type port, wait.");
+                if !wait(20, || layout() == english && matches("port")) {
+                    return Err("manual precondition".into());
+                }
+                println!("Tap Left Alt now.");
+            } else {
+                println!("READY: type {} and pause.", fixture.prefix);
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            for wanted in [true, false]
+                .into_iter()
+                .take(if key == trigger { 1 } else { 2 })
+            {
+                loop {
+                    if Instant::now() >= deadline
+                        || scratch(&label) != Some(hwnd)
+                        || layout() != english
+                    {
+                        return Err("Lost trigger, focus or layout".into());
+                    }
+                    if down() == wanted {
+                        break;
+                    }
+                    sleep(Duration::from_millis(1));
+                }
+            }
+            let start = Instant::now();
+            let mut observed = None;
+            while start.elapsed() < Duration::from_secs(2) {
+                if !same() {
+                    return Err("focus_changed".into());
+                }
+                if observed.is_none() && matches(&expected) {
+                    observed = Some(start.elapsed());
+                }
+                if observed.is_some() && layout() == secondary {
+                    break;
+                }
+                sleep(Duration::from_millis(1));
+            }
+            if let Some(time) = observed
+                && layout() == secondary
+                && matches(&expected)
+            {
+                samples.push(time.as_micros());
+            } else {
+                failures += 1;
+                println!("FAIL: expected text, caret or secondary layout not confirmed.");
+            }
+        }
+        samples.sort_unstable();
+        if samples.is_empty() {
+            println!("{name} successes=0 failures={failures} latency unavailable");
+        } else {
+            let percentile = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
+            println!(
+                "{name} successes={} failures={failures} replacement_p50_us={} replacement_p95_us={}",
+                samples.len(),
+                percentile(50),
+                percentile(95)
+            );
+        }
+    }
+    println!("Close the scratch tab without saving.");
+    Ok(())
 }

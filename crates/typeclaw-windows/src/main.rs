@@ -2,8 +2,8 @@
 
 #[cfg(any(windows, test))]
 mod alt;
-#[cfg(any(windows, test))]
-mod correction;
+#[cfg(windows)]
+mod batch;
 #[cfg(any(windows, test))]
 mod diagnostics;
 #[cfg(windows)]
@@ -14,10 +14,12 @@ mod host;
 mod layouts;
 #[cfg(any(windows, test))]
 mod readback;
+#[cfg(windows)]
+mod selection;
+#[cfg(windows)]
+mod stages;
 #[cfg(any(windows, test))]
 mod timing;
-#[cfg(any(windows, test))]
-mod word;
 
 #[cfg(windows)]
 fn main() {

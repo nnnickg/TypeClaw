@@ -6,7 +6,9 @@ mod engine;
 mod keyboard;
 mod score;
 pub mod sources;
+pub mod transaction;
 mod types;
+pub mod typing;
 
 pub use engine::{Engine, is_literal_bypass_char};
 pub use keyboard::{

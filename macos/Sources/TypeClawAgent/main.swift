@@ -27,9 +27,6 @@ private let inputMonitoringProbeSeconds: TimeInterval = 30.0
 private let tapTimeoutWindowSeconds: TimeInterval = 10.0
 private let tapTimeoutBackoffSeconds: TimeInterval = 5.0
 private let accessibilityRefreshDebounceSeconds: TimeInterval = 0.075
-private let accessibilitySlowRefreshThresholdMs = 20.0
-private let accessibilitySlowRefreshLimit = 3
-private let accessibilityBackoffSeconds: TimeInterval = 60.0
 private let accessibilityContextMaxDepth = 6
 private let syntheticEventMarker: Int64 = 0x5459464c4f57
 
@@ -102,12 +99,12 @@ private let eventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
     return Unmanaged.passUnretained(event)
 }
 
-private let accessibilityObserverCallback: AXObserverCallback = { _, _, notification, userInfo in
+private let accessibilityObserverCallback: AXObserverCallback = { observer, _, notification, userInfo in
     guard let userInfo else {
         return
     }
     let agent = Unmanaged<TypeClawAgent>.fromOpaque(userInfo).takeUnretainedValue()
-    agent.handleAccessibilityNotification(notification as String)
+    agent.handleAccessibilityNotification(observer, notification as String)
 }
 
 private let inputSourceChangedCallback: CFNotificationCallback = { _, observer, name, _, _ in
@@ -128,7 +125,6 @@ private final class TypeClawAgent: NSObject {
     private let engine: TypeClawEngine
     private let sourceSwitcher: InputSourceSwitcher
     private let textReplacer = TypeClawTextReplacer()
-    private let hostRefreshQueue = DispatchQueue(label: "io.github.nnnickg.typeclaw.host-refresh", qos: .utility)
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var hostPolicyLogKey = ""
@@ -137,15 +133,9 @@ private final class TypeClawAgent: NSObject {
     private var observesFieldChanges = false
     private var accessibilityObserver: AXObserver?
     private var accessibilityObservedApplication: AXUIElement?
-    private var accessibilityRefreshWorkItem: DispatchWorkItem?
-    private var accessibilityGeneration = 0
-    private var accessibilitySlowRefreshCount = 0
-    private var accessibilityDegradedPID: pid_t = 0
-    private var accessibilityDegradedUntil: TimeInterval = 0
+    private let accessibilityRefresh = AccessibilityRefresh()
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
-    private var editedWord = false
-    private var allowEmptySwitch = true
     private var pendingOptionManualSwitch = false
     private var manualSwitchCancelled = false
     /// True while the engine has already flipped its inferred layout for a
@@ -157,9 +147,8 @@ private final class TypeClawAgent: NSObject {
     private var inputSourceStateReady = false
     private var inputSourceObserverRegistered = false
     private var inputSourceSelectionGeneration: UInt64 = 0
-    private var pendingInputSourceSelectionWorkItem: DispatchWorkItem?
+    private var pendingSelection: (work: DispatchWorkItem, focus: ReplacementFocus)?
     private var replacementGeneration: UInt64 = 0
-    private var manualReplacementToggle: ManualReplacementToggle?
     private var inputMonitoringProbeTimer: Timer?
     private var inputMonitoringAccessRevoked = false
     private var inputMonitoringRevocationNotified = false
@@ -327,11 +316,15 @@ private final class TypeClawAgent: NSObject {
     }
 
     @objc private func frontmostApplicationChanged(_ notification: Notification) {
+        activate(NSWorkspace.shared.frontmostApplication
+            ?? notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+    }
+
+    private func activate(_ app: NSRunningApplication?) {
         resetPendingManualSwitch()
         resetCachedHostState()
         engine.resetToken()
-        currentFrontmostApplication = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            ?? NSWorkspace.shared.frontmostApplication
+        currentFrontmostApplication = app
         let baseContext = installBaseHostContext(reason: "appChanged")
         configureAccessibilityObserver(
             for: currentFrontmostApplication,
@@ -342,7 +335,8 @@ private final class TypeClawAgent: NSObject {
         logger.debug("frontmost application changed")
     }
 
-    fileprivate func handleAccessibilityNotification(_ notificationName: String) {
+    fileprivate func handleAccessibilityNotification(_ observer: AXObserver, _ notificationName: String) {
+        guard let current = accessibilityObserver, observer === current else { return }
         invalidateHostContext(reason: notificationName)
         requestAccessibilityRefresh(reason: notificationName, force: false)
     }
@@ -354,23 +348,23 @@ private final class TypeClawAgent: NSObject {
             logPerformance(name: "processKey", started: processStarted, thresholdMs: slowProcessThresholdMs)
         }
 
-        // Only coalesce while the plan is still queued. Once a range was
-        // selected, its contents may already have changed.
-        if pendingInputSourceSelectionWorkItem != nil, engineSwitchAwaitingSelection,
-           inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
+        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        // Supersede only queued work. Rust consumes the next action against
+        // the pending proposal before any range has been selected.
+        if let pending = pendingSelection, engineSwitchAwaitingSelection,
+           pending.focus == currentReplacementFocus, inputSourceStateReady,
+           sourceSwitcher.sourceUnchanged, engine.queuedAutomatic {
             engineSwitchAwaitingSelection = false
             cancelPendingInputSourceSelection(reason: "continuedTyping")
         }
-        cancelPendingReplacement(reason: "keyDown")
+        cancelPendingReplacement(reason: "keyDown", clearsManualToggle: false)
         cancelPendingManualSwitch()
 
-        let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags
         let modifiers = ffiModifiers(from: flags)
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled {
-            editedWord = false
             engine.resetToken()
             return
         }
@@ -379,9 +373,7 @@ private final class TypeClawAgent: NSObject {
             return
         }
 
-        allowEmptySwitch = false
         if shouldBypassHost(flags) {
-            editedWord = false
             observeHostBypass(engine: engine, modifiers: modifiers)
             return
         }
@@ -389,10 +381,11 @@ private final class TypeClawAgent: NSObject {
         do {
             switch Int(keyCode) {
             case kVK_Return, kVK_Tab, kVK_Escape, kVK_Space:
-                editedWord = false
-                allowEmptySwitch = true
                 let action = try measured("ffi.endToken", thresholdMs: slowCallThresholdMs) {
-                    try engine.endToken()
+                    if Int(keyCode) == kVK_Space && !flags.contains(.maskShift) {
+                        return try engine.observeSpace()
+                    }
+                    return try engine.endToken()
                 }
                 applyObservation(action, engine: engine, source: "auto")
                 if Int(keyCode) == kVK_Tab || Int(keyCode) == kVK_Escape {
@@ -400,13 +393,16 @@ private final class TypeClawAgent: NSObject {
                 }
                 return
             case kVK_ForwardDelete:
-                editedWord = true
-                allowEmptySwitch = true
-                engine.resetToken()
+                try engine.observeForwardDelete()
+                return
+            case kVK_LeftArrow, kVK_RightArrow:
+                if flags.contains(.maskShift) {
+                    handlePotentialFocusChange(reason: "selection", immediate: true)
+                } else {
+                    try engine.observeArrow(left: Int(keyCode) == kVK_LeftArrow)
+                }
                 return
             case kVK_Delete:
-                editedWord = true
-                allowEmptySwitch = true
                 let action = try measured("ffi.observeBackspace", thresholdMs: slowCallThresholdMs) {
                     try engine.observeBackspace()
                 }
@@ -430,7 +426,6 @@ private final class TypeClawAgent: NSObject {
                 return
             }
 
-            editedWord = false
             let action = try measured("ffi.endToken", thresholdMs: slowCallThresholdMs) {
                 try engine.endToken()
             }
@@ -458,13 +453,19 @@ private final class TypeClawAgent: NSObject {
         let isShiftLikeKey =
             keyCode == kVK_Shift || keyCode == kVK_RightShift || keyCode == kVK_CapsLock
         if !isShiftLikeKey {
+            if (keyCode == kVK_Option || keyCode == kVK_RightOption), event.flags.contains(.maskAlternate),
+               let pending = pendingSelection, pending.focus == currentReplacementFocus,
+               inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
+                engineSwitchAwaitingSelection = false
+                cancelPendingInputSourceSelection(reason: "manualArm")
+            }
             cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
         }
 
         guard syncLayoutWithCurrentInputSource() else { return }
         let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
         guard isOptionKey else {
-            manualReplacementToggle = nil
+            engine.forgetToggle()
             cancelPendingManualSwitch()
             return
         }
@@ -479,7 +480,7 @@ private final class TypeClawAgent: NSObject {
             // manual switch arm. Without this, a Shift-down followed by an
             // Option-tap would commit a layout flip on Option release.
             if !nonOptionModifiers.isEmpty {
-                manualReplacementToggle = nil
+                engine.forgetToggle()
                 resetPendingManualSwitch()
                 return
             }
@@ -497,7 +498,7 @@ private final class TypeClawAgent: NSObject {
         let shouldSwitch = !manualSwitchCancelled && nonOptionModifiers.isEmpty
         resetPendingManualSwitch()
         guard shouldSwitch else {
-            manualReplacementToggle = nil
+            engine.forgetToggle()
             return
         }
 
@@ -521,43 +522,6 @@ private final class TypeClawAgent: NSObject {
         }
     }
 
-    private struct ReplacementPlan {
-        let deleteCount: Int
-        let text: String
-        let inverseText: String?
-        let focus: ReplacementFocus
-    }
-
-    private struct ManualReplacementToggle {
-        let focus: ReplacementFocus
-        let englishText: String
-        let secondaryText: String
-        let currentLayout: TypeClawLayout
-
-        func replacementPlan(to targetLayout: TypeClawLayout) -> ReplacementPlan? {
-            let currentText = text(for: currentLayout)
-            let targetText = text(for: targetLayout)
-            guard !currentText.isEmpty, !targetText.isEmpty else {
-                return nil
-            }
-            return ReplacementPlan(
-                deleteCount: currentText.count,
-                text: targetText,
-                inverseText: currentText,
-                focus: focus
-            )
-        }
-
-        private func text(for layout: TypeClawLayout) -> String {
-            switch layout {
-            case .english:
-                return englishText
-            case .secondary:
-                return secondaryText
-            }
-        }
-    }
-
     private func applyObservation(
         _ action: TypeClawObservationAction,
         engine: TypeClawEngine,
@@ -575,35 +539,26 @@ private final class TypeClawAgent: NSObject {
         switch action {
         case .none, .resetToken:
             return
-        case let .switchFutureLayout(layout):
-            var replacementPlan = measured(
-                "\(source).replacementPlan",
-                thresholdMs: slowCallThresholdMs
-            ) {
-                self.replacementPlan(
-                    from: engine.takePendingReplacement()
-                )
-            }
-            if source == "manual", replacementPlan == nil {
-                replacementPlan = manualToggleReplacementPlan(to: layout)
+        case .switchFutureLayout:
+            guard let focus = currentReplacementFocus else {
+                engine.resetToken()
+                return
             }
             engineSwitchAwaitingSelection = true
             scheduleInputSourceSelection(
-                layout,
+                focus: focus,
                 source: source,
-                replacementPlan: replacementPlan,
                 replacementGeneration: replacementGeneration
             )
         }
     }
 
     private func scheduleInputSourceSelection(
-        _ layout: TypeClawLayout,
+        focus: ReplacementFocus,
         source: String,
-        replacementPlan: ReplacementPlan?,
         replacementGeneration capturedReplacementGeneration: UInt64
     ) {
-        pendingInputSourceSelectionWorkItem?.cancel()
+        pendingSelection?.work.cancel()
         inputSourceSelectionGeneration &+= 1
         let selectionGeneration = inputSourceSelectionGeneration
         let workItem = DispatchWorkItem { [weak self] in
@@ -613,67 +568,60 @@ private final class TypeClawAgent: NSObject {
                 return
             }
 
-            self.pendingInputSourceSelectionWorkItem = nil
+            self.pendingSelection = nil
             self.completeInputSourceSelection(
-                layout,
+                focus: focus,
                 source: source,
-                replacementPlan: replacementPlan,
                 replacementGeneration: capturedReplacementGeneration
             )
         }
-        pendingInputSourceSelectionWorkItem = workItem
+        pendingSelection = (workItem, focus)
         // Avoid selecting a prefix during a burst. Leave normal typing and
         // manual taps on the original short delay.
         let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
-        let delay = typeclaw_correction_delay_ms(source == "manual" ? 1 : 0, UInt64(gap * 1_000_000))
+        let delay = engine.correctionDelay(intervalUs: UInt64(gap * 1_000_000))
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: workItem)
     }
 
     private func completeInputSourceSelection(
-        _ layout: TypeClawLayout,
+        focus: ReplacementFocus,
         source: String,
-        replacementPlan: ReplacementPlan?,
-        replacementGeneration capturedReplacementGeneration: UInt64
+        replacementGeneration capturedReplacementGeneration: UInt64,
+        previous: EditorSample? = nil
     ) {
-        guard capturedReplacementGeneration == replacementGeneration else {
-            abandonPendingLayoutSwitch(reason: "selectionGenerationStale")
-            return
-        }
-        guard let focus = currentReplacementFocus, replacementFocusIsStillValid(focus),
-              let field = sourceSwitcher.field else {
+        guard capturedReplacementGeneration == replacementGeneration else { return }
+        guard replacementFocusIsStillValid(focus), let field = sourceSwitcher.field,
+              let sample = EditorCaret.capture(field, radius: engine.sampleRadius),
+              previous.map({ sample.follows($0) }) ?? true else {
             abandonPendingLayoutSwitch(reason: "replacementFocusInvalid")
             return
         }
-        var candidate = replacementPlan
-        var trailing = 0
-        if source == "manual", editedWord {
-            // A previous switch or navigation can leave only a suffix in the engine.
-            guard let word = EditorCaret.editedWord(field, limit: Int(hostConfig.engine.max_token_len)) else {
-                abandonPendingLayoutSwitch(reason: "editedWordUnavailable")
-                return
+        let check = engine.prepareEdit(sample.units, caret: sample.caret, retry: previous != nil)
+        if check.retry_ms > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) { [weak self] in
+                guard let self, self.engineSwitchAwaitingSelection else { return }
+                self.completeInputSourceSelection(focus: focus, source: source,
+                    replacementGeneration: capturedReplacementGeneration, previous: sample)
             }
-            trailing = word.trailing
-            if !word.text.isEmpty, candidate?.inverseText?.utf16.elementsEqual(word.text.utf16) != true {
-                guard let converted = engine.convertEditedWord(word.text) else {
-                    abandonPendingLayoutSwitch(reason: "ambiguousEditedWord")
-                    return
-                }
-                candidate = ReplacementPlan(deleteCount: word.text.utf16.count, text: converted,
-                                            inverseText: word.text, focus: focus)
-            }
+            return
         }
-        guard let plan = candidate else {
-            guard source == "manual", allowEmptySwitch, EditorCaret(field, expecting: "") != nil else {
-                abandonPendingLayoutSwitch(reason: "noValidatedToken")
+        guard check.ready != 0 else {
+            abandonPendingLayoutSwitch(reason: "unverifiedWord")
+            return
+        }
+        let layoutOnly = engine.pendingDeleteCount == 0
+        let plan = engine.takePendingReplacement()
+        if layoutOnly {
+            guard EditorCaret(sample, expecting: "", trailing: 0) != nil,
+                  replacementFocusIsStillValid(focus) else {
+                abandonPendingLayoutSwitch(reason: "unverifiedEmpty")
                 return
             }
-            editedWord = false
             selectFutureLayout()
             return
         }
-        guard focus == plan.focus, let original = plan.inverseText, !original.isEmpty,
-              original.utf16.count == plan.deleteCount, plan.deleteCount == plan.text.utf16.count,
-              let caret = EditorCaret(field, expecting: original, trailing: trailing) else {
+        guard let plan, let original = plan.inverseText,
+              let caret = EditorCaret(sample, expecting: original, trailing: check.trailing) else {
             abandonPendingLayoutSwitch(reason: "caretMismatch")
             return
         }
@@ -691,79 +639,38 @@ private final class TypeClawAgent: NSObject {
             },
             didPost: { [weak self] in
                 guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
-                if self.selectFutureLayout() {
-                    self.updateManualReplacementToggle(from: plan, targetLayout: layout)
-                }
+                self.selectFutureLayout()
             }
         )
     }
 
-    @discardableResult
-    private func selectFutureLayout() -> Bool {
-        engineSwitchAwaitingSelection = false
-        guard sourceSwitcher.selectForFuture() else {
-            inputSourceStateReady = false
-            cancelPendingReplacement(reason: "inputSourceSelectionFailed")
-            syncLayoutWithCurrentInputSource()
-            return false
-        }
-        inputSourceStateReady = true
-        return true
-    }
-
-    private func replacementPlan(from replacement: TypeClawReplacement?) -> ReplacementPlan? {
-        guard let focus = currentReplacementFocus else {
-            return nil
-        }
-        guard let replacement else {
-            return nil
-        }
-        return ReplacementPlan(
-            deleteCount: replacement.deleteCount,
-            text: replacement.text,
-            inverseText: replacement.inverseText,
-            focus: focus
-        )
-    }
-
-    private func manualToggleReplacementPlan(to targetLayout: TypeClawLayout) -> ReplacementPlan? {
-        guard let manualReplacementToggle else {
-            return nil
-        }
-        guard replacementFocusIsStillValid(manualReplacementToggle.focus) else {
-            self.manualReplacementToggle = nil
-            return nil
-        }
-        return manualReplacementToggle.replacementPlan(to: targetLayout)
-    }
-
-    private func updateManualReplacementToggle(
-        from replacementPlan: ReplacementPlan,
-        targetLayout: TypeClawLayout
-    ) {
-        guard let inverseText = replacementPlan.inverseText,
-              !inverseText.isEmpty
-        else {
-            manualReplacementToggle = nil
+    private func selectFutureLayout() {
+        let generation = replacementGeneration
+        let started = ProcessInfo.processInfo.systemUptime
+        guard sourceSwitcher.requestSelection() else {
+            abandonPendingLayoutSwitch(reason: "inputSourceSelectionFailed")
             return
         }
-
-        let englishText: String
-        let secondaryText: String
-        switch targetLayout {
-        case .english:
-            englishText = replacementPlan.text
-            secondaryText = inverseText
-        case .secondary:
-            englishText = inverseText
-            secondaryText = replacementPlan.text
+        func confirm() {
+            guard generation == replacementGeneration, engineSwitchAwaitingSelection else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            let observed = sourceSwitcher.current
+            let check = engine.checkSource(observed, elapsedMs: UInt64(elapsed * 1000))
+            if check.retry_ms > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) {
+                    confirm()
+                }
+                return
+            }
+            guard check.ready != 0, let field = sourceSwitcher.field, sourceSwitcher.bind(field),
+                  sourceSwitcher.current == observed, sourceSwitcher.sourceUnchanged else {
+                abandonPendingLayoutSwitch(reason: "inputSourceUnconfirmed")
+                return
+            }
+            engineSwitchAwaitingSelection = false
+            inputSourceStateReady = true
         }
-        manualReplacementToggle = ManualReplacementToggle(
-            focus: replacementPlan.focus,
-            englishText: englishText,
-            secondaryText: secondaryText,
-            currentLayout: targetLayout
-        )
+        confirm()
     }
 
     private func replacementFocusIsStillValid(_ focus: ReplacementFocus) -> Bool {
@@ -782,16 +689,19 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func focusedEditor() -> AXUIElement? {
-        guard let pid = currentReplacementFocus?.pid,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        guard let pid = currentReplacementFocus?.pid else { return nil }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            DispatchQueue.main.async { [weak self] in self?.reconcileApplication() }
+            return nil
+        }
         return EditorCaret.focused(pid: pid)
     }
 
     @discardableResult
-    private func syncLayoutWithCurrentInputSource() -> Bool {
+    private func syncLayoutWithCurrentInputSource(verifyField: Bool = false) -> Bool {
         // AX focus notifications invalidate this binding. Live field and range
         // validation still gates every selection, write and source change.
-        if inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged { return true }
+        if !verifyField, inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged { return true }
         let element = focusedEditor()
         if inputSourceStateReady, let element, sourceSwitcher.unchanged(element) { return true }
         engineSwitchAwaitingSelection = false
@@ -799,8 +709,6 @@ private final class TypeClawAgent: NSObject {
         cancelPendingInputSourceSelection(reason: "contextChanged")
         cancelPendingReplacement(reason: "contextChanged")
         engine.resetToken()
-        allowEmptySwitch = true
-        editedWord = false
         inputSourceStateReady = element.map(sourceSwitcher.bind) ?? false
         return inputSourceStateReady
     }
@@ -826,8 +734,6 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func handlePotentialFocusChange(reason: String, immediate: Bool = false) {
-        editedWord = false
-        allowEmptySwitch = true
         resetPendingManualSwitch()
         engine.resetToken()
         cancelPendingReplacement(reason: reason)
@@ -940,7 +846,18 @@ private final class TypeClawAgent: NSObject {
                 requestAccessibilityRefresh(reason: "\(reason).secureInputCleared", force: true)
                 return .unknown
             }
-            return installBaseHostContext(reason: "\(reason).secureInputCleared").snapshot
+            let base = installBaseHostContext(reason: "\(reason).secureInputCleared")
+            // An app activated in secure input may never have had an observer.
+            let generation = accessibilityRefresh.generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.accessibilityRefresh.generation,
+                      self.accessibilityObserver == nil,
+                      let app = self.currentFrontmostApplication, app.processIdentifier == base.pid
+                else { return }
+                self.configureAccessibilityObserver(for: app, basePolicy: base.policy, reason: "secureInputCleared")
+                self.requestAccessibilityRefresh(reason: "secureInputCleared", force: true)
+            }
+            return base.snapshot
         }
 
         return cachedHostContext()
@@ -959,69 +876,30 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func requestAccessibilityRefresh(reason: String, force: Bool) {
-        guard let app = currentFrontmostApplication,
-              accessibilityObserver != nil,
-              shouldUseAccessibility(for: app)
-        else {
-            return
-        }
-
-        accessibilityRefreshWorkItem?.cancel()
-        let generation = accessibilityGeneration
+        guard let app = currentFrontmostApplication, accessibilityObserver != nil else { return }
         let hostConfig = hostConfig
         let delay = force ? 0 : accessibilityRefreshDebounceSeconds
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else {
-                return
+        accessibilityRefresh.request(after: delay) { [weak self] () -> ResolvedHostContext? in
+            guard let self else { return nil }
+            let secureInput = measured("secureInput", thresholdMs: slowCallThresholdMs) {
+                IsSecureEventInputEnabled()
             }
-
-            self.hostRefreshQueue.async { [weak self] in
-                guard let self else {
-                    return
-                }
-
-                let started = ProcessInfo.processInfo.systemUptime
-                let secureInput = measured("secureInput", thresholdMs: slowCallThresholdMs) {
-                    IsSecureEventInputEnabled()
-                }
-                let accessibility = measured(
-                    "accessibilitySnapshot.refresh",
-                    thresholdMs: slowHostThresholdMs
-                ) {
-                    self.accessibilitySnapshot(for: app)
-                }
-                let snapshotMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
-                let resolved = self.resolveHostContext(
-                    app: app,
-                    hostConfig: hostConfig,
-                    secureInput: secureInput,
-                    accessibility: accessibility,
-                    metricPrefix: "hostSurfaceFacts"
-                )
-
-                DispatchQueue.main.async { [weak self] in
-                    guard let self,
-                          generation == self.accessibilityGeneration,
-                          app.processIdentifier == self.currentFrontmostApplication?.processIdentifier
-                    else {
-                        return
-                    }
-
-                    let degraded = self.recordAccessibilityRefresh(
-                        durationMs: snapshotMs,
-                        resolved: resolved,
-                        app: app
-                    )
-                    guard !degraded else {
-                        return
-                    }
-                    self.installHostContext(resolved, reason: reason)
-                }
+            let accessibility = measured("accessibilitySnapshot.refresh", thresholdMs: slowHostThresholdMs) {
+                self.accessibilitySnapshot(for: app)
             }
+            return self.resolveHostContext(
+                app: app,
+                hostConfig: hostConfig,
+                secureInput: secureInput,
+                accessibility: accessibility,
+                metricPrefix: "hostSurfaceFacts"
+            )
+        } apply: { [weak self] resolved in
+            guard let self, let resolved,
+                  app.processIdentifier == self.currentFrontmostApplication?.processIdentifier
+            else { return }
+            self.installHostContext(resolved, reason: reason)
         }
-
-        accessibilityRefreshWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func resolveHostContext(
@@ -1099,12 +977,7 @@ private final class TypeClawAgent: NSObject {
     ) {
         teardownAccessibilityObserver()
 
-        guard let app,
-              shouldRefineWithAccessibility(basePolicy),
-              shouldUseAccessibility(for: app)
-        else {
-            return
-        }
+        guard let app, shouldRefineWithAccessibility(basePolicy) else { return }
         guard AXIsProcessTrusted() else {
             if !accessibilityTrustLogged {
                 logger.debug("accessibility not trusted; embedded terminal detection unavailable")
@@ -1170,9 +1043,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func teardownAccessibilityObserver() {
-        accessibilityRefreshWorkItem?.cancel()
-        accessibilityRefreshWorkItem = nil
-        accessibilityGeneration += 1
+        accessibilityRefresh.invalidate()
         if let observer = accessibilityObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
@@ -1183,61 +1054,6 @@ private final class TypeClawAgent: NSObject {
 
     private func shouldRefineWithAccessibility(_ policy: TypeClawHostInputPolicy) -> Bool {
         !(policy.automaticProcessingDisabled && policy.manualSwitchDisabled)
-    }
-
-    private func shouldUseAccessibility(for app: NSRunningApplication) -> Bool {
-        let now = ProcessInfo.processInfo.systemUptime
-        return accessibilityDegradedPID != app.processIdentifier || now >= accessibilityDegradedUntil
-    }
-
-    private func recordAccessibilityRefresh(
-        durationMs: Double,
-        resolved: ResolvedHostContext,
-        app: NSRunningApplication
-    ) -> Bool {
-        if durationMs >= accessibilitySlowRefreshThresholdMs && !resolved.policy.terminalSurface {
-            accessibilitySlowRefreshCount += 1
-        } else {
-            accessibilitySlowRefreshCount = 0
-        }
-
-        guard accessibilitySlowRefreshCount >= accessibilitySlowRefreshLimit else {
-            return false
-        }
-
-        accessibilitySlowRefreshCount = 0
-        accessibilityDegradedPID = app.processIdentifier
-        accessibilityDegradedUntil = ProcessInfo.processInfo.systemUptime + accessibilityBackoffSeconds
-        logger.notice(
-            "AX degraded pid=\(app.processIdentifier, privacy: .public) backoffSeconds=\(accessibilityBackoffSeconds, privacy: .public)"
-        )
-
-        teardownAccessibilityObserver()
-        let recoveryGeneration = accessibilityGeneration
-        let baseContext = installBaseHostContext(reason: "axDegraded")
-        guard shouldRefineWithAccessibility(baseContext.policy) else {
-            return true
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + accessibilityBackoffSeconds) { [weak self, weak app] in
-            guard let self,
-                  let app,
-                  recoveryGeneration == self.accessibilityGeneration,
-                  app.processIdentifier == self.currentFrontmostApplication?.processIdentifier,
-                  self.shouldUseAccessibility(for: app)
-            else {
-                return
-            }
-
-            let baseContext = self.installBaseHostContext(reason: "axBackoffExpired")
-            self.configureAccessibilityObserver(
-                for: app,
-                basePolicy: baseContext.policy,
-                reason: "axBackoffExpired"
-            )
-            self.requestAccessibilityRefresh(reason: "axBackoffExpired", force: true)
-        }
-        return true
     }
 
     private func installHostContext(_ resolved: ResolvedHostContext, reason: String) {
@@ -1264,8 +1080,10 @@ private final class TypeClawAgent: NSObject {
 
         cachedHostContextSnapshot = resolved.snapshot
         currentReplacementFocus = ReplacementFocus(resolved)
-        if !inputSourceStateReady, !resolved.snapshot.automaticProcessingDisabled {
-            syncLayoutWithCurrentInputSource()
+        if !resolved.snapshot.automaticProcessingDisabled {
+            // Enabling accessibility can replace the initially bound element
+            // before focus notifications have been registered.
+            syncLayoutWithCurrentInputSource(verifyField: true)
         }
     }
 
@@ -1315,12 +1133,28 @@ private final class TypeClawAgent: NSObject {
                 inputMonitoringRevocationNotified = false
                 reenableEventTap(reason: "inputMonitoringRestored")
                 logger.notice("input monitoring access restored")
+            } else if let eventTap, tapReenableWorkItem == nil, !CGEvent.tapIsEnabled(tap: eventTap) {
+                reenableEventTap(reason: "monitoringProbe")
             }
+            reconcileApplication()
         case kIOHIDAccessTypeDenied, kIOHIDAccessTypeUnknown:
             handleInputMonitoringAccessRevoked()
         default:
             logger.error("input monitoring access status unknown during runtime probe")
             handleInputMonitoringAccessRevoked()
+        }
+    }
+
+    // Repair a missed activation off the event tap. Never revive a cancelled edit.
+    private func reconcileApplication() {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        if AccessibilityRefresh.needsActivation(
+            frontmost: app.processIdentifier,
+            observed: currentFrontmostApplication?.processIdentifier,
+            hasContext: currentReplacementFocus != nil,
+            refreshing: accessibilityRefresh.isPending
+        ) {
+            activate(app)
         }
     }
 
@@ -1528,10 +1362,8 @@ private final class TypeClawAgent: NSObject {
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
         inputSourceStateReady = false
-        editedWord = false
         cancelPendingReplacement(reason: "hostStateReset")
         cancelPendingInputSourceSelection(reason: "hostStateReset")
-        accessibilitySlowRefreshCount = 0
         teardownAccessibilityObserver()
     }
 
@@ -1540,7 +1372,6 @@ private final class TypeClawAgent: NSObject {
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
         inputSourceStateReady = false
-        editedWord = false
         cancelPendingReplacement(reason: reason)
         cancelPendingInputSourceSelection(reason: reason)
         measured("ffi.setHostContext.invalidate", thresholdMs: slowCallThresholdMs) {
@@ -1553,19 +1384,19 @@ private final class TypeClawAgent: NSObject {
     private func cancelPendingReplacement(reason: String, clearsManualToggle: Bool = true) {
         replacementGeneration &+= 1
         if clearsManualToggle {
-            manualReplacementToggle = nil
+            engine.forgetToggle()
         }
         textReplacer.cancelPending(reason: reason)
         abandonPendingLayoutSwitch(reason: reason)
     }
 
     private func cancelPendingInputSourceSelection(reason: String) {
-        guard pendingInputSourceSelectionWorkItem != nil else {
+        guard pendingSelection != nil else {
             return
         }
         inputSourceSelectionGeneration &+= 1
-        pendingInputSourceSelectionWorkItem?.cancel()
-        pendingInputSourceSelectionWorkItem = nil
+        pendingSelection?.work.cancel()
+        pendingSelection = nil
         logger.debug("pending input source selection cancelled reason=\(reason, privacy: .public)")
         abandonPendingLayoutSwitch(reason: reason)
     }
@@ -1579,8 +1410,6 @@ private final class TypeClawAgent: NSObject {
         switch Int(keyCode) {
         case kVK_UpArrow,
              kVK_DownArrow,
-             kVK_LeftArrow,
-             kVK_RightArrow,
              kVK_Home,
              kVK_End,
              kVK_PageUp,
@@ -1664,7 +1493,7 @@ private final class InputSourceSwitcher {
         }
     }
 
-    private var current: UInt64 {
+    var current: UInt64 {
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
               let name = KeyboardSource.id(source) else { return 0 }
         return ids[name] ?? 0
@@ -1703,10 +1532,9 @@ private final class InputSourceSwitcher {
         return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(value).takeUnretainedValue())
     }
 
-    func selectForFuture() -> Bool {
-        guard canSelect(), let source = sources[target], let field,
-              TISSelectInputSource(source) == noErr, current == target else { return false }
-        return bind(field)
+    func requestSelection() -> Bool {
+        guard canSelect(), let source = sources[target] else { return false }
+        return TISSelectInputSource(source) == noErr
     }
 }
 

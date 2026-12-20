@@ -10,7 +10,8 @@ repeated or misplaced character. Do not test with sensitive data.
 2. With the **release** ZIP, start `typeclaw-windows.exe` and open a blank
    Notepad document. Run all rows manually. Use the input menu for visible
    layout names and mark indistinguishable handles unverified.
-   With the separate **test** ZIP, run `run-check.cmd` instead. It starts a
+   For the [regression ZIP](windows-regression.md) use `check-editors.cmd`.
+   If using the full matrix harness, run `run-check.cmd` instead. It starts a
    temporary agent, displays the focused thread's keyboard handle (HKL) in a
    second console and opens a scratch Notepad tab. Leave both consoles visible.
    It leaves the installation, configuration, packs and startup shortcut alone.
@@ -71,13 +72,19 @@ does not map to a letter.
 
 ## Physical results
 
-No physical Windows session was available when this candidate was built.
+On Windows 11, a tester ran Settings first and then Notepad on candidate
+`2b87e68` with keyboard range editing enabled. They paused after the first
+letter of `port`, finished the word, toggled three times with Left Alt,
+then pressed physical P and checked the taskbar. The results below cover
+that sequence only. The full matrix remains open.
 Record each field separately. Use another tab or document as B where needed.
 Use [windows-fields.html](windows-fields.html) directly in each browser.
 
 | Application | Field | Physical status |
 |---|---|---|
-| Notepad | Windows 11 document | Unverified |
+| Settings | Search | Passed the manual sequence |
+| ChatGPT Desktop | Unsent draft | Unverified |
+| Notepad | Windows 11 document | Passed the manual sequence |
 | Word desktop | Editable rich document | Unverified |
 | Chrome | Input A/B · textarea · contenteditable · formatted paragraph | Unverified for all four |
 | Edge | Input A/B · textarea · contenteditable · formatted paragraph | Unverified for all four |

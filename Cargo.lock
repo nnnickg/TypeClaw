@@ -1106,7 +1106,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "typeclaw-cli"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "criterion",
  "fst",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-data"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-ffi"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "criterion",
  "typeclaw-core",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-host-config"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "serde",
  "toml",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-windows"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "typeclaw-core",
  "typeclaw-host-config",

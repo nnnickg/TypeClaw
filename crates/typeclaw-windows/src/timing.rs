@@ -25,17 +25,20 @@ impl Histogram {
         let bins = self.bins.each_ref().map(|n| n.load(Relaxed));
         let count: u64 = bins.iter().sum();
         let max = self.max.load(Relaxed);
-        let mut total = 0;
-        let mut p95 = max;
-        for (index, n) in bins.iter().take(1000).enumerate() {
-            total += n;
-            if total * 100 >= count * 95 {
-                p95 = max.min((index as u64 + 1) * self.step_us - 1);
-                break;
+        let percentile = |rank| {
+            let mut total = 0;
+            for (index, n) in bins.iter().take(1000).enumerate() {
+                total += n;
+                if total * 100 >= count * rank {
+                    return max.min((index as u64 + 1) * self.step_us - 1);
+                }
             }
-        }
+            max
+        };
         format!(
-            "{label} count={count} p95_upper_us={p95} max_us={max} overflow={}",
+            "{label} count={count} p50_upper_us={} p95_upper_us={} max_us={max} overflow={}",
+            percentile(50),
+            percentile(95),
             bins[1000]
         )
     }
@@ -44,6 +47,8 @@ impl Histogram {
 #[cfg(windows)]
 pub struct Timings {
     pub hook: Histogram,
+    pub physical_down: Histogram,
+    pub replaced: Histogram,
     pub corrected: Histogram,
     pub failed: Histogram,
     pub rejected: Histogram,
@@ -56,7 +61,15 @@ pub static METRICS: OnceLock<Timings> = OnceLock::new();
 #[cfg(windows)]
 impl Histogram {
     pub fn elapsed(&self, start: Instant) {
-        self.record(start.elapsed().as_nanos().div_ceil(1000) as u64);
+        self.record_sample(start, None);
+    }
+
+    pub fn record_sample(&self, start: Instant, subset: Option<&Self>) {
+        let us = start.elapsed().as_nanos().div_ceil(1000) as u64;
+        self.record(us);
+        if let Some(histogram) = subset {
+            histogram.record(us);
+        }
     }
 }
 
@@ -68,6 +81,8 @@ pub fn init() -> std::io::Result<Option<std::fs::File>> {
     let file = std::fs::File::create_new(path)?;
     let _ = METRICS.set(Timings {
         hook: Histogram::new(1),
+        physical_down: Histogram::new(1),
+        replaced: Histogram::new(100),
         corrected: Histogram::new(1000),
         failed: Histogram::new(1000),
         rejected: Histogram::new(1000),
@@ -81,6 +96,8 @@ pub fn finish(file: Option<std::fs::File>) -> std::io::Result<()> {
     if let (Some(mut f), Some(t)) = (file, METRICS.get()) {
         for (name, histogram) in [
             ("hook", &t.hook),
+            ("physical_down", &t.physical_down),
+            ("replacement", &t.replaced),
             ("confirmed", &t.corrected),
             ("failed_attempts", &t.failed),
             ("rejected_or_stale", &t.rejected),
@@ -95,6 +112,23 @@ pub fn finish(file: Option<std::fs::File>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn quick_injected_events_do_not_dilute_physical_waits() {
+        let all = Histogram::new(1);
+        let physical = Histogram::new(1);
+        for _ in 0..100 {
+            all.record_sample(Instant::now(), None);
+        }
+        all.record_sample(
+            Instant::now() - std::time::Duration::from_millis(3),
+            Some(&physical),
+        );
+        assert!(physical.report("physical_down").contains("count=1 "));
+        assert!(physical.max.load(Relaxed) >= 3000);
+        assert!(all.report("hook").contains("count=101 "));
+    }
+
     #[test]
     fn keeps_slow_tail_and_outliers() {
         let h = Histogram::new(1);
@@ -106,7 +140,7 @@ mod tests {
         }
         assert_eq!(
             h.report("hook"),
-            "hook count=100 p95_upper_us=90 max_us=2400 overflow=5"
+            "hook count=100 p50_upper_us=90 p95_upper_us=90 max_us=2400 overflow=5"
         );
         h.record(1500);
         assert!(h.report("hook").contains("p95_upper_us=2400"));

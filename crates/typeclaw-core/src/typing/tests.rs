@@ -1,0 +1,587 @@
+use super::*;
+use crate::EngineConfig;
+use crate::data::LanguageBundle;
+
+use crate::{
+    PhysicalKey,
+    sources::{MAP_LEN, Source, WIDTH},
+};
+
+fn correction(
+    e: &mut Engine,
+    layout: Layout,
+    before: &str,
+    typed: Option<PhysicalKey>,
+) -> Option<Replacement> {
+    let source = |layout| {
+        let kb = &e.bundle().pack(layout).keyboard;
+        let mut map = [0; MAP_LEN];
+        for i in 0..PhysicalKey::COUNT {
+            let key = PhysicalKey::from_index(i as u8)?;
+            map[i] = kb.render(key, false) as u32;
+            map[WIDTH + i] = kb.render(key, true) as u32;
+        }
+        Source::probe(
+            if layout == Layout::English { 1 } else { 2 },
+            map,
+            e.bundle(),
+        )
+    };
+    let other = if layout == Layout::English {
+        Layout::Secondary
+    } else {
+        Layout::English
+    };
+    let pair = Pair {
+        active: source(layout)?,
+        target: source(other)?,
+    };
+    let mut strokes: Vec<_> = before
+        .rsplit(char::is_whitespace)
+        .next()?
+        .chars()
+        .filter_map(|ch| {
+            let letter = e
+                .bundle()
+                .pack(layout)
+                .keyboard
+                .letter_event_from_char(ch)?;
+            Some(Stroke {
+                key: letter.physical_key,
+                shift: letter.shift,
+                caps: false,
+            })
+        })
+        .collect();
+    if let Some(key) = typed {
+        strokes.last_mut()?.key = key;
+    }
+    let mut typing = Typing::default();
+    typing.bind(e, 1, Some(pair));
+    for stroke in strokes {
+        typing.resume(e);
+        typing.observe(e, Action::Letter(stroke));
+    }
+    if typed.is_none() {
+        typing.resume(e);
+        typing.observe(e, Action::Manual);
+    }
+    let text = before.rsplit(char::is_whitespace).next()?;
+    if !typing.verify_word(e, text, 0, typed.is_none()) {
+        return None;
+    }
+    match typing.plan {
+        Plan::Pending(plan) => Some(plan),
+        _ => None,
+    }
+}
+
+fn engine() -> Result<Engine, Box<dyn std::error::Error>> {
+    Ok(Engine::with_shared_bundle(
+        EngineConfig::default(),
+        LanguageBundle::embedded_shared()?,
+    )?)
+}
+
+#[test]
+fn automatic_switch_needs_matching_input_and_evidence() -> Result<(), Box<dyn std::error::Error>> {
+    let mut e = engine()?;
+    let plan = correction(
+        &mut e,
+        Layout::Secondary,
+        "other руддщ",
+        Some(PhysicalKey::O),
+    )
+    .ok_or("no switch")?;
+    assert_eq!(
+        (plan.delete, plan.text.as_str(), plan.target),
+        (5, "hello", Layout::English)
+    );
+    assert!(correction(&mut e, Layout::Secondary, "руддщ", Some(PhysicalKey::A)).is_none());
+    assert!(correction(&mut e, Layout::English, "hello", Some(PhysicalKey::O)).is_none());
+    Ok(())
+}
+
+#[test]
+fn manual_switch_preserves_case_and_can_switch_without_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut e = engine()?;
+    let plan = correction(&mut e, Layout::Secondary, "Руддщ", None).ok_or("no conversion")?;
+    assert_eq!(plan.text, "Hello");
+    let empty = correction(&mut e, Layout::English, "hello ", None).ok_or("no toggle")?;
+    assert_eq!((empty.delete, empty.text.len()), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn comma_can_be_a_letter_or_a_separator() -> Result<(), Box<dyn std::error::Error>> {
+    let mut e = engine()?;
+    let word = correction(&mut e, Layout::English, ",f,f", Some(PhysicalKey::F))
+        .ok_or("missing conversion")?;
+    assert_eq!(word.text, "баба");
+    assert_eq!(word.delete, 4);
+    assert!(correction(&mut e, Layout::English, ",", Some(PhysicalKey::Comma)).is_none());
+    let manual = correction(&mut e, Layout::English, ",", None).ok_or("missing comma")?;
+    assert_eq!(manual.text, "б");
+    assert!(correction(&mut e, Layout::English, "hello,", None).is_none());
+    Ok(())
+}
+
+#[test]
+fn rejects_mixed_or_oversized_tokens() -> Result<(), Box<dyn std::error::Error>> {
+    let mut e = engine()?;
+    for text in [
+        "foo@ghsdbn",
+        "a2ghsdbn",
+        "aб",
+        "💡abc",
+        &"a".repeat(e.config().max_token_len + 1),
+    ] {
+        assert!(correction(&mut e, Layout::English, text, None).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn bundled_pack_fixtures() -> Result<(), Box<dyn std::error::Error>> {
+    let mut e = engine()?;
+    for (input, typed, expected) in [
+        ("port", None, "зщке"),
+        ("Port", None, "Зщке"),
+        ("ghsd", Some(PhysicalKey::D), "прив"),
+        ("ghsdbn", Some(PhysicalKey::N), "привіт"),
+        ("lj,ht", Some(PhysicalKey::T), "добре"),
+        (",", None, "б"),
+    ] {
+        let result = correction(&mut e, Layout::English, input, typed)
+            .ok_or_else(|| format!("missing plan for fixture {input}"))?;
+        assert_eq!(result.text, expected);
+        assert_eq!(result.delete, expected.encode_utf16().count());
+    }
+    assert!(correction(&mut e, Layout::English, "port", Some(PhysicalKey::T)).is_none());
+    Ok(())
+}
+
+pub(crate) fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+    let bundle = LanguageBundle::embedded()?;
+    let source = |id, layout| {
+        let mut m = [0; MAP_LEN];
+        for (i, ch) in m.iter_mut().enumerate() {
+            if let Some(key) = PhysicalKey::from_index((i % WIDTH) as u8) {
+                let kb = &bundle.pack(layout).keyboard;
+                let caps = i / WIDTH >= 2 && kb.render(key, false).is_alphabetic();
+                *ch = kb.render(key, ((i / WIDTH) & 1 == 1) ^ caps) as u32;
+            }
+        }
+        Source::probe(id, m, &bundle)
+    };
+    let pair = Pair {
+        active: source(1, Layout::English).ok_or("English")?,
+        target: source(2, Layout::Secondary).ok_or("secondary")?,
+    };
+    Ok((Engine::new(EngineConfig::default(), bundle)?, pair))
+}
+
+fn letter(key: PhysicalKey) -> Action {
+    Action::Letter(Stroke {
+        key,
+        shift: false,
+        caps: false,
+    })
+}
+
+fn press(typing: &mut Typing, engine: &mut Engine, keys: &[PhysicalKey]) {
+    for &key in keys {
+        typing.resume(engine);
+        typing.observe(engine, letter(key));
+    }
+}
+
+#[test]
+fn edit_after_automatic_switch_and_coalesced_burst() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert!(typing.verify_word(&engine, "ghsd", 0, false));
+    assert_eq!(typing.pending().unwrap().text, "прив");
+    press(&mut typing, &mut engine, &[B, N]);
+    assert!(typing.verify_word(&engine, "ghsdbn", 0, false));
+    assert_eq!(typing.submit().unwrap().text, "привіт");
+    assert!(typing.submit().is_none());
+    assert!(typing.confirm(&mut engine, 2));
+    typing.observe(&mut engine, Action::Backspace);
+    typing.observe(&mut engine, Action::Manual);
+    assert!(typing.verify_word(&engine, "приві", 0, true));
+    assert_eq!(typing.submit().unwrap().text, "ghsdb");
+}
+
+#[test]
+fn manual_after_finishing_an_auto_corrected_prefix_uses_the_whole_word() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert!(typing.verify_word(&engine, "ghsd", 0, false));
+    assert_eq!(typing.submit().unwrap().text, "прив");
+    assert!(typing.confirm(&mut engine, 2));
+    press(&mut typing, &mut engine, &[B, N]);
+    typing.observe(&mut engine, Action::Manual);
+    assert!(typing.needs_word());
+    assert!(typing.verify_word(&engine, "привіт", 0, true));
+    assert_eq!(typing.submit().unwrap().text, "ghsdbn");
+    assert!(typing.confirm(&mut engine, 1));
+    assert!(!typing.confirm(&mut engine, 1));
+    typing.observe(&mut engine, Action::Manual);
+    assert!(typing.verify_word(&engine, "ghsdbn", 0, true));
+    assert_eq!(typing.submit().unwrap().text, "привіт");
+}
+
+#[test]
+fn consecutive_switches_at_end_and_middle_preserve_exact_source() {
+    use PhysicalKey::*;
+    for trailing in [0, 1] {
+        let (mut engine, mut pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        pair.active.id = 37;
+        typing.bind(&mut engine, 4, Some(pair));
+        press(&mut typing, &mut engine, &[P, O, R, T]);
+        if trailing == 1 {
+            for action in [Action::Left, Action::Left, Action::Right] {
+                typing.observe(&mut engine, action);
+            }
+        }
+        for (before, after, id) in [
+            ("port", "зщке", 2),
+            ("зщке", "port", 37),
+            ("port", "зщке", 2),
+        ] {
+            typing.observe(&mut engine, Action::Manual);
+            assert!(!typing.verify_word(&engine, "pott", trailing, true));
+            assert!(!typing.verify_word(&engine, before, trailing + 1, true));
+            assert!(typing.verify_word(&engine, before, trailing, true));
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.text, after);
+            assert_eq!(plan.trailing, trailing);
+            assert!(typing.confirm(&mut engine, id));
+            assert_eq!(typing.pair().unwrap().active.id, id);
+        }
+    }
+}
+
+#[test]
+fn deleted_or_retyped_word_needs_an_explicit_manual_request() {
+    use PhysicalKey::*;
+    for deletion in [Action::Delete, Action::Backspace] {
+        for (text, offset, expected, retype) in [
+            ("por", 0, "зщк", None),
+            ("port", 0, "зщке", Some(T)),
+            ("pot", 1, "зще", None),
+            ("port", 1, "зщке", Some(R)),
+        ] {
+            let (mut engine, pair) = fixture().unwrap();
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 3, Some(pair));
+            press(&mut typing, &mut engine, &[P, O, R, T]);
+            if offset == 1 {
+                typing.observe(&mut engine, Action::Left);
+            }
+            typing.observe(&mut engine, deletion);
+            if let Some(key) = retype {
+                typing.observe(&mut engine, letter(key));
+            }
+            assert!(typing.needs_word());
+            assert!(!typing.verify_word(&engine, text, offset, false));
+            typing.observe(&mut engine, Action::Manual);
+            for bad in ["a2b", "pж", "p,", "a💡", "a b"] {
+                assert!(!typing.verify_word(&engine, bad, 0, true));
+            }
+            assert!(typing.verify_word(&engine, text, offset, true));
+            assert_eq!(typing.submit().unwrap().text, expected);
+            assert!(typing.confirm(&mut engine, 2));
+            typing.observe(&mut engine, Action::Manual);
+            assert!(typing.verify_word(&engine, expected, offset, true));
+            assert_eq!(typing.submit().unwrap().text, text);
+        }
+    }
+}
+
+#[test]
+fn stale_history_cannot_authorize_a_reverse_switch() {
+    use PhysicalKey::*;
+    for case in 0..7 {
+        let (mut engine, mut pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 3, Some(pair.clone()));
+        press(&mut typing, &mut engine, &[P, O, R, T]);
+        typing.observe(&mut engine, Action::Manual);
+        assert!(typing.submit().is_some());
+        if case == 0 {
+            assert!(!typing.confirm(&mut engine, 999));
+        } else {
+            assert!(typing.confirm(&mut engine, 2));
+            std::mem::swap(&mut pair.active, &mut pair.target);
+            match case {
+                1 => {
+                    typing.bind(&mut engine, 4, Some(pair));
+                }
+                2 => {
+                    pair.active.id = 42;
+                    typing.bind(&mut engine, 3, Some(pair));
+                }
+                3 => {
+                    typing.bind(&mut engine, 3, None);
+                }
+                4 => {
+                    typing.observe(&mut engine, Action::Bypass);
+                }
+                5 => {
+                    typing.observe(&mut engine, Action::Boundary);
+                }
+                _ => engine.set_host_context(crate::HostContext {
+                    secure_input: true,
+                    ..Default::default()
+                }),
+            }
+        }
+        typing.observe(&mut engine, Action::Manual);
+        assert!(!typing.verify_word(&engine, "зщке", 0, true));
+    }
+}
+
+#[test]
+fn manual_and_automatic_edits_keep_the_destination_for_the_next_word() {
+    use PhysicalKey::*;
+    for manual in [true, false] {
+        for separator in [" ", "\u{a0}"] {
+            let (mut engine, mut pair) = fixture().unwrap();
+            pair.active.id = 37;
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 3, Some(pair));
+            let (before, after) = if manual {
+                press(&mut typing, &mut engine, &[P, O, R, T]);
+                typing.observe(&mut engine, Action::Left);
+                typing.observe(&mut engine, Action::Arm);
+                typing.observe(&mut engine, Action::Manual);
+                (
+                    Snapshot::new("before por".into(), "t after"),
+                    "зщке".to_owned(),
+                )
+            } else {
+                for key in [G, H, S, D, B, N] {
+                    typing.observe(&mut engine, letter(key));
+                }
+                assert!(typing.queued_automatic());
+                assert_eq!(
+                    typing.observe(&mut engine, Action::Space),
+                    ObservationAction::SwitchFutureLayout(Layout::Secondary)
+                );
+                assert_eq!(typing.delay_ms(38_000), 2);
+                let old = Snapshot::new("before ghsdbn".into(), "");
+                assert_eq!(typing.prepare(&engine, &old, false), Err(Check::Wait(5)));
+                assert_eq!(typing.prepare(&engine, &old, true), Err(Check::Reject));
+                (
+                    Snapshot::new(format!("before ghsdbn{separator}"), "after"),
+                    format!("привіт{separator}"),
+                )
+            };
+            let word = typing.prepare(&engine, &before, !manual).unwrap();
+            let edit = typing.submit().unwrap();
+            assert_eq!(edit.text, after);
+            assert_eq!(edit.inverse_text, word.text);
+            assert_eq!(edit.trailing, usize::from(manual));
+            assert!(!typing.resume(&mut engine));
+            assert_eq!(typing.check_source(&mut engine, 37, 0), Err(Check::Wait(2)));
+            assert_eq!(typing.check_source(&mut engine, 2, 4), Ok(()));
+            if manual {
+                typing.observe(&mut engine, Action::Right);
+                typing.observe(&mut engine, Action::Space);
+            }
+            // One physical key cannot trigger a second automatic correction.
+            assert_eq!(
+                typing.observe(&mut engine, letter(P)),
+                ObservationAction::None
+            );
+            assert_eq!(engine.current_layout(), Layout::Secondary);
+            assert_eq!(typing.pair().unwrap().active.id, 2);
+            typing.observe(&mut engine, Action::Manual);
+            let sample = Snapshot::new("з".into(), "");
+            typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!(typing.submit().unwrap().text, "p");
+            assert_eq!(typing.check_source(&mut engine, 37, 0), Ok(()));
+            typing.observe(&mut engine, Action::Space);
+            typing.observe(&mut engine, letter(P));
+            assert_eq!(engine.current_layout(), Layout::English);
+            assert_eq!(typing.pair().unwrap().active.id, 37);
+        }
+    }
+}
+
+#[test]
+fn only_an_exact_unmodified_space_can_complete_a_queued_automatic_edit() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    for action in [Action::Space, Action::Boundary, Action::Bypass] {
+        press(&mut typing, &mut engine, &[G, H, S, D]);
+        let prior = Snapshot::new("ghs".into(), "");
+        assert_eq!(typing.prepare(&engine, &prior, false), Err(Check::Wait(5)));
+        assert_eq!(typing.prepare(&engine, &prior, true), Err(Check::Reject));
+        typing.observe(&mut engine, action);
+        for bad in ["ghsd\t", "ghsd\n", "ghsd  ", "ghsdx ", "xghsd ", "ghs "] {
+            assert_eq!(
+                typing.prepare(&engine, &Snapshot::new(bad.into(), ""), false),
+                Err(Check::Reject)
+            );
+        }
+        typing.observe(&mut engine, Action::Space);
+        assert!(typing.pending().is_none());
+        assert_eq!(engine.current_layout(), Layout::English);
+    }
+}
+
+#[test]
+fn manual_recovery_requires_an_exact_fresh_suffix_and_matching_caret() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair));
+    press(&mut typing, &mut engine, &[O, R, T]);
+    typing.observe(&mut engine, Action::Arm);
+    typing.observe(&mut engine, Action::Manual);
+    for (left, right) in [
+        ("before post", ""),
+        ("before por", "t"),
+        ("before 2ort", ""),
+        ("before 🗂ort", ""),
+    ] {
+        assert!(
+            typing
+                .prepare(&engine, &Snapshot::new(left.into(), right), false)
+                .is_err()
+        );
+    }
+    let sample = Snapshot::new("before port".into(), "");
+    assert!(!typing.verify_word(&engine, "port", 0, false));
+    let word = typing.prepare(&engine, &sample, false).unwrap();
+    assert_eq!(word.text, "port");
+    let edit = typing.submit().unwrap();
+    assert_eq!((edit.delete, edit.trailing), (4, 0));
+    let changed = edit.text.clone();
+    assert!(typing.confirm(&mut engine, 2));
+    typing.observe(&mut engine, Action::Manual);
+    // A previous conversion is not evidence of fresh input.
+    assert!(!typing.verify_word(&engine, &format!("{changed}{changed}"), 0, true));
+    assert!(typing.verify_word(&engine, &changed, 0, true));
+    assert_eq!(typing.submit().unwrap().text, "port");
+}
+
+#[test]
+fn manual_snapshot_recovery_does_not_cross_a_binding_change() {
+    for detached in [false, true] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair.clone()));
+        if detached {
+            typing.bind(&mut engine, 1, None);
+        }
+        typing.bind(&mut engine, 2, Some(pair));
+        typing.reset(&mut engine);
+        let sample = Snapshot::new("before port".into(), "");
+        typing.observe(&mut engine, Action::Arm);
+        typing.observe(&mut engine, Action::Manual);
+        assert_eq!(
+            typing.prepare_detailed(&engine, &sample, false),
+            Err(PlanError::NoToken)
+        );
+        typing.reset(&mut engine);
+        use PhysicalKey::*;
+        press(&mut typing, &mut engine, &[P, O, R, T]);
+        typing.observe(&mut engine, Action::Manual);
+        assert!(typing.prepare(&engine, &sample, false).is_ok());
+    }
+}
+
+#[test]
+fn manual_snapshot_recovers_a_lost_token_and_preserves_the_caret() {
+    for (left, right, trailing) in [("before port", "", 0), ("before por", "t after", 1)] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        typing.reset(&mut engine);
+        for (old, new, id) in [
+            ("port", "зщке", 2),
+            ("зщке", "port", 1),
+            ("port", "зщке", 2),
+        ] {
+            let split = old
+                .char_indices()
+                .nth(4 - trailing)
+                .map_or(old.len(), |(i, _)| i);
+            let sample = Snapshot::new(
+                format!("before {}", &old[..split]),
+                &format!("{}{}", &old[split..], &right[trailing..]),
+            );
+            if old == "port" {
+                assert_eq!(sample, Snapshot::new(left.into(), right));
+            }
+            typing.observe(&mut engine, Action::Arm);
+            typing.observe(&mut engine, Action::Manual);
+            let word = typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!((word.text, word.trailing), (old, trailing));
+            let edit = typing.submit().unwrap();
+            assert_eq!((edit.text.as_str(), edit.trailing), (new, trailing));
+            assert!(typing.confirm(&mut engine, id));
+        }
+    }
+}
+
+#[test]
+fn manual_recovery_rejects_conflicts_and_ambiguous_snapshots() {
+    use PhysicalKey::*;
+    for (typed, left, right, why) in [
+        (false, "before ", "port", PlanError::NoToken),
+        (false, "before p2rt", "", PlanError::Ambiguous),
+        (true, "before por", "t after", PlanError::CaretMismatch),
+        (true, "before sort", "", PlanError::TokenMismatch),
+        (true, "before ", "", PlanError::Snapshot),
+    ] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        if typed {
+            press(&mut typing, &mut engine, &[P, O, R, T]);
+        }
+        typing.observe(&mut engine, Action::Manual);
+        assert_eq!(
+            typing.prepare_detailed(&engine, &Snapshot::new(left.into(), right), false),
+            Err(why)
+        );
+    }
+}
+
+#[test]
+fn a_different_source_or_expired_request_never_confirms_a_switch() {
+    for (id, elapsed) in [(1, 250), (3, 1), (0, 10)] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        typing.observe(&mut engine, Action::Manual);
+        typing
+            .prepare(&engine, &Snapshot::new(String::new(), ""), false)
+            .unwrap();
+        assert_eq!(typing.submit().unwrap().delete, 0);
+        assert_eq!(
+            typing.check_source(&mut engine, id, elapsed),
+            Err(Check::Reject)
+        );
+        assert_eq!(
+            typing.check_source(&mut engine, 2, elapsed),
+            Err(Check::Reject)
+        );
+        assert_eq!(engine.current_layout(), Layout::English);
+    }
+}

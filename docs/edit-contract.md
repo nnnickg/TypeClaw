@@ -1,0 +1,47 @@
+# Verified edits
+
+Both hosts use Rust's `Typing` to plan a correction and confirm its destination.
+A reset within the same field can recover a verified word on a manual request.
+A changed binding or lost field identity requires fresh input before recovery.
+When observation starts partway through a word, a manual request may extend an
+exact suffix only if the caret matches, every character maps unambiguously
+and the converted suffix agrees with the captured strokes. Automatic edits
+and reversals of confirmed edits cannot use this shortcut.
+
+Each edit has one `transaction::Transaction`. Windows drives it on its worker.
+Swift uses the same object through the C bridge and schedules reads asynchronously.
+
+1. Recheck the focused field, original word and caret.
+2. If the API requires a separate selection, select once and verify it.
+3. Consume write permission before calling the editor. Never retry an uncertain write.
+4. Verify the replacement. When needed, restore the caret once and verify it.
+5. Only a verified edit may commit a correction. Layout confirmation is a separate
+   check of the active input source. A layout-only shortcut has no edit transaction.
+
+Only pending observations can be polled. All stages share one deadline. The deadline
+prevents further operations after expiry but cannot interrupt a blocking OS call.
+Hosts retain responsibility for protected fields, focus identity, input collisions,
+range access, native undo and source switching.
+
+## Tests
+
+[Shared scenarios](edit-contract.tsv) run through the Windows flow and the Swift
+replacer. Each observation string uses `p` for pending, `c` for confirmed and
+`x` for invalid. A dash skips restoration. The final columns count writes,
+restorations and permission to proceed to the layout switch.
+
+Set `TYPECLAW_STAGE_LOG` to a file path to opt into Windows stage diagnostics.
+On macOS a nonempty value enables replacement diagnostics in unified logging.
+The transaction result reports edit verification independently of source confirmation.
+
+These scenarios cannot prove how a particular provider handles real keyboard
+input. Check repeated toggles, continued typing, focus changes, surrounding text,
+caret and Undo in each target editor. Windows range batching is on by default.
+Set `TYPECLAW_RANGE_BATCH=0` to disable it. Measure hook and complete correction
+latency separately. The Chrome fixture's worker timing excludes the physical hook.
+
+On Windows, set `TYPECLAW_TIMINGS` to a new file path and quit normally to
+flush aggregate histograms. Use `physical_down` for the physical key-down
+budget, including collision waits. The broader `hook` metric includes key
+releases and injected events. Compare `confirmed` alongside failures, stale
+requests and queue drops when evaluating end-to-end latency.

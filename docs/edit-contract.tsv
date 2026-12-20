@@ -1,0 +1,8 @@
+# name selection insertion restore expected-writes expected-restores expected-switches
+immediate	c	c	-	1	0	1
+interior	pc	ppc	pc	1	1	1
+selection_changed	px	c	-	0	0	0
+selection_timeout	ppppppp	c	-	0	0	0
+partial_delivery	c	px	-	1	0	0
+lost_caret	c	c	x	1	1	0
+restore_timeout	c	c	ppppppp	1	1	0

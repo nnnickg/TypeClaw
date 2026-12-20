@@ -1,20 +1,24 @@
 mod field;
+mod flow;
+mod ia2;
 mod office;
 mod range;
 mod transaction;
 
 use crate::{
-    correction::Correction,
     diagnostics::Reason,
     host::Request,
     layouts::Layouts,
-    word::{Action, Token},
+    stages::{Focus, Progress, Route, Stage, Switch},
 };
 use field::Field;
 #[cfg(test)]
 use field::executable;
 use std::path::Path;
-use typeclaw_core::Engine;
+use typeclaw_core::{
+    Engine, HostContext, ObservationAction,
+    typing::{Action, Check, PlanError, Replacement, Typing},
+};
 use typeclaw_host_config::{HostSurfaceFactsView, ResolvedHostConfig};
 use windows::{
     Win32::{
@@ -23,7 +27,6 @@ use windows::{
         UI::{
             Accessibility::*,
             Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
-            Input::KeyboardAndMouse::GetKeyboardLayout,
             WindowsAndMessaging::*,
         },
     },
@@ -120,8 +123,9 @@ fn replace(
     hwnd: HWND,
     caret: u32,
     trailing: u32,
-    plan: &Correction,
+    plan: &Replacement,
     mut current: impl FnMut(bool) -> Result<(), Reason>,
+    can_restore: impl FnOnce() -> bool,
 ) -> Result<(), Reason> {
     let end = caret.checked_add(trailing).ok_or(Reason::EditFailed(0))?;
     let start = u32::try_from(plan.delete)
@@ -141,7 +145,14 @@ fn replace(
     if selection(hwnd)? != (start, end) {
         return Err(Reason::EditFailed(0));
     }
-    current(true)?;
+    if let Err(reason) = current(true) {
+        // Only undo our own selection before dispatch. Never roll back a
+        // delivered or timed-out write, or move a selection made by the user.
+        if can_restore() && selection(hwnd) == Ok((start, end)) {
+            select(hwnd, caret, caret)?;
+        }
+        return Err(reason);
+    }
     if selection(hwnd)? != (start, end) {
         return Err(Reason::StaleRequest);
     }
@@ -161,17 +172,32 @@ fn replace(
 
 #[derive(Default)]
 pub struct Session {
+    pub trace: Progress,
     fields: field::Contexts,
-    token: Token,
+    typing: Typing,
+    boundary: u64,
     last_key: Option<(u64, usize, std::time::Instant)>,
     armed: Option<(u64, u64, range::Position)>,
 }
 
 impl Session {
-    pub fn reset(&mut self) {
-        self.token = Token::default();
-        self.last_key = None;
+    pub fn same_field(&self, ui: &IUIAutomation, field: u64) -> Option<bool> {
+        self.fields.same_field(ui, field)
+    }
+
+    pub fn reject(&mut self, action: Action, reason: Reason) {
         self.armed = None;
+        // A transient read failure loses this gesture, not the verified
+        // strokes. A new tap must capture and match a fresh position.
+        if matches!(reason, Reason::StaleRequest | Reason::NoCorrectionPlan(_))
+            || (matches!(action, Action::Arm | Action::Manual)
+                && reason == Reason::NoRange
+                && matches!(self.trace.stage, Stage::ManualArm | Stage::Caret))
+        {
+            return;
+        }
+        self.typing = Typing::detached();
+        self.last_key = None;
     }
 
     pub fn handle(
@@ -183,17 +209,29 @@ impl Session {
         engine: &mut Engine,
         wait: impl FnOnce(u32) -> Result<(), Reason>,
     ) -> Result<bool, Reason> {
+        self.trace = Progress {
+            alt_unverified: request.alt_unverified,
+            ..Progress::default()
+        };
+        let trace = &mut self.trace;
         let hwnd = request.same_context()?;
-        let field = Field::discover(ui, hwnd, request, config)?;
-        let id = self.fields.id(ui, &field);
+        let mut field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
+        let id = trace.field;
+        if field.office.is_some() {
+            trace.route = Route::Office;
+        }
+        trace.stage = Stage::Context;
         request.same_context()?;
-        self.token.observe(
-            id,
-            request.hkl,
-            request.boundary,
-            request.action,
-            config.engine.max_token_len,
-        );
+        let policy = HostContext {
+            automatic_switching_disabled: !field.automatic,
+            ..Default::default()
+        };
+        if self.boundary != request.boundary || engine.host_context() != policy {
+            self.typing.reset(engine);
+            self.boundary = request.boundary;
+            self.armed = None;
+        }
+        engine.set_host_context(policy);
         let pressed = self.armed.take();
         let interval_us = self
             .last_key
@@ -202,12 +240,10 @@ impl Session {
             .map_or(u64::MAX, |(_, _, at)| {
                 request.created.saturating_duration_since(at).as_micros() as u64
             });
-        if request.action == Action::Delete
-            || (!field.automatic && matches!(request.action, Action::Letter(_) | Action::Backspace))
-        {
-            return Ok(false);
+        if request.action != Action::Manual {
+            request.remember(request.hkl, None);
         }
-        request.current()?;
+        trace.stage = Stage::SourcePair;
         layouts.refresh(engine.bundle());
         if !layouts
             .sources
@@ -217,48 +253,110 @@ impl Session {
         {
             return Err(Reason::UnsupportedHkl(request.hkl));
         }
-        let pair = layouts
-            .sources
-            .resolve(id, request.hkl as u64, [0, 0])
-            .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
-        let edit = transaction::Edit {
-            ui,
-            request,
-            field: &field,
-            layouts,
-            limit: config.engine.max_token_len as i32 + 1,
-        };
-        if request.action == Action::Arm {
-            let position = edit.capture()?;
-            self.armed = Some((id, request.generation, position));
-            request.arm();
-            return Ok(false);
+        let pair = layouts.sources.resolve(id, request.hkl as u64, [0, 0]);
+        let target = self.typing.bind(engine, id, pair) as usize;
+        if target == 0 {
+            return Err(Reason::NoCorrectionPlan(request.hkl));
         }
         let manual = request.action == Action::Manual;
-        wait(typeclaw_core::edit::correction_delay_ms(
-            manual,
-            interval_us,
-        ))?;
-        let before = edit.capture()?;
-        if manual {
-            let (previous, sequence, position) = pressed.ok_or(Reason::FocusChanged)?;
-            if previous != id || sequence + 1 != request.generation || !before.matches(&position) {
-                return Err(Reason::StaleRequest);
+        if !manual {
+            let decision = self.typing.observe(engine, request.action);
+            if request.action != Action::Arm
+                && !matches!(decision, ObservationAction::SwitchFutureLayout(_))
+            {
+                return Ok(false);
             }
         }
-        let word = before
-            .snapshot
-            .word(config.engine.max_token_len)
-            .ok_or(Reason::NoRange)?;
-        let plan = self
-            .token
-            .plan(engine, &pair, &word, manual)
-            .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
-        debug_assert_eq!(plan.target, pair.target.layout);
+        request.current()?;
+        let mut transaction = request.clone();
+        let mut edit = transaction::Edit {
+            request: &mut transaction,
+            config,
+            field: &mut field,
+            layouts,
+            limit: self.typing.sample_radius(engine) as i32,
+        };
+        if request.action == Action::Arm {
+            trace.stage = Stage::ManualArm;
+            let position = edit.capture()?;
+            self.armed = Some((id, request.generation, position));
+            return Ok(false);
+        }
+        trace.stage = Stage::Coalesce;
+        wait(self.typing.delay_ms(interval_us))?;
+        trace.stage = Stage::Caret;
+        let mut before = edit.capture()?;
+        if manual {
+            trace.stage = Stage::ManualMatch;
+            let (previous, sequence, position) = pressed.ok_or(Reason::StaleRequest)?;
+            if previous != id || sequence != request.generation || !before.matches(&position) {
+                return Err(Reason::StaleRequest);
+            }
+            self.typing.observe(engine, Action::Manual);
+        }
+        trace.stage = Stage::Plan;
+        let mut retried = false;
+        let word = loop {
+            match self
+                .typing
+                .prepare_detailed(engine, &before.snapshot, retried)
+            {
+                Ok(word) => break word,
+                Err(PlanError::Wait(ms)) => {
+                    trace.stage = Stage::Word;
+                    std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+                    let next = edit.capture()?;
+                    if !next.follows(&before) {
+                        self.typing.reset(engine);
+                        return Err(Reason::StaleRequest);
+                    }
+                    before = next;
+                    trace.stage = Stage::Plan;
+                    retried = true;
+                }
+                Err(reason) => {
+                    trace.plan_error = Some(reason);
+                    self.typing.reset(engine);
+                    return Err(Reason::NoCorrectionPlan(request.hkl));
+                }
+            }
+        };
         let result = (|| {
-            edit.apply(&before, &word, &plan)?;
+            let plan = self
+                .typing
+                .submit()
+                .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+            let edited = plan.delete != 0;
+            trace.stage = Stage::Revalidate;
+            let _selection = edit.apply(&before, &word, plan, trace)?;
+            let batch = trace.stage == Stage::BatchCaret;
+            trace.replaced = edited;
+            trace.stage = Stage::BeforeLayout;
             edit.current()?;
-            let target = pair.target.id as usize;
+            let request = &*edit.request;
+            let hwnd = edit.field.hwnd;
+            let original = Focus {
+                hwnd: hwnd.0 as usize,
+                thread: edit.field.thread,
+                hkl: request.hkl,
+                foreground: None,
+            };
+            trace.stage = Stage::LayoutRequest;
+            trace.switch = Some(Switch {
+                ticket: request.generation,
+                original,
+                target,
+                observed: None,
+                confirmed: None,
+            });
+            // Batch admission armed this before the edit became visible.
+            // Re-arming here could report the second key as the first.
+            if !batch {
+                crate::stages::watch(request.generation);
+            }
+            // The OS may change HKL before the worker sees confirmation.
+            // Only the menu hint spans that gap. Edit authorization never does.
+            request.remember(request.hkl, Some(target));
             unsafe {
                 PostMessageW(
                     Some(hwnd),
@@ -268,24 +366,53 @@ impl Session {
                 )
                 .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
             }
+            trace.stage = Stage::LayoutConfirm;
             let sent = std::time::Instant::now();
             loop {
-                if crate::host::focus() != Some(hwnd) {
+                let observed = Focus::current();
+                let switch = trace.switch.as_mut().ok_or(Reason::FocusUnavailable)?;
+                switch.observed = Some(observed);
+                if observed.hwnd != original.hwnd || observed.thread != original.thread {
                     return Err(Reason::FocusChanged);
                 }
-                let actual = unsafe { GetKeyboardLayout(field.thread).0 as usize };
-                if actual == target {
-                    break;
+                let actual = observed.hkl;
+                if actual == target && !edit.field.native {
+                    // A browser can change fields without changing its HWND or HKL.
+                    edit.field.validate_focused_element()?;
+                    let checked = Focus::current();
+                    switch.observed = Some(checked);
+                    if !checked.same_editor_layout(observed) {
+                        return Err(Reason::FocusChanged);
+                    }
                 }
-                if actual != request.hkl || sent.elapsed() >= std::time::Duration::from_millis(250)
-                {
-                    return Err(Reason::LayoutRequestFailed(target, 0));
+                match self.typing.check_source(
+                    engine,
+                    actual as u64,
+                    sent.elapsed().as_millis() as u64,
+                ) {
+                    Ok(()) => {
+                        switch.confirmed = Some(std::time::Instant::now());
+                        break;
+                    }
+                    Err(Check::Wait(ms)) => {
+                        std::thread::sleep(std::time::Duration::from_millis(ms.into()))
+                    }
+                    Err(Check::Reject) => return Err(Reason::LayoutRequestFailed(target, 0)),
                 }
-                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            self.token.switched(target);
-            Ok(plan.delete != 0)
+            trace.stage = Stage::Confirmed;
+            if trace.transition.is_some() {
+                self.fields.confirmed_window(id, hwnd);
+            }
+            request.remember(target, None);
+            Ok(edited)
         })();
+        if result.is_err() {
+            self.typing.reset(engine);
+        }
+        if result.is_err() && matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
+            edit.request.remember(request.hkl, None);
+        }
         if result.is_err()
             && let Some(t) = crate::timing::METRICS.get()
         {
@@ -300,6 +427,97 @@ mod tests {
     use super::*;
     use typeclaw_core::Layout;
     use windows::core::w;
+
+    #[test]
+    fn repeated_taps_survive_missed_caret_reads_but_not_focus_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use typeclaw_core::{
+            EngineConfig,
+            PhysicalKey::*,
+            data::LanguageBundle,
+            sources::{MAP_LEN, Pair, Source, Stroke, WIDTH},
+        };
+        fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+            let bundle = LanguageBundle::embedded()?;
+            let source = |id, layout| {
+                let mut m = [0; MAP_LEN];
+                for (i, ch) in m.iter_mut().enumerate() {
+                    if let Some(key) = typeclaw_core::PhysicalKey::from_index((i % WIDTH) as u8) {
+                        let kb = &bundle.pack(layout).keyboard;
+                        let caps = i / WIDTH >= 2 && kb.render(key, false).is_alphabetic();
+                        *ch = kb.render(key, ((i / WIDTH) & 1 == 1) ^ caps) as u32;
+                    }
+                }
+                Source::probe(id, m, &bundle)
+            };
+            let pair = Pair {
+                active: source(1, Layout::English).ok_or("English")?,
+                target: source(2, Layout::Secondary).ok_or("secondary")?,
+            };
+            Ok((Engine::new(EngineConfig::default(), bundle)?, pair))
+        }
+        let (mut engine, pair) = fixture()?;
+        let mut session = Session::default();
+        session.typing.bind(&mut engine, 7, Some(pair));
+        for key in [P, O, R, T] {
+            session.typing.observe(
+                &mut engine,
+                Action::Letter(Stroke {
+                    key,
+                    shift: false,
+                    caps: false,
+                }),
+            );
+        }
+        for i in 0..21 {
+            let (before, expected, target) = if i % 2 == 0 {
+                ("port", "зщке", 2)
+            } else {
+                ("зщке", "port", 1)
+            };
+            if i == 3 || i == 10 {
+                session.trace.stage = Stage::ManualArm;
+                session.reject(Action::Arm, Reason::NoRange);
+                session.reject(Action::Manual, Reason::StaleRequest);
+            }
+            if i == 6 {
+                session.trace.stage = Stage::Caret;
+                session.reject(Action::Manual, Reason::NoRange);
+            }
+            session.typing.observe(&mut engine, Action::Arm);
+            session.typing.observe(&mut engine, Action::Manual);
+            let snapshot = typeclaw_core::edit::Snapshot::new(before.into(), "");
+            assert!(session.typing.prepare(&engine, &snapshot, false).is_ok());
+            assert_eq!(session.typing.submit().ok_or("tap")?.text, expected);
+            assert_eq!(session.typing.check_source(&mut engine, target, 0), Ok(()));
+        }
+        session.typing.observe(&mut engine, Action::Space);
+        session.typing.observe(
+            &mut engine,
+            Action::Letter(Stroke {
+                key: P,
+                shift: false,
+                caps: false,
+            }),
+        );
+        assert_eq!(engine.current_layout(), Layout::Secondary);
+        session.typing.observe(&mut engine, Action::Manual);
+        assert_eq!(
+            session.typing.pending().ok_or("next key")?.inverse_text,
+            "з"
+        );
+        session.reject(Action::Arm, Reason::FocusChanged);
+        assert!(session.typing.pair().is_none());
+        session.typing.bind(&mut engine, 8, Some(fixture()?.1));
+        session.typing.observe(&mut engine, Action::Arm);
+        session.typing.observe(&mut engine, Action::Manual);
+        let other = typeclaw_core::edit::Snapshot::new("port".into(), "");
+        assert_eq!(
+            session.typing.prepare_detailed(&engine, &other, false),
+            Err(PlanError::NoToken)
+        );
+        Ok(())
+    }
 
     #[test]
     fn native_control_policy() -> windows::core::Result<()> {
@@ -333,6 +551,87 @@ mod tests {
     }
 
     #[test]
+    fn late_prefix_cancellation_leaves_all_physical_input_and_no_selection()
+    -> windows::core::Result<()> {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!("ghsd"),
+                WS_POPUP,
+                0,
+                0,
+                240,
+                25,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let plan = Replacement {
+                target: Layout::Secondary,
+                delete: 4,
+                text: "прив".into(),
+                inverse_text: "ghsd".into(),
+                trailing: 0,
+            };
+            assert_eq!(select(hwnd, 4, 4), Ok(()));
+            let result = replace(
+                hwnd,
+                4,
+                0,
+                &plan,
+                |selected| {
+                    if selected {
+                        Err(Reason::StaleRequest)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || true,
+            );
+            assert_eq!(result, Err(Reason::StaleRequest));
+            assert_eq!(selection(hwnd), Ok((4, 4)));
+            for key in b"bn" {
+                SendMessageW(hwnd, WM_CHAR, Some(WPARAM(*key as usize)), Some(LPARAM(1)));
+            }
+            let mut buf = [0; 32];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "ghsdbn");
+            assert_eq!(selection(hwnd), Ok((6, 6)));
+            let plan = Replacement {
+                target: Layout::Secondary,
+                delete: 6,
+                text: "привіт".into(),
+                inverse_text: "ghsdbn".into(),
+                trailing: 0,
+            };
+            assert_eq!(replace(hwnd, 6, 0, &plan, |_| Ok(()), || true), Ok(()));
+            let len = GetWindowTextW(hwnd, &mut buf);
+            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "привіт");
+            assert_eq!(selection(hwnd), Ok((6, 6)));
+            // Never erase an intervening user selection, even in the same HWND.
+            let _ = replace(
+                hwnd,
+                6,
+                0,
+                &plan,
+                |selected| {
+                    if selected {
+                        select(hwnd, 1, 3)?;
+                        return Err(Reason::StaleRequest);
+                    }
+                    Ok(())
+                },
+                || true,
+            );
+            assert_eq!(selection(hwnd), Ok((1, 3)));
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replaces_only_the_verified_range_and_supports_undo() -> windows::core::Result<()> {
         use windows::Win32::UI::Controls::EM_UNDO;
         unsafe {
@@ -350,31 +649,40 @@ mod tests {
                 None,
                 None,
             )?;
-            let plan = Correction {
+            let plan = Replacement {
                 target: Layout::Secondary,
                 delete: 4,
                 text: "зщке".into(),
+                inverse_text: "port".into(),
+                trailing: 0,
             };
             assert!(select(hwnd, 11, 11).is_ok());
             assert_eq!(
-                replace(hwnd, 3, 0, &plan, |_| Ok(())),
+                replace(hwnd, 3, 0, &plan, |_| Ok(()), || true),
                 Err(Reason::EditFailed(0))
             );
             assert_eq!(
-                replace(hwnd, 10, 0, &plan, |_| Ok(())),
+                replace(hwnd, 10, 0, &plan, |_| Ok(()), || true),
                 Err(Reason::StaleRequest)
             );
             let mut checks = 0;
             assert_eq!(
-                replace(hwnd, 11, 0, &plan, |_| {
-                    checks += 1;
-                    (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
-                }),
+                replace(
+                    hwnd,
+                    11,
+                    0,
+                    &plan,
+                    |_| {
+                        checks += 1;
+                        (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
+                    },
+                    || false
+                ),
                 Err(Reason::FocusChanged)
             );
             assert_eq!(selection(hwnd), Ok((7, 11)));
             assert!(select(hwnd, 11, 11).is_ok());
-            assert!(replace(hwnd, 11, 0, &plan, |_| Ok(())).is_ok());
+            assert!(replace(hwnd, 11, 0, &plan, |_| Ok(()), || true).is_ok());
             let read = || {
                 let mut buf = [0; 64];
                 let len = GetWindowTextW(hwnd, &mut buf);
@@ -384,7 +692,7 @@ mod tests {
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");
             assert!(select(hwnd, 9, 9).is_ok());
-            assert!(replace(hwnd, 9, 2, &plan, |_| Ok(())).is_ok());
+            assert!(replace(hwnd, 9, 2, &plan, |_| Ok(()), || true).is_ok());
             assert_eq!(read(), "prefix зщке suffix");
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");
@@ -394,5 +702,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod chromium;
 #[cfg(test)]
 mod physical;

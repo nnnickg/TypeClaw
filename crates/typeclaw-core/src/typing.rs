@@ -1,0 +1,502 @@
+//! Shared native typing state. Hosts own focus checks, editor I/O and OS switches.
+use crate::{
+    Engine, InputEvent, Layout, ObservationAction,
+    edit::{Snapshot, Word, correction_delay_ms},
+    sources::{Pair, Stroke},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Letter(Stroke),
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Arm,
+    Manual,
+    Space,
+    Boundary,
+    Bypass,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Replacement {
+    pub target: Layout,
+    pub delete: usize,
+    pub text: String,
+    pub inverse_text: String,
+    pub trailing: usize,
+}
+
+impl Replacement {
+    pub fn capture(engine: &Engine, target: Layout) -> Self {
+        let source = match target {
+            Layout::English => Layout::Secondary,
+            Layout::Secondary => Layout::English,
+        };
+        let candidates = engine.token_candidates();
+        Self {
+            target,
+            delete: engine.token_len(),
+            text: candidates.get(target).to_owned(),
+            inverse_text: candidates.get(source).to_owned(),
+            trailing: 0,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    #[default]
+    Automatic,
+    AfterSpace,
+    Manual,
+    Reverse,
+}
+
+impl Trigger {
+    fn manual(self) -> bool {
+        matches!(self, Self::Manual | Self::Reverse)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Check {
+    /// A provider still shows the exact token before the last key.
+    Wait(u32),
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    Wait(u32),
+    NoToken,
+    Snapshot,
+    TokenMismatch,
+    CaretMismatch,
+    Ambiguous,
+}
+
+#[derive(Default)]
+enum Plan {
+    #[default]
+    None,
+    Pending(Replacement),
+    Submitted(Replacement),
+    Confirmed(Replacement),
+}
+
+#[derive(Default)]
+pub struct Typing {
+    binding: Option<(u64, Pair)>,
+    plan: Plan,
+    trigger: Trigger,
+    edited: bool,
+    trailing: usize,
+    disallow_empty: bool,
+    context_changed: bool,
+}
+
+impl Typing {
+    /// Discard all provider history without granting first-bind recovery
+    /// to an unrelated field after an identity or safety failure.
+    pub fn detached() -> Self {
+        Self {
+            context_changed: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn pair(&self) -> Option<&Pair> {
+        self.binding.as_ref().map(|(_, pair)| pair)
+    }
+
+    pub fn bind(&mut self, engine: &mut Engine, context: u64, pair: Option<Pair>) -> u64 {
+        let binding = pair.map(|p| (context, p));
+        if self.binding != binding || binding.is_none() {
+            // A token reset can be recovered from a fresh snapshot in the same
+            // field. A new binding needs fresh input before recovering a word.
+            self.context_changed |= self.binding.is_some();
+            self.binding = binding;
+            self.reset(engine);
+        }
+        self.pair().map_or(0, |p| p.target.id)
+    }
+
+    pub fn reset(&mut self, engine: &mut Engine) {
+        if let Some(pair) = self.pair() {
+            engine.reset_layout(pair.active.layout);
+        } else {
+            engine.reset_token();
+        }
+        self.edited = false;
+        self.disallow_empty = false;
+        self.trailing = 0;
+        self.plan = Plan::None;
+    }
+
+    pub fn forget_toggle(&mut self) {
+        if matches!(self.plan, Plan::Confirmed(_)) {
+            self.plan = Plan::None;
+            self.trailing = 0;
+        }
+    }
+
+    // Include a boundary character beyond the longest token and any
+    // already typed delimiter. Both editor reads use this same radius.
+    pub fn sample_radius(&self, engine: &Engine) -> usize {
+        engine.config().max_token_len
+            + 1
+            + usize::from(self.pending().is_some() && self.trigger == Trigger::AfterSpace)
+    }
+
+    pub fn delay_ms(&self, interval_us: u64) -> u32 {
+        match self.trigger {
+            Trigger::AfterSpace => 2,
+            Trigger::Manual | Trigger::Reverse => correction_delay_ms(true, interval_us),
+            Trigger::Automatic => correction_delay_ms(false, interval_us),
+        }
+    }
+
+    pub fn queued_automatic(&self) -> bool {
+        self.trigger == Trigger::Automatic && self.pending().is_some()
+    }
+
+    pub fn resume(&mut self, engine: &mut Engine) -> bool {
+        if !self.queued_automatic() {
+            return false;
+        }
+        if let Some(pair) = self.pair()
+            && engine.resume_uncommitted_token(pair.active.layout)
+        {
+            self.plan = Plan::None;
+            return true;
+        }
+        false
+    }
+
+    pub fn observe(&mut self, engine: &mut Engine, action: Action) -> ObservationAction {
+        use ObservationAction::{None, ResetToken, SwitchFutureLayout};
+        if self.binding.is_none() || engine.host_context().bypasses_engine() {
+            self.reset(engine);
+            return ResetToken;
+        }
+        if let Some(plan) = self.pending() {
+            if action == Action::Space && self.trigger == Trigger::Automatic {
+                let target = plan.target;
+                self.trigger = Trigger::AfterSpace;
+                return SwitchFutureLayout(target);
+            }
+            if !self.resume(engine) {
+                self.reset(engine);
+            }
+        }
+        if action == Action::Arm {
+            self.trigger = Trigger::Manual;
+            return None;
+        }
+        if action == Action::Manual {
+            let Some(pair) = self.pair() else { return None };
+            let target = pair.target.layout;
+            self.trigger = Trigger::Manual;
+            let mut plan = match std::mem::take(&mut self.plan) {
+                Plan::Confirmed(mut last) => {
+                    self.trigger = Trigger::Reverse;
+                    std::mem::swap(&mut last.text, &mut last.inverse_text);
+                    last.target = target;
+                    last
+                }
+                _ => Replacement::capture(engine, target),
+            };
+            plan.trailing = self.trailing;
+            self.plan = Plan::Pending(plan);
+            return engine.force_switch_layout().action.clone();
+        }
+
+        if matches!(action, Action::Left | Action::Right) {
+            let len = match &self.plan {
+                Plan::Confirmed(last) => last.delete,
+                _ => engine.token_len(),
+            };
+            match action {
+                Action::Left if self.trailing < len => self.trailing += 1,
+                Action::Right if self.trailing != 0 => self.trailing -= 1,
+                _ => self.reset(engine),
+            }
+            self.disallow_empty = true;
+            return None;
+        }
+
+        if self.trailing != 0 || matches!(self.plan, Plan::Confirmed(_)) {
+            // The new token only contains a suffix after an edit or a switch
+            // inside a word. A manual toggle must verify the complete word.
+            self.reset(engine);
+            self.edited = matches!(action, Action::Letter(_));
+        }
+        self.plan = Plan::None;
+        self.context_changed = false;
+        self.disallow_empty = matches!(action, Action::Letter(_) | Action::Bypass);
+        let output = match action {
+            Action::Letter(stroke) => {
+                let Some(pair) = self.pair() else {
+                    return ResetToken;
+                };
+                engine.observe_stroke(pair, stroke)
+            }
+            Action::Backspace => {
+                self.edited = true;
+                engine.observe(InputEvent::Backspace)
+            }
+            Action::Delete => {
+                self.edited = true;
+                engine.reset_token();
+                return ResetToken;
+            }
+            Action::Space | Action::Boundary | Action::Bypass => {
+                self.edited = false;
+                engine.observe(if action != Action::Bypass {
+                    InputEvent::EndToken
+                } else {
+                    InputEvent::HostBypass
+                })
+            }
+            _ => return None,
+        };
+        let action = output.action.clone();
+        if let SwitchFutureLayout(target) = action {
+            self.trigger = Trigger::Automatic;
+            self.plan = Plan::Pending(Replacement::capture(engine, target));
+        }
+        action
+    }
+
+    pub fn needs_word(&self) -> bool {
+        self.edited || self.trailing != 0
+    }
+
+    pub fn pending(&self) -> Option<&Replacement> {
+        if let Plan::Pending(plan) = &self.plan {
+            Some(plan)
+        } else {
+            None
+        }
+    }
+
+    /// Both adapters must validate the same bounded snapshot before dispatch.
+    /// The caller proves field identity and one UTF-16 unit of caret movement
+    /// on the optional second read. No read retries are allowed after submit.
+    pub fn prepare<'a>(
+        &mut self,
+        engine: &Engine,
+        sample: &'a Snapshot,
+        retry: bool,
+    ) -> Result<Word<'a>, Check> {
+        self.prepare_detailed(engine, sample, retry)
+            .map_err(|reason| match reason {
+                PlanError::Wait(ms) => Check::Wait(ms),
+                _ => Check::Reject,
+            })
+    }
+
+    pub fn prepare_detailed<'a>(
+        &mut self,
+        engine: &Engine,
+        sample: &'a Snapshot,
+        retry: bool,
+    ) -> Result<Word<'a>, PlanError> {
+        let limit = engine.config().max_token_len;
+        let plan = self.pending().ok_or(PlanError::NoToken)?;
+        if !retry && !self.trigger.manual() && !engine.host_context().bypasses_engine() {
+            let original = plan.inverse_text.as_str();
+            let prior = match self.trigger {
+                Trigger::AfterSpace => Some(original),
+                _ => original
+                    .char_indices()
+                    .next_back()
+                    .filter(|(n, c)| *n != 0 && c.len_utf16() == 1)
+                    .map(|(n, _)| &original[..n]),
+            };
+            if let Some(prior) = prior
+                && !prior.is_empty()
+                && sample
+                    .word(limit)
+                    .is_some_and(|w| w.trailing == 0 && w.text == prior)
+            {
+                return Err(PlanError::Wait(5));
+            }
+        }
+        if self.trigger == Trigger::AfterSpace {
+            let word = sample.through_space(limit).ok_or(PlanError::Snapshot)?;
+            let (offset, delimiter) = word
+                .text
+                .char_indices()
+                .next_back()
+                .ok_or(PlanError::Snapshot)?;
+            self.check_word(engine, &word.text[..offset], 0, false, false)?;
+            let Plan::Pending(plan) = &mut self.plan else {
+                return Err(PlanError::Snapshot);
+            };
+            plan.text.push(delimiter);
+            plan.inverse_text.push(delimiter);
+            plan.delete += 1;
+            return Ok(word);
+        }
+        let word = sample.word(limit).ok_or(PlanError::Snapshot)?;
+        // A failed automatic transaction may have discarded the physical token.
+        // Only a fresh manual snapshot can recover it. Never replace a conflicting
+        // token or infer a word at the beginning of the following token.
+        let manual = self.trigger.manual();
+        let recover = manual
+            && plan.delete == 0
+            && !self.disallow_empty
+            && !self.context_changed
+            && word.trailing < word.text.encode_utf16().count();
+        self.check_word(engine, word.text, word.trailing, manual, recover)?;
+        Ok(word)
+    }
+
+    /// A suffix may be stale after deletion. Only a manual request may
+    /// reconstruct the complete verified word using unambiguous map entries.
+    pub fn verify_word(
+        &mut self,
+        engine: &Engine,
+        text: &str,
+        trailing: usize,
+        manual: bool,
+    ) -> bool {
+        self.check_word(engine, text, trailing, manual, false)
+            .is_ok()
+    }
+
+    fn check_word(
+        &mut self,
+        engine: &Engine,
+        text: &str,
+        trailing: usize,
+        manual: bool,
+        recover: bool,
+    ) -> Result<(), PlanError> {
+        let plan = self.pending().ok_or(PlanError::NoToken)?;
+        let units = text.encode_utf16().count();
+        if engine.host_context().bypasses_engine()
+            || units > engine.config().max_token_len
+            || trailing > units
+            || text.chars().any(char::is_whitespace)
+        {
+            return Err(PlanError::Snapshot);
+        }
+        if text.is_empty() {
+            return (manual && !self.disallow_empty && plan.delete == 0)
+                .then_some(())
+                .ok_or(PlanError::Snapshot);
+        }
+        if plan.inverse_text == text && plan.trailing == trailing {
+            return (units == plan.delete && plan.text.encode_utf16().count() == units)
+                .then_some(())
+                .ok_or(PlanError::Ambiguous);
+        }
+        // After a cold provider start the hook may only have observed a
+        // suffix. It must agree on both maps and end at the same caret.
+        // Never extend a previous conversion, or an automatic proposal.
+        let suffix = manual
+            && self.trigger == Trigger::Manual
+            && !self.context_changed
+            && !self.edited
+            && plan.delete > 0
+            && plan.delete < units
+            && plan.delete == plan.inverse_text.encode_utf16().count()
+            && trailing == plan.trailing
+            && trailing < plan.delete
+            && text.ends_with(&plan.inverse_text);
+        if !manual || !(self.edited || recover || suffix) {
+            return Err(if plan.delete == 0 {
+                PlanError::NoToken
+            } else if plan.inverse_text != text {
+                PlanError::TokenMismatch
+            } else {
+                PlanError::CaretMismatch
+            });
+        }
+        let pair = self.pair().ok_or(PlanError::NoToken)?;
+        let converted = text
+            .chars()
+            .map(|ch| pair.convert_edited_char(ch))
+            .collect::<Option<String>>()
+            .ok_or(PlanError::Ambiguous)?;
+        if suffix && !converted.ends_with(&plan.text) {
+            return Err(PlanError::Ambiguous);
+        }
+        self.plan = Plan::Pending(Replacement {
+            target: pair.target.layout,
+            delete: units,
+            text: converted,
+            inverse_text: text.to_owned(),
+            trailing,
+        });
+        self.trailing = trailing;
+        Ok(())
+    }
+
+    pub fn submit(&mut self) -> Option<&Replacement> {
+        if !matches!(self.plan, Plan::Pending(_)) {
+            return None;
+        }
+        let Plan::Pending(plan) = std::mem::take(&mut self.plan) else {
+            return None;
+        };
+        self.plan = Plan::Submitted(plan);
+        if let Plan::Submitted(plan) = &self.plan {
+            Some(plan)
+        } else {
+            None
+        }
+    }
+
+    /// The OS may acknowledge a switch before publishing the new source.
+    /// Poll only the unchanged original source. A third source wins immediately.
+    pub fn check_source(
+        &mut self,
+        engine: &mut Engine,
+        active: u64,
+        elapsed_ms: u64,
+    ) -> Result<(), Check> {
+        if matches!(self.plan, Plan::Submitted(_))
+            && self.pair().is_some_and(|p| p.active.id == active)
+            && elapsed_ms < 250
+        {
+            return Err(Check::Wait(2));
+        }
+        self.confirm(engine, active)
+            .then_some(())
+            .ok_or(Check::Reject)
+    }
+
+    /// Called only after the host has verified both the edit and OS source.
+    pub fn confirm(&mut self, engine: &mut Engine, active: u64) -> bool {
+        if !matches!(self.plan, Plan::Submitted(_)) {
+            return false;
+        }
+        let Plan::Submitted(plan) = std::mem::take(&mut self.plan) else {
+            return false;
+        };
+        let Some((_, pair)) = &mut self.binding else {
+            return false;
+        };
+        if pair.target.id != active || pair.target.layout != plan.target {
+            self.reset(engine);
+            return false;
+        }
+        std::mem::swap(&mut pair.active, &mut pair.target);
+        engine.reset_layout(plan.target);
+        self.edited = false;
+        self.trailing = plan.trailing;
+        self.disallow_empty = false;
+        if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
+            self.plan = Plan::Confirmed(plan);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;
