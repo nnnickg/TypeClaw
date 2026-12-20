@@ -444,6 +444,42 @@ fn only_an_exact_unmodified_space_can_complete_a_queued_automatic_edit() {
 }
 
 #[test]
+fn manual_recovery_requires_an_exact_fresh_suffix_and_matching_caret() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair));
+    press(&mut typing, &mut engine, &[O, R, T]);
+    typing.observe(&mut engine, Action::Arm);
+    typing.observe(&mut engine, Action::Manual);
+    for (left, right) in [
+        ("before post", ""),
+        ("before por", "t"),
+        ("before 2ort", ""),
+        ("before 🗂ort", ""),
+    ] {
+        assert!(
+            typing
+                .prepare(&engine, &Snapshot::new(left.into(), right), false)
+                .is_err()
+        );
+    }
+    let sample = Snapshot::new("before port".into(), "");
+    assert!(!typing.verify_word(&engine, "port", 0, false));
+    let word = typing.prepare(&engine, &sample, false).unwrap();
+    assert_eq!(word.text, "port");
+    let edit = typing.submit().unwrap();
+    assert_eq!((edit.delete, edit.trailing), (4, 0));
+    let changed = edit.text.clone();
+    assert!(typing.confirm(&mut engine, 2));
+    typing.observe(&mut engine, Action::Manual);
+    // A previous conversion is not evidence of fresh input.
+    assert!(!typing.verify_word(&engine, &format!("{changed}{changed}"), 0, true));
+    assert!(typing.verify_word(&engine, &changed, 0, true));
+    assert_eq!(typing.submit().unwrap().text, "port");
+}
+
+#[test]
 fn manual_snapshot_recovery_does_not_cross_a_binding_change() {
     for detached in [false, true] {
         let (mut engine, pair) = fixture().unwrap();

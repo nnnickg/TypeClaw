@@ -54,7 +54,9 @@ Record that separately from a successful conversion or an unexpected write.
 
 Only in disposable fields, set `TYPECLAW_RANGE_BATCH=1` for the test process.
 The agent tries one ordered batch of arrow movement, Shift selection, Unicode
-input and caret movement when a range writer is unavailable. This assumes
+input and caret movement when a range writer is unavailable. It also uses
+this path for eligible single words in plain UIA fields to avoid calling
+`SetValue`. The choice is made before any write. This assumes
 ordinary left-to-right navigation. Custom key handling, partial delivery or
 a focus change during delivery can produce unintended edits. Input batching
 does not provide rollback. Check text, formatting, caret and Undo manually.
@@ -62,7 +64,8 @@ For the ignored Chromium test also set `TYPECLAW_SCRATCH_CHROME=1` and leave
 the keyboard and mouse idle. A skipped range write fails this experiment.
 
 With both opt-ins set, `TYPECLAW_SCRATCH_LAYOUT=1` adds two third-word
-tests. Set `TYPECLAW_TEST_AUTO` to the same dummy prefix and suffix used
+tests and a single-word test where the first letter precedes observation
+and the remaining letters arrive after an idle interval. Set `TYPECLAW_TEST_AUTO` to the same dummy prefix and suffix used
 by the physical test. The scratch editor uses the configured language pack
 and installed layouts. It receives generated scan codes while the test
 calls the correction worker directly, including the manual arm and release
@@ -122,7 +125,11 @@ confirmed a switch or the switch never confirmed. Compare `same_hwnd` and
 `same_thread` as well. A browser can share these across fields.
 `foreground_hkl` samples the foreground window thread on both lines.
 `foreground_same_thread` compares it with the focused editor thread.
-Only the focused editor layout determines confirmation.
+Only the focused editor layout determines confirmation. `foreground_layout=split`
+means the two threads report different active sources. It does not establish
+what the taskbar displayed. `continuation=target` or `different` compares the
+sampled editor layout to the requested source only if both focus samples
+match the editor and the worker confirms the field. Otherwise it is `unverified`.
 `same_field_at_read` compares UIA elements on the worker after the hook.
 It does not establish field identity at the instant the key arrived. The taskbar
 indicator and actual rendered character must be checked visually. For that
@@ -154,8 +161,9 @@ means the same UIA element temporarily reported no keyboard focus.
 `focus_hwnd_changed` and `uia_element_changed` stop the transaction immediately.
 An unverified focus, value or selection never authorizes a second write.
 
-The generic UI Automation path needs a writable value equal to the entire
-verified word. Fields with other content or without a safe setter are skipped.
+The UI Automation value setter requires the entire verified word to equal the
+field value. Fields with other content need a verified range writer or the
+opt-in keyboard experiment. If neither is available, the edit is skipped.
 An unchanged word is a miss. A timed-out provider may complete late.
 Undo grouping depends on the editor.
 

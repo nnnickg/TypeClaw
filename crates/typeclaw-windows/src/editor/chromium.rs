@@ -40,6 +40,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
     for (label, value, offset) in [
+        ("idle-layout", "", 0),
         ("manual-layout", "", 0),
         ("auto-layout", "", 0),
         ("sequence", "before port", 11),
@@ -58,12 +59,16 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
             {
                 continue;
             }
-            fs::write(
-                &path,
+            let html = if label == "idle-layout" {
+                r#"<!doctype html><title>TypeClaw scratch</title>
+                <input id="box" aria-label="TypeClaw scratch">
+                <script>box.focus()</script>"#
+            } else {
                 r#"<!doctype html><title>TypeClaw scratch</title>
             <div id="box" role="textbox" contenteditable="true" aria-label="TypeClaw scratch"><b>one </b>two&nbsp;</div>
-            <script>box.focus(); getSelection().collapse(box.lastChild,4);</script>"#,
-            )?;
+            <script>box.focus(); getSelection().collapse(box.lastChild,4);</script>"#
+            };
+            fs::write(&path, html)?;
         } else if label == "sequence" {
             fs::write(
                 &path,
@@ -162,7 +167,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             (Some(hwnd), Some(false)) if label.ends_with("-layout") => {
-                layout_case(&ui, hwnd, label == "auto-layout")
+                layout_case(&ui, hwnd, label)
             }
             (Some(hwnd), Some(false)) => run_case(
                 &ui,
@@ -259,6 +264,9 @@ fn run_case(
                 return Ok(false);
             }
             let _guard = applied?;
+            if !extra && crate::batch::enabled() && trace.stage != Stage::BatchCaret {
+                return Err(Reason::EditFailed(0));
+            }
             if extra {
                 let doc = unsafe {
                     edit.field
@@ -320,7 +328,9 @@ fn run_case(
 
 // Test the real host transaction and the editor's rendered next character.
 // Direct actions exercise the worker, not recognition of a physical Alt tap.
-fn layout_case(ui: &IUIAutomation, hwnd: HWND, automatic: bool) -> Result<(), String> {
+fn layout_case(ui: &IUIAutomation, hwnd: HWND, label: &str) -> Result<(), String> {
+    let automatic = label == "auto-layout";
+    let idle = label == "idle-layout";
     use typeclaw_core::{PhysicalKey, sources::Stroke};
     use typeclaw_host_config::HostEnvironment;
     let mut env = HostEnvironment::from_process();
@@ -406,7 +416,17 @@ fn layout_case(ui: &IUIAutomation, hwnd: HWND, automatic: bool) -> Result<(), St
         select_source(english)?;
         let mut corrected = false;
         let mut letters = String::new();
-        for action in prefix
+        if idle {
+            // The first character predates observation. Never pass it to
+            // Session. Wait past the hint lifetime before resuming typing.
+            drop(
+                crate::batch::scratch_letters(&validate()?, &prefix[..1])
+                    .map_err(|e| format!("fixture start {e:?}"))?,
+            );
+            letters.push_str(&prefix[..1]);
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        for action in prefix[letters.len()..]
             .chars()
             .map(|ch| stroke(ch).map(Action::Letter))
             .chain(
@@ -466,6 +486,9 @@ fn layout_case(ui: &IUIAutomation, hwnd: HWND, automatic: bool) -> Result<(), St
             .map(|ch| source.output(stroke(ch)?).ok_or("unsupported fixture key"))
             .collect::<Result<String, _>>()?;
         let matches = |s: &typeclaw_core::edit::Snapshot| {
+            if idle {
+                return *s == typeclaw_core::edit::Snapshot::new(rendered.clone(), "");
+            }
             ["one two ", "one two\u{a0}"].iter().any(|head| {
                 *s == typeclaw_core::edit::Snapshot::new(format!("{head}{rendered}"), "")
             })

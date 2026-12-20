@@ -91,7 +91,7 @@ fn event(marker: usize, vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) ->
     }
 }
 
-fn build(old: &str, new: &str, trailing: usize, marker: usize) -> Result<Vec<INPUT>, Reason> {
+pub fn supports(old: &str, new: &str, trailing: usize) -> bool {
     // Arrow distances are not UTF-16 offsets for combining marks, bidi
     // runs or surrogate pairs. Limit this experiment to simple LTR words.
     let simple = |c: char| {
@@ -99,14 +99,18 @@ fn build(old: &str, new: &str, trailing: usize, marker: usize) -> Result<Vec<INP
             || matches!(c,' '|'\u{a0}'|'\u{c0}'..='\u{2af}'|'\u{370}'..='\u{482}'|'\u{48a}'..='\u{52f}')
     };
     let len = old.chars().count();
-    if !(1..=64).contains(&len)
-        || new.chars().count() != len
-        || trailing > len
-        || !old.chars().chain(new.chars()).all(simple)
-        || old == new
-    {
+    (1..=64).contains(&len)
+        && new.chars().count() == len
+        && trailing <= len
+        && old.chars().chain(new.chars()).all(simple)
+        && old != new
+}
+
+fn build(old: &str, new: &str, trailing: usize, marker: usize) -> Result<Vec<INPUT>, Reason> {
+    if !supports(old, new, trailing) {
         return Err(Reason::NoRange);
     }
+    let len = old.chars().count();
     let pair = |vk, scan, flags| {
         [
             event(marker, vk, scan, flags),

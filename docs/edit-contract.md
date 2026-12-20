@@ -2,7 +2,11 @@
 
 Both hosts use Rust's `Typing` to plan a correction and confirm its destination.
 A reset within the same field can recover a verified word on a manual request.
-A changed binding requires fresh input before that recovery is allowed.
+A changed binding or lost field identity requires fresh input before recovery.
+When observation starts partway through a word, a manual request may extend an
+exact suffix only if the caret matches, every character maps unambiguously
+and the converted suffix agrees with the captured strokes. Automatic edits
+and reversals of confirmed edits cannot use this shortcut.
 
 Each edit has one `transaction::Transaction`. Windows drives it on its worker.
 Swift uses the same object through the C bridge and schedules reads asynchronously.

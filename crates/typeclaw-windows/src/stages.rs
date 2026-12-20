@@ -48,6 +48,14 @@ impl Focus {
         (self.hwnd, self.thread, self.hkl) == (other.hwnd, other.thread, other.hkl)
     }
 
+    fn layout_agreement(self) -> &'static str {
+        match self.foreground {
+            Some((_, hkl)) if self.hkl != 0 && hkl == self.hkl => "aligned",
+            Some((_, hkl)) if self.hkl != 0 && hkl != 0 => "split",
+            _ => "unknown",
+        }
+    }
+
     fn foreground_details(self) -> String {
         self.foreground.map_or_else(
             || " foreground_hkl=unknown".into(),
@@ -268,9 +276,20 @@ impl Attempts {
             Some(false) => "false",
             None => "unknown",
         };
+        // An HKL in a different window is not evidence of continuation.
+        let same_editor = next.hwnd == original.hwnd
+            && next.thread == original.thread
+            && arrival.focus.hwnd == original.hwnd
+            && arrival.focus.thread == original.thread
+            && field_match == "true";
+        let continuation = match (same_editor, next.hkl) {
+            (false, _) | (_, 0) => "unverified",
+            (_, hkl) if hkl == switch.target => "target",
+            _ => "different",
+        };
         writeln!(
             file,
-            "attempt={attempt} field={field} stage=NextTyping next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{} arrival_hkl=0x{:08X} same_window_during_wait={} guard_us={}",
+            "attempt={attempt} field={field} stage=NextTyping next_hkl=0x{:08X} focus_known={} same_hwnd={} same_thread={} matches_target={} after_confirmation={} same_field_at_read={field_match}{} arrival_hkl=0x{:08X} same_window_during_wait={} guard_us={} continuation={continuation} foreground_layout={}",
             next.hkl,
             next.hwnd != 0,
             next.hwnd == original.hwnd,
@@ -282,7 +301,8 @@ impl Attempts {
             next.hwnd != 0
                 && next.hwnd == arrival.focus.hwnd
                 && next.thread == arrival.focus.thread,
-            arrival.wait_us
+            arrival.wait_us,
+            next.layout_agreement()
         )
     }
 
@@ -404,6 +424,7 @@ impl Attempts {
                 if s.confirmed.is_some() {
                     details.push_str(&format!(" confirmed=0x{:08X}", obs.hkl));
                 }
+                details.push_str(&format!(" foreground_layout={}", obs.layout_agreement()));
             }
         }
         writeln!(
@@ -542,6 +563,9 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
         foreground: Some((124, 1)),
     };
     let target = Focus { hkl: 2, ..before };
+    assert_eq!(target.layout_agreement(), "split");
+    assert_eq!(before.layout_agreement(), "aligned");
+    assert_eq!(Focus::default().layout_agreement(), "unknown");
     assert!(target.same_editor_layout(Focus {
         foreground: None,
         ..target
@@ -598,6 +622,8 @@ fn next_layout_is_correlated_once_even_when_focus_or_thread_changes() -> io::Res
     assert!(lines.contains("foreground_hkl=0x00000003 foreground_same_thread=true"));
     assert!(lines.contains("attempt=1 field=5 stage=NextTyping next_hkl=0x00000003 focus_known=true same_hwnd=false same_thread=false matches_target=false after_confirmation=true same_field_at_read=false"));
     assert!(lines.contains("arrival_hkl=0x00000001 same_window_during_wait=false guard_us=42"));
+    assert!(lines.contains("confirmed=0x00000002 foreground_layout=split"));
+    assert!(lines.contains("continuation=unverified foreground_layout=aligned"));
     assert!(!lines.contains("321") && !lines.contains("234"));
     Ok(())
 }

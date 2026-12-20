@@ -113,6 +113,14 @@ impl Edit<'_> {
             if !range::plain_word(self.field, selection, word.text)? {
                 return self.replace_range(fresh, word, &plan.text, trace, flow);
             }
+            // Some search boxes apply suggestions or reselect their value on
+            // SetValue. Prefer the same verified range operation as later
+            // words when enabled. A dispatched edit never falls back.
+            if crate::batch::enabled()
+                && crate::batch::supports(word.text, &plan.text, word.trailing)
+            {
+                return self.replace_batch(fresh, word, &plan.text, trace, flow);
+            }
             return self.replace_value(fresh, selection, word, &plan.text, trace, flow);
         }
         let gate = EDIT.begin()?;

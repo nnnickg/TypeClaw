@@ -51,6 +51,13 @@ enum Trigger {
     Automatic,
     AfterSpace,
     Manual,
+    Reverse,
+}
+
+impl Trigger {
+    fn manual(self) -> bool {
+        matches!(self, Self::Manual | Self::Reverse)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,6 +98,15 @@ pub struct Typing {
 }
 
 impl Typing {
+    /// Discard all provider history without granting first-bind recovery
+    /// to an unrelated field after an identity or safety failure.
+    pub fn detached() -> Self {
+        Self {
+            context_changed: true,
+            ..Self::default()
+        }
+    }
+
     pub fn pair(&self) -> Option<&Pair> {
         self.binding.as_ref().map(|(_, pair)| pair)
     }
@@ -137,7 +153,7 @@ impl Typing {
     pub fn delay_ms(&self, interval_us: u64) -> u32 {
         match self.trigger {
             Trigger::AfterSpace => 2,
-            Trigger::Manual => correction_delay_ms(true, interval_us),
+            Trigger::Manual | Trigger::Reverse => correction_delay_ms(true, interval_us),
             Trigger::Automatic => correction_delay_ms(false, interval_us),
         }
     }
@@ -182,15 +198,16 @@ impl Typing {
         if action == Action::Manual {
             let Some(pair) = self.pair() else { return None };
             let target = pair.target.layout;
+            self.trigger = Trigger::Manual;
             let mut plan = match std::mem::take(&mut self.plan) {
                 Plan::Confirmed(mut last) => {
+                    self.trigger = Trigger::Reverse;
                     std::mem::swap(&mut last.text, &mut last.inverse_text);
                     last.target = target;
                     last
                 }
                 _ => Replacement::capture(engine, target),
             };
-            self.trigger = Trigger::Manual;
             plan.trailing = self.trailing;
             self.plan = Plan::Pending(plan);
             return engine.force_switch_layout().action.clone();
@@ -289,7 +306,7 @@ impl Typing {
     ) -> Result<Word<'a>, PlanError> {
         let limit = engine.config().max_token_len;
         let plan = self.pending().ok_or(PlanError::NoToken)?;
-        if !retry && self.trigger != Trigger::Manual && !engine.host_context().bypasses_engine() {
+        if !retry && !self.trigger.manual() && !engine.host_context().bypasses_engine() {
             let original = plan.inverse_text.as_str();
             let prior = match self.trigger {
                 Trigger::AfterSpace => Some(original),
@@ -328,7 +345,7 @@ impl Typing {
         // A failed automatic transaction may have discarded the physical token.
         // Only a fresh manual snapshot can recover it. Never replace a conflicting
         // token or infer a word at the beginning of the following token.
-        let manual = self.trigger == Trigger::Manual;
+        let manual = self.trigger.manual();
         let recover = manual
             && plan.delete == 0
             && !self.disallow_empty
@@ -378,7 +395,20 @@ impl Typing {
                 .then_some(())
                 .ok_or(PlanError::Ambiguous);
         }
-        if !manual || !(self.edited || recover) {
+        // After a cold provider start the hook may only have observed a
+        // suffix. It must agree on both maps and end at the same caret.
+        // Never extend a previous conversion, or an automatic proposal.
+        let suffix = manual
+            && self.trigger == Trigger::Manual
+            && !self.context_changed
+            && !self.edited
+            && plan.delete > 0
+            && plan.delete < units
+            && plan.delete == plan.inverse_text.encode_utf16().count()
+            && trailing == plan.trailing
+            && trailing < plan.delete
+            && text.ends_with(&plan.inverse_text);
+        if !manual || !(self.edited || recover || suffix) {
             return Err(if plan.delete == 0 {
                 PlanError::NoToken
             } else if plan.inverse_text != text {
@@ -393,6 +423,9 @@ impl Typing {
             .map(|ch| pair.convert_edited_char(ch))
             .collect::<Option<String>>()
             .ok_or(PlanError::Ambiguous)?;
+        if suffix && !converted.ends_with(&plan.text) {
+            return Err(PlanError::Ambiguous);
+        }
         self.plan = Plan::Pending(Replacement {
             target: pair.target.layout,
             delete: units,
