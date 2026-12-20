@@ -11,6 +11,25 @@ protocol TypeClawTextEventPosting: AnyObject {
 
 enum EditReadback {
     case pending, confirmed, invalid
+
+    var signal: UInt8 {
+        switch self {
+        case .pending: return UInt8(TC_READ_PENDING)
+        case .confirmed: return UInt8(TC_READ_CONFIRMED)
+        case .invalid: return UInt8(TC_READ_INVALID)
+        }
+    }
+}
+
+// The scheduled closure owns the flow. Cancellation releases it even if
+// the queued work never runs. Rust never stores an AX handle or user text.
+private final class EditFlow {
+    let raw: OpaquePointer
+    init?() {
+        guard let handle = typeclaw_edit_begin() else { return nil }
+        raw = handle
+    }
+    deinit { typeclaw_edit_free(raw) }
 }
 
 protocol VerifiedEditRange {
@@ -86,75 +105,72 @@ public final class TypeClawTextReplacer {
         generation &+= 1
         let scheduledGeneration = generation
         let started = ProcessInfo.processInfo.systemUptime
-        let deadline = started + Double(typeclaw_readback_timeout_ms()) / 1000
-        enum Step { case select, selected, inserted, restored }
+        guard !text.isEmpty, let flow = EditFlow() else {
+            abandon(reason: "unverified_range", didAbandon: didAbandon)
+            return
+        }
 
-        func advance(_ step: Step, attempt: Int = 0) {
-            guard generation == scheduledGeneration else { return }
-            let readStarted = ProcessInfo.processInfo.systemUptime
-            guard isStillValid(), ProcessInfo.processInfo.systemUptime < deadline else {
-                abandon(reason: "stale", didAbandon: didAbandon)
-                return
-            }
-            let state: EditReadback
-            switch step {
-            case .select:
-                guard !text.isEmpty, range.requestSelection() else {
-                    abandon(reason: "selectionFailed", didAbandon: didAbandon)
+        func advance() {
+            while generation == scheduledGeneration {
+                guard isStillValid(), generation == scheduledGeneration else {
+                    if generation == scheduledGeneration {
+                        abandon(reason: "stale_request", didAbandon: didAbandon)
+                    }
                     return
                 }
-                advance(.selected)
-                return
-            case .selected: state = range.selectionState()
-            case .inserted: state = range.insertionState(text)
-            case .restored: state = range.restoredState(text)
-            }
-
-            switch state {
-            case .pending:
-                let delay = typeclaw_readback_delay_ms(UInt32(attempt))
-                guard delay > 0 else {
-                    abandon(reason: "readbackTimeout", didAbandon: didAbandon)
-                    return
-                }
-                // AX round trips count toward the interval between reads.
-                let elapsed = Int((ProcessInfo.processInfo.systemUptime - readStarted) * 1000)
-                enqueue(step, attempt + 1, delay: max(0, Int(delay) - elapsed))
-            case .invalid:
-                abandon(reason: "unverifiedRange", didAbandon: didAbandon)
-            case .confirmed:
-                guard generation == scheduledGeneration, isStillValid(), ProcessInfo.processInfo.systemUptime < deadline else {
-                    abandon(reason: "focusChanged", didAbandon: didAbandon)
-                    return
-                }
-                switch step {
-                case .selected:
+                let readStarted = ProcessInfo.processInfo.systemUptime
+                let observed: EditReadback
+                switch typeclaw_edit_take(flow.raw) {
+                case UInt8(TC_EDIT_SELECT):
+                    guard range.requestSelection() else {
+                        abandon(reason: "selection_failed", didAbandon: didAbandon)
+                        return
+                    }
+                    continue
+                case UInt8(TC_EDIT_CHECK_SELECTION):
+                    observed = range.selectionState()
+                case UInt8(TC_EDIT_WRITE):
                     guard measured("replacement.postUnicode.\(reason)", { poster.postUnicode(text) }) else {
-                        abandon(reason: "unicodePostFailed", didAbandon: didAbandon)
+                        abandon(reason: "edit_failed", didAbandon: didAbandon)
                         return
                     }
-                    // A ready edit must commit before the next key cancels pending work.
-                    advance(.inserted)
-                case .inserted where range.needsRestoration:
+                    continue
+                case UInt8(TC_EDIT_CHECK_WRITE):
+                    observed = range.insertionState(text)
+                case UInt8(TC_EDIT_RESTORE):
                     guard range.restore(text) else {
-                        abandon(reason: "restoreFailed", didAbandon: didAbandon)
+                        abandon(reason: "restore_failed", didAbandon: didAbandon)
                         return
                     }
-                    advance(.restored)
-                case .inserted, .restored:
+                    continue
+                case UInt8(TC_EDIT_CHECK_RESTORE):
+                    observed = range.restoredState(text)
+                case UInt8(TC_EDIT_VERIFIED):
                     pendingWorkItem = nil
                     logPerformance(name: "replacement.confirmed.\(reason)", started: started)
                     didPost()
-                case .select: break
+                    return
+                default:
+                    let code = typeclaw_edit_status(flow.raw).map { String(cString: $0) }
+                    abandon(reason: code ?? "unverified_range", didAbandon: didAbandon)
+                    return
+                }
+                guard generation == scheduledGeneration else { return }
+                let elapsed = UInt32((ProcessInfo.processInfo.systemUptime - readStarted) * 1000)
+                let delay = typeclaw_edit_observe(flow.raw, observed.signal, range.needsRestoration ? 1 : 0, elapsed)
+                if delay >= 0 {
+                    enqueue(Int(delay))
+                    return
                 }
             }
         }
-        func enqueue(_ step: Step, _ attempt: Int, delay: Int) {
-            let item = DispatchWorkItem { advance(step, attempt: attempt) }
+
+        func enqueue(_ delay: Int) {
+            let item = DispatchWorkItem { advance() }
             pendingWorkItem = item
             scheduler(delay, item)
         }
-        enqueue(.select, 0, delay: 0)
+        enqueue(0)
     }
 
     private func abandon(reason: String, didAbandon: () -> Void) {

@@ -209,6 +209,38 @@ final class TextReplacerTests: XCTestCase {
         }
     }
 
+    func testSharedEditContract() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let file = root.appendingPathComponent("docs/edit-contract.tsv")
+        let cases = try String(contentsOf: file, encoding: .utf8)
+            .split(separator: "\n").filter { !$0.hasPrefix("#") }
+        XCTAssertFalse(cases.isEmpty)
+        func observations(_ field: Substring) -> [EditReadback] {
+            field.map { $0 == "c" ? .confirmed : ($0 == "p" ? .pending : .invalid) }
+        }
+        for row in cases {
+            let parts = row.split(separator: "\t")
+            guard parts.count == 7 else { return XCTFail("Invalid transaction case") }
+            let editor = EventPoster()
+            editor.selectionReads = observations(parts[1])
+            editor.insertionReads = observations(parts[2])
+            editor.needsRestoration = parts[3] != "-"
+            editor.restorationReads = observations(parts[3])
+            var switches = 0
+            var abandoned = 0
+            immediateReplacer(poster: editor).replace(
+                reason: "test", range: editor, with: "test", isStillValid: { true },
+                didAbandon: { abandoned += 1 }, didPost: { switches += 1 })
+            XCTAssertEqual(editor.selections, 1, String(parts[0]))
+            XCTAssertEqual(editor.postedText.count, Int(parts[4]) ?? -1, String(parts[0]))
+            XCTAssertEqual(editor.restores, Int(parts[5]) ?? -1, String(parts[0]))
+            XCTAssertEqual(switches, Int(parts[6]) ?? -1, String(parts[0]))
+            XCTAssertEqual(abandoned + switches, 1, String(parts[0]))
+        }
+    }
+
     private func immediateReplacer(poster: EventPoster) -> TypeClawTextReplacer {
         TypeClawTextReplacer(poster: poster, scheduler: { _, item in item.perform() })
     }

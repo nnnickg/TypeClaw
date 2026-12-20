@@ -1,6 +1,7 @@
 import ApplicationServices
 import Carbon
 import Foundation
+import TypeClawFFI
 
 /// One bounded AX read. Rust owns word boundaries and the edit interval.
 public struct EditorSample {
@@ -124,14 +125,20 @@ public struct EditorCaret {
             range?.location == target.location && range?.length == target.length
         }
         let range = selection()
-        guard matches(range, prior) || matches(range, expected), let units = content() else { return .invalid }
-        if matches(range, expected) { return units.elementsEqual(after.utf16) ? .confirmed : .invalid }
-        if units.elementsEqual(before.utf16) { return .pending }
-        // AX may deliver the insertion between the selection and content reads.
-        // Only the exact new word and a fresh, collapsed destination caret count.
-        guard expected.length == 0, units.elementsEqual(after.utf16),
-              matches(selection(), expected) else { return .invalid }
-        return .confirmed
+        let wasPrior = matches(range, prior)
+        let atTarget = matches(range, expected)
+        guard wasPrior || atTarget, let units = content() else { return .invalid }
+        let old = units.elementsEqual(before.utf16)
+        let new = units.elementsEqual(after.utf16)
+        // Content can change between the two AX calls. Only recheck the
+        // destination caret when the word already matches exactly.
+        let rechecked = !atTarget && !old && new && expected.length == 0 && matches(selection(), expected)
+        switch typeclaw_edit_classify(wasPrior ? 1 : 0, atTarget ? 1 : 0, old ? 1 : 0,
+                                     new ? 1 : 0, rechecked ? 1 : 0) {
+        case UInt8(TC_READ_PENDING): return .pending
+        case UInt8(TC_READ_CONFIRMED): return .confirmed
+        default: return .invalid
+        }
     }
 
     private var word: CFRange { CFRange(location: end - original.utf16.count, length: original.utf16.count) }

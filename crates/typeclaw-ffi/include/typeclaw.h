@@ -70,6 +70,30 @@
 
 #define TC_LAYOUT_SECONDARY 1
 
+#define TC_EDIT_STOP 0
+
+#define TC_EDIT_SELECT 1
+
+#define TC_EDIT_CHECK_SELECTION 2
+
+#define TC_EDIT_WRITE 3
+
+#define TC_EDIT_CHECK_WRITE 4
+
+#define TC_EDIT_RESTORE 5
+
+#define TC_EDIT_CHECK_RESTORE 6
+
+#define TC_EDIT_VERIFIED 7
+
+#define TC_READ_INVALID 0
+
+#define TC_READ_PENDING 1
+
+#define TC_READ_CONFIRMED 2
+
+typedef struct TcEditFlow TcEditFlow;
+
 typedef struct TcEngine TcEngine;
 
 typedef struct TcHostConfig TcHostConfig;
@@ -676,6 +700,43 @@ void typeclaw_engine_observe(TcEngine *engine, TcEvent event, TcObservation *out
  * `out_config` must be null or point to writable memory for one `TcEngineConfig`.
  */
 void typeclaw_engine_default_config(TcEngineConfig *out_config);
+
+/**
+ * One owned flow per selection-based edit. Release with typeclaw_edit_free.
+ */
+TcEditFlow *typeclaw_edit_begin(void);
+
+/**
+ * # Safety
+ * Pass null or one owned, not previously freed flow with no active calls.
+ */
+void typeclaw_edit_free(TcEditFlow *flow);
+
+/**
+ * Consume each setter exactly once. A failed setter must terminate the flow.
+ * # Safety
+ * The flow must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_edit_take(TcEditFlow *flow);
+
+/**
+ * Returns a delay for another read, or -1 to take the next operation.
+ * # Safety
+ * The flow must be live and exclusively borrowed.
+ */
+int32_t typeclaw_edit_observe(TcEditFlow *flow, uint8_t state, uint8_t restore, uint32_t read_ms);
+
+/**
+ * # Safety
+ * The flow must be live. The returned static code is never freed.
+ */
+const char *typeclaw_edit_status(const TcEditFlow *flow);
+
+uint8_t typeclaw_edit_classify(uint8_t prior,
+                               uint8_t expected,
+                               uint8_t old,
+                               uint8_t new_,
+                               uint8_t rechecked);
 
 #ifdef __cplusplus
 }  // extern "C"

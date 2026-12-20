@@ -6,6 +6,7 @@ mod engine;
 mod keyboard;
 mod score;
 pub mod sources;
+pub mod transaction;
 mod types;
 pub mod typing;
 
