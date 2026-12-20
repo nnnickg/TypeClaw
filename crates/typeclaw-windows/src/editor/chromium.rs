@@ -3,6 +3,7 @@
 use super::*;
 use std::{
     env, fs,
+    os::windows::io::AsRawHandle,
     process::Command,
     time::{Duration, Instant},
 };
@@ -72,14 +73,42 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
             }
             std::thread::sleep(Duration::from_millis(100));
         };
-        let result = if let Some(hwnd) = hwnd {
-            run_case(&ui, hwnd, &config, &layouts, 4 - offset, label == "extra")
-        } else {
-            Err("no verified scratch browser focus".into())
+        // Hosted runners may launch an elevated Chrome. In that environment
+        // assert the actual access denial and report the unavailable edit test.
+        let elevated = field::elevated(HANDLE(browser.as_raw_handle()));
+        let result = match (hwnd, elevated) {
+            (Some(hwnd), Some(true)) => {
+                let mut progress = Progress::default();
+                let field = Field::discover(
+                    &ui,
+                    hwnd,
+                    &Request::fixture(hwnd),
+                    &config,
+                    &mut field::Contexts::default(),
+                    &mut progress,
+                );
+                if matches!(field, Err(Reason::Protected)) && progress.stage == Stage::ProcessPolicy
+                {
+                    Ok(())
+                } else {
+                    Err("expected elevated browser to be rejected before editing".into())
+                }
+            }
+            (Some(hwnd), Some(false)) => {
+                run_case(&ui, hwnd, &config, &layouts, 4 - offset, label == "extra")
+            }
+            (None, _) => Err("no verified scratch browser focus".into()),
+            (_, None) => Err("could not verify scratch browser elevation".into()),
         };
         let _ = browser.kill();
         let _ = browser.wait();
         result.map_err(|e| format!("provider fixture {label}: {e}"))?;
+        if elevated == Some(true) {
+            println!(
+                "::warning::Chromium UIA edits skipped. Elevated Chrome confirmed and rejected by process policy."
+            );
+            break;
+        }
         println!("provider fixture {label} verified");
     }
     drop(ui);

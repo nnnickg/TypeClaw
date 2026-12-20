@@ -30,6 +30,25 @@ fn only_confirmed_module_free_handles_can_override_an_imm_flag() {
     }
 }
 
+pub(super) fn elevated(process: HANDLE) -> Option<bool> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let token = Owned::new(token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut bytes = 0;
+        GetTokenInformation(
+            *token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size_of_val(&elevation) as u32,
+            &mut bytes,
+        )
+        .ok()?;
+        Some(elevation.TokenIsElevated != 0)
+    }
+}
+
 pub(super) fn executable(pid: u32) -> Option<String> {
     unsafe {
         let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
@@ -44,20 +63,7 @@ pub(super) fn executable(pid: u32) -> Option<String> {
         if protection.ProtectionLevel != PROTECTION_LEVEL_NONE {
             return None;
         }
-        let mut token = HANDLE::default();
-        OpenProcessToken(*process, TOKEN_QUERY, &mut token).ok()?;
-        let token = Owned::new(token);
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut bytes = 0;
-        GetTokenInformation(
-            *token,
-            TokenElevation,
-            Some((&raw mut elevation).cast()),
-            size_of_val(&elevation) as u32,
-            &mut bytes,
-        )
-        .ok()?;
-        if elevation.TokenIsElevated != 0 {
+        if elevated(*process)? {
             return None;
         }
         let mut path = [0; 1024];
