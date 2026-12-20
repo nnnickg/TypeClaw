@@ -8,14 +8,14 @@ final class FocusLookupTests: XCTestCase {
     private let missing = Reading.failure(.lookup(AXError.noValue.rawValue))
 
     private func resolve(
-        _ primary: Reading, system: [Reading] = [], owner: pid_t? = 42,
+        _ primary: Reading, recovering: Bool = false, system: [Reading] = [], owner: pid_t? = 42,
         foreground: [Bool] = [true, true], invalid: Failure? = nil
     ) -> Reading {
         var reads = system.makeIterator()
         var checks = foreground.makeIterator()
         var comparisons = 0
         let result = FocusLookup.resolve(
-            app: primary, pid: 42,
+            app: primary, pid: 42, recovering: recovering,
             system: {
                 guard let read = reads.next() else {
                     XCTFail("Unexpected system focus lookup")
@@ -34,6 +34,28 @@ final class FocusLookupTests: XCTestCase {
         XCTAssertNil(reads.next())
         XCTAssertEqual(comparisons, primary == missing ? 1 : 0)
         return result
+    }
+
+    func testNewlyExposedPrimaryFocusRequiresCurrentPolicy() {
+        XCTAssertEqual(resolve(.success(7), recovering: true, invalid: .policyPending), .failure(.policyPending))
+        XCTAssertEqual(resolve(.success(7), recovering: true, owner: 77), .failure(.wrongOwner))
+        XCTAssertEqual(resolve(.success(7), recovering: true, foreground: [false]), .failure(.frontmostChanged))
+        XCTAssertEqual(resolve(.success(7), recovering: true, invalid: .secureField), .failure(.secureField))
+        XCTAssertEqual(resolve(.success(7), recovering: true), .success(7))
+    }
+
+    func testEnhancedAccessibilityRequiresReadbackAndNeverTogglesAnActiveFlag() {
+        for (initial, writable, later, expectedWrites, ready) in [
+            (nil, true, true, 0, false), (true, true, false, 0, true),
+            (false, false, true, 0, false), (false, true, false, 1, false),
+            (false, true, true, 1, true)
+        ] as [(Bool?, Bool, Bool, Int, Bool)] {
+            var writes = 0
+            let result = AccessibilityActivation.requestEnhanced(
+                read: { writes == 0 ? initial : later }, writable: { writable }, enable: { writes += 1 })
+            XCTAssertEqual(result, ready)
+            XCTAssertEqual(writes, expectedWrites)
+        }
     }
 
     func testOnlyAppNoValueCanConsultSystemFocus() {

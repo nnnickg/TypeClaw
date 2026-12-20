@@ -44,12 +44,12 @@ public struct EditorCaret {
     /// Keep the app-scoped lookup for ordinary fields. The explicit foreground
     /// and policy checks are supplied by the host for the cross-process query.
     public static func focusResult(
-        pid: pid_t, foreground: () -> Bool, policyMatches: (AXUIElement) -> Bool,
+        pid: pid_t, recovering: Bool = false, foreground: () -> Bool, policyMatches: (AXUIElement) -> Bool,
         report: (pid_t?, LayoutTrace.FocusFailure?) -> Void
     ) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
         let primary = focusResult(pid: pid)
         return FocusLookup.resolve(
-            app: primary, pid: pid,
+            app: primary, pid: pid, recovering: recovering,
             system: {
                 guard AXIsProcessTrusted() else { return .failure(.untrusted) }
                 guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }

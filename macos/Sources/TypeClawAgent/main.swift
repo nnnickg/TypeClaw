@@ -141,6 +141,7 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityObserver: AXObserver?
     private var accessibilityObservedApplication: AXUIElement?
     private let accessibilityRefresh = AccessibilityRefresh()
+    private var awaitingWebTree = false
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
     private var pendingOptionManualSwitch = false
@@ -716,7 +717,7 @@ private final class TypeClawAgent: NSObject {
             return .failure(.frontmostChanged)
         }
         return EditorCaret.focusResult(
-            pid: pid,
+            pid: pid, recovering: awaitingWebTree,
             foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
             policyMatches: { [self] candidate in
                 guard let policyElement else { return false }
@@ -1090,6 +1091,22 @@ private final class TypeClawAgent: NSObject {
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         accessibilityObserver = observer
         accessibilityObservedApplication = appElement
+        // During activation the previous process may still own system focus,
+        // or the new process may be too busy to answer its first AX request.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak observer] in
+            guard let self, let observer, self.accessibilityObserver === observer,
+                  self.policyElement == nil, app.isActive, !IsSecureEventInputEnabled(),
+                  AccessibilityActivation.prepare(appElement, bundleURL: app.bundleURL)
+            else { return }
+            self.awaitingWebTree = true
+            // Chromium debounces enhanced accessibility for two seconds. A focus
+            // notification may arrive sooner, or the tree may appear silently.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { [weak self, weak observer] in
+                guard let self, let observer, self.accessibilityObserver === observer,
+                      self.awaitingWebTree, app.isActive, !IsSecureEventInputEnabled() else { return }
+                self.requestAccessibilityRefresh(reason: "webTree", force: true)
+            }
+        }
         logger.debug(
             "AX observer attached reason=\(reason, privacy: .public) pid=\(app.processIdentifier, privacy: .public)"
         )
@@ -1101,6 +1118,7 @@ private final class TypeClawAgent: NSObject {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         observesFieldChanges = false
+        awaitingWebTree = false
         accessibilityObserver = nil
         accessibilityObservedApplication = nil
     }
@@ -1137,7 +1155,7 @@ private final class TypeClawAgent: NSObject {
         if !resolved.snapshot.automaticProcessingDisabled {
             // Enabling accessibility can replace the initially bound element
             // before focus notifications have been registered.
-            syncLayoutWithCurrentInputSource(verifyField: true)
+            if syncLayoutWithCurrentInputSource(verifyField: true), policyElement != nil { awaitingWebTree = false }
         }
     }
 

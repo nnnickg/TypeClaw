@@ -43,6 +43,13 @@ current request. A second `lookup_failed` includes the system AX status.
 A verified lookup permits input-source binding. It does not prove a write
 or a source change. Verify the next character in the same field.
 
+If both lookups report `-25212` during activation, a Chromium host may
+still be hiding its editor tree. For hosts advertising `ChromiumBaseVersion`
+and a writable `AXEnhancedUserInterface`, TypeClaw requests accessibility
+and checks the flag again. Allow about three seconds on first activation.
+The flag alone never authorizes an edit. The focused editor must pass the
+field policy and range checks. Input during initialization is never replayed.
+
 ## Config
 
 Dump the effective merged CLI/host config:

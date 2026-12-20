@@ -8,12 +8,18 @@ enum FocusLookup {
     typealias Failure = LayoutTrace.FocusFailure
 
     static func resolve<Element>(
-        app: Result<Element, Failure>, pid: pid_t,
+        app: Result<Element, Failure>, pid: pid_t, recovering: Bool = false,
         system: () -> Result<Element, Failure>,
         owner: (Element) -> pid_t?, same: (Element, Element) -> Bool,
         foreground: () -> Bool, validate: (Element) -> Failure?,
         report: (pid_t?, Failure?) -> Void
     ) -> Result<Element, Failure> {
+        if recovering, case .success(let field) = app {
+            guard foreground() else { return .failure(.frontmostChanged) }
+            guard owner(field) == pid else { return .failure(.wrongOwner) }
+            if let failure = validate(field) { return .failure(failure) }
+            return app
+        }
         guard case .failure(.lookup(let status)) = app,
               status == AXError.noValue.rawValue else { return app }
         var candidatePID: pid_t?
