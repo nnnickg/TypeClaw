@@ -35,3 +35,9 @@ input. Check repeated toggles, continued typing, focus changes, surrounding text
 caret and Undo in each target editor. Windows range batching is experimental
 and requires `TYPECLAW_RANGE_BATCH=1`. Measure hook and complete correction
 latency separately. The Chrome fixture's worker timing excludes the physical hook.
+
+On Windows, set `TYPECLAW_TIMINGS` to a new file path and quit normally to
+flush aggregate histograms. Use `physical_down` for the physical key-down
+budget, including collision waits. The broader `hook` metric includes key
+releases and injected events. Compare `confirmed` alongside failures, stale
+requests and queue drops when evaluating end-to-end latency.

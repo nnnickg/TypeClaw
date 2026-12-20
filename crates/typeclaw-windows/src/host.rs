@@ -446,7 +446,10 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let handled = handle_key(key, down, started);
         if let Some(t) = METRICS.get() {
-            t.hook.elapsed(started);
+            t.hook.record_sample(
+                started,
+                (down && !key.flags.contains(LLKHF_INJECTED)).then_some(&t.physical_down),
+            );
         }
         if handled {
             return LRESULT(1);
