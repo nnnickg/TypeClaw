@@ -1,4 +1,5 @@
 use super::*;
+use crate::stages::FocusComparison;
 use windows::{
     Win32::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
@@ -160,11 +161,49 @@ fn delayed_pattern(
     }
 }
 
+impl FocusComparison {
+    fn windows(old: HWND, next: HWND, root: HWND, thread: u32, pid: u32) -> Self {
+        unsafe {
+            let mut process = 0;
+            let next_thread = GetWindowThreadProcessId(next, Some(&mut process));
+            Self {
+                same_process: process != 0 && pid == process,
+                same_thread: thread != 0
+                    && next_thread == thread
+                    && GetWindowThreadProcessId(old, None) == thread,
+                same_root: !root.is_invalid()
+                    && GetAncestor(old, GA_ROOT) == root
+                    && GetAncestor(next, GA_ROOT) == root,
+                nested: IsChild(old, next).as_bool() || IsChild(next, old).as_bool(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn compare_editor(
+        &mut self,
+        ui: &IUIAutomation,
+        old: &IUIAutomationElement,
+        now: &IUIAutomationElement,
+        owner: u32,
+    ) {
+        unsafe {
+            self.same_element = ui.CompareElements(old, now).ok().map(|v| v.as_bool());
+            self.same_owner = now
+                .CurrentProcessId()
+                .ok()
+                .map(|id| id > 0 && id as u32 == owner);
+        }
+    }
+}
+
 pub(super) struct Field {
     pub ui: IUIAutomation,
     pub element: IUIAutomationElement,
     pub hwnd: HWND,
     pub thread: u32,
+    pid: u32,
+    owner: u32,
     pub native: bool,
     pub office: Option<office::Window>,
     pub automatic: bool,
@@ -296,6 +335,8 @@ impl Field {
                 element,
                 hwnd,
                 thread,
+                pid,
+                owner,
                 native,
                 office: if native {
                     None
@@ -309,16 +350,65 @@ impl Field {
         }
     }
 
+    pub(super) fn compare_window(&self, next: HWND, root: HWND) -> FocusComparison {
+        let mut facts = FocusComparison::windows(self.hwnd, next, root, self.thread, self.pid);
+        if facts.same_root
+            && facts.same_process
+            && let Ok(now) = unsafe { self.ui.GetFocusedElement() }
+        {
+            facts.compare_editor(&self.ui, &self.element, &now, self.owner);
+        }
+        facts
+    }
+
+    pub(super) fn verify_window(
+        &self,
+        next: HWND,
+        request: &Request,
+        config: &ResolvedHostConfig,
+    ) -> Result<(), Reason> {
+        request.current()?;
+        if self.native
+            || self.office.is_some()
+            || native_class(next) != Some(false)
+            || !unsafe { IsWindowUnicode(next) }.as_bool()
+        {
+            return Err(Reason::EditorRejected);
+        }
+        // Re-run the full surface policy on the new anchor. Keep the original
+        // UIA element and patterns, including for all subsequent caret reads.
+        let mut progress = Progress::default();
+        let field = Self::discover(
+            &self.ui,
+            next,
+            request,
+            config,
+            &mut Contexts::default(),
+            &mut progress,
+        )?;
+        if field.pid != self.pid
+            || field.thread != self.thread
+            || field.owner != self.owner
+            || field.office.is_some()
+            || field.native
+            || !field.value_writable
+            || field.automatic != self.automatic
+            || !unsafe { self.ui.CompareElements(&self.element, &field.element) }
+                .map_err(|_| Reason::ElementUnavailable)?
+                .as_bool()
+        {
+            return Err(Reason::ElementChanged);
+        }
+        request.current().map(|_| ())
+    }
+
     pub fn validate(&self, request: &Request) -> Result<(), Reason> {
         request.current()?;
         self.validate_identity(request)?;
         request.current().map(|_| ())
     }
 
-    pub fn validate_identity(&self, request: &Request) -> Result<(), Reason> {
-        if request.same_context()? != self.hwnd {
-            return Err(Reason::WindowChanged);
-        }
+    pub(super) fn validate_focused_element(&self) -> Result<(), Reason> {
         unsafe {
             let now = self
                 .ui
@@ -332,8 +422,15 @@ impl Field {
             {
                 return Err(Reason::ElementChanged);
             }
-            check_focus(&now)?;
+            check_focus(&now)
         }
+    }
+
+    pub fn validate_identity(&self, request: &Request) -> Result<(), Reason> {
+        if request.same_context()? != self.hwnd {
+            return Err(Reason::WindowChanged);
+        }
+        self.validate_focused_element()?;
         if self.native {
             editable(self.hwnd).ok_or(Reason::Protected)?;
         }
@@ -442,6 +539,39 @@ fn rendering_child_needs_anchor_and_sibling_is_foreign() -> windows::core::Resul
         let focus = create(Some(root))?;
         let child = create(Some(focus))?;
         let sibling = create(Some(root))?;
+        let other = create(None)?;
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(focus, Some(&mut pid));
+        let facts = |a, b| FocusComparison::windows(a, b, root, thread, pid);
+        for (a, b) in [(focus, child), (child, focus), (root, child)] {
+            let test = facts(a, b);
+            assert!(test.same_process && test.same_thread && test.same_root && test.nested);
+        }
+        assert!(!facts(focus, sibling).nested);
+        assert!(!facts(focus, other).same_root);
+        // Separate UIA queries for the same fixture must keep its context.
+        // A sibling under the same process and root must get a different one.
+        use windows::Win32::System::Com::*;
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        {
+            let ui = crate::host::automation_client()?;
+            let original = ui.ElementFromHandle(child)?;
+            let current = ui.ElementFromHandle(child)?;
+            let different = ui.ElementFromHandle(sibling)?;
+            let mut comparison = facts(focus, child);
+            comparison.compare_editor(&ui, &original, &current, pid);
+            assert_eq!(comparison.same_element, Some(true));
+            assert_eq!(comparison.same_owner, Some(true));
+            let mut fields = Contexts::default();
+            let id = fields.id(&ui, focus, &original);
+            fields.confirmed_window(id, child);
+            assert_eq!(fields.id(&ui, child, &current), id);
+            comparison.compare_editor(&ui, &original, &different, pid);
+            assert_eq!(comparison.same_element, Some(false));
+            assert_ne!(fields.id(&ui, child, &different), id);
+        }
+        CoUninitialize();
+        DestroyWindow(other)?;
         assert_eq!(anchored(child, focus, root, 0), Ok(false));
         assert_eq!(anchored(focus, focus, root, 1), Ok(true));
         assert_eq!(anchored(sibling, focus, root, 1), Err(Reason::FocusChanged));
@@ -641,6 +771,13 @@ pub(super) struct Contexts {
 }
 
 impl Contexts {
+    // Discovery on the next Alt tap must still compare the UIA identity.
+    pub(super) fn confirmed_window(&mut self, id: u64, hwnd: HWND) {
+        if let Some((_, window, _)) = self.fields.front_mut().filter(|(key, _, _)| *key == id) {
+            *window = hwnd;
+        }
+    }
+
     fn id(&mut self, ui: &IUIAutomation, focus: HWND, element: &IUIAutomationElement) -> u64 {
         let previous = self.fields.iter().position(|(_, hwnd, item)| {
             *hwnd == focus

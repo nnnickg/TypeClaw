@@ -118,7 +118,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_case(
     ui: &IUIAutomation,
-    hwnd: HWND,
+    mut hwnd: HWND,
     config: &ResolvedHostConfig,
     layouts: &Layouts,
     trailing: usize,
@@ -127,16 +127,17 @@ fn run_case(
     let mut fields = field::Contexts::default();
     for (expected, replacement) in [("port", "зщке"), ("зщке", "port"), ("port", "зщке")]
     {
-        let request = Request::fixture(hwnd);
+        let mut request = Request::fixture(hwnd);
         let mut trace = Progress::default();
         let result = (|| {
-            let field = Field::discover(ui, hwnd, &request, config, &mut fields, &mut trace)?;
+            let mut field = Field::discover(ui, hwnd, &request, config, &mut fields, &mut trace)?;
             if field.native || field.office.is_some() || trace.field != 1 {
                 return Err(Reason::ElementChanged);
             }
-            let edit = transaction::Edit {
-                request: &request,
-                field: &field,
+            let mut edit = transaction::Edit {
+                request: &mut request,
+                config,
+                field: &mut field,
                 layouts,
                 limit: 33,
             };
@@ -170,8 +171,11 @@ fn run_case(
             if word.text != replacement || word.trailing != trailing {
                 return Err(Reason::EditFailed(0));
             }
+            hwnd = edit.field.hwnd;
+            fields.confirmed_window(trace.field, hwnd);
             Ok(())
         })();
+        println!("stage={:?} identity={:?}", trace.stage, trace.transition);
         result.map_err(|err| format!("{:?} {:?} {:?}", trace.stage, err, trace.value))?;
         if extra {
             break;

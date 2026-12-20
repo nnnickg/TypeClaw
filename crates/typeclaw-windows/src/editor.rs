@@ -210,7 +210,7 @@ impl Session {
         };
         let trace = &mut self.trace;
         let hwnd = request.same_context()?;
-        let field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
+        let mut field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
         let id = trace.field;
         if field.office.is_some() {
             trace.route = Route::Office;
@@ -263,9 +263,11 @@ impl Session {
             }
         }
         request.current()?;
-        let edit = transaction::Edit {
-            request,
-            field: &field,
+        let mut transaction = request.clone();
+        let mut edit = transaction::Edit {
+            request: &mut transaction,
+            config,
+            field: &mut field,
             layouts,
             limit: config.engine.max_token_len as i32 + 1,
         };
@@ -315,6 +317,8 @@ impl Session {
             let _selection = edit.apply(&before, &word, plan, trace)?;
             trace.stage = Stage::BeforeLayout;
             edit.current()?;
+            let request = &*edit.request;
+            let hwnd = edit.field.hwnd;
             trace.stage = Stage::LayoutRequest;
             // The OS may change HKL before the worker sees confirmation.
             // Only the menu hint spans that gap. Edit authorization never does.
@@ -334,7 +338,7 @@ impl Session {
                 if crate::host::focus() != Some(hwnd) {
                     return Err(Reason::FocusChanged);
                 }
-                let actual = unsafe { GetKeyboardLayout(field.thread).0 as usize };
+                let actual = unsafe { GetKeyboardLayout(edit.field.thread).0 as usize };
                 if actual == target {
                     break;
                 }
@@ -345,6 +349,9 @@ impl Session {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             trace.stage = Stage::Confirmed;
+            if trace.transition.is_some() {
+                self.fields.confirmed_window(id, hwnd);
+            }
             request.remember(target, None);
             Ok(edited)
         })();
@@ -354,7 +361,7 @@ impl Session {
             self.typing.reset(engine);
         }
         if result.is_err() && matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
-            request.remember(request.hkl, None);
+            edit.request.remember(request.hkl, None);
         }
         if result.is_err()
             && let Some(t) = crate::timing::METRICS.get()

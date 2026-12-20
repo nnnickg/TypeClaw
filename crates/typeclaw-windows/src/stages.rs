@@ -47,6 +47,7 @@ pub enum Stage {
     ValueCommit,
     ValueWrite,
     ValueReadback,
+    ValueIdentity,
     ValuePartial,
     ValueUnexpected,
     ValueAppliedAfterError,
@@ -81,6 +82,17 @@ pub struct ValueObservation {
     pub collapsed: Option<bool>,
 }
 
+// Only comparisons leave the worker. Never log handles or UIA identifiers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusComparison {
+    pub same_root: bool,
+    pub same_process: bool,
+    pub same_thread: bool,
+    pub nested: bool,
+    pub same_element: Option<bool>,
+    pub same_owner: Option<bool>,
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Progress {
     pub stage: Stage,
@@ -90,6 +102,7 @@ pub struct Progress {
     pub class_marker: Option<&'static str>,
     pub value: Option<ValueObservation>,
     pub waited_for_focus: bool,
+    pub transition: Option<FocusComparison>,
 }
 
 #[derive(Default)]
@@ -175,9 +188,20 @@ impl Attempts {
         } else {
             ""
         };
+        let transition = progress.transition.map_or_else(String::new, |c| {
+            let flag = |v| match v {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
+            format!(
+                " hwnd_changed=true same_root={} same_process={} same_thread={} nested={} same_element={} same_owner={}",
+                c.same_root, c.same_process, c.same_thread, c.nested, flag(c.same_element), flag(c.same_owner)
+            )
+        });
         writeln!(
             file,
-            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}{readback}{focus}",
+            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}{readback}{focus}{transition}",
             self.number,
             progress.field,
             mode,
@@ -268,6 +292,14 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
     trace.alt_unverified = true;
     trace.stage = Stage::ValuePartial;
     trace.waited_for_focus = true;
+    trace.transition = Some(FocusComparison {
+        same_root: true,
+        same_process: true,
+        same_thread: true,
+        nested: true,
+        same_element: Some(true),
+        same_owner: Some(true),
+    });
     trace.value = Some(ValueObservation {
         value: ValueMatch::Other,
         units: 1,
@@ -285,7 +317,7 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
         concat!(
             "attempt=1 field=1 mode=auto hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None\n",
             "attempt=2 field=2 mode=manual hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None class_rule=shell_container\n",
-            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified class_rule=shell_container value=Other units=1 selection=selected waited_for_focus=true\n"
+            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified class_rule=shell_container value=Other units=1 selection=selected waited_for_focus=true hwnd_changed=true same_root=true same_process=true same_thread=true nested=true same_element=true same_owner=true\n"
         )
     );
     Ok(())

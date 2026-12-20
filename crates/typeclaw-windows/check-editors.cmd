@@ -14,7 +14,7 @@ set "BASE=%TEMP%\TypeClaw-field-%TEST%-%RANDOM%-%RANDOM%"
 set "TYPECLAW_STAGE_LOG=%BASE%.stages.txt"
 set "TYPECLAW_DIAGNOSTICS=%BASE%.reasons.txt"
 echo Test the automatic word first. Pause for two seconds.
-echo Clear the field, select English, type port and tap Left Alt twice with a pause.
+echo Clear the field, select English, type port and tap Left Alt three times, waiting after each.
 echo Check the remaining cases in windows-regression.md. Never send a draft.
 echo Right-click the TypeClaw tray icon when done. This window will show the results.
 start "" /wait "%~dp0typeclaw-windows.exe"

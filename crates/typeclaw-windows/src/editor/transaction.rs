@@ -2,14 +2,15 @@ use super::range::{Observation, Position, confirm_selection};
 use super::*;
 use crate::{
     selection::{EDIT, Selection},
-    stages::{ValueMatch, ValueObservation},
+    stages::{FocusComparison, ValueMatch, ValueObservation},
 };
 use typeclaw_core::edit::Word;
 
 /// A transaction stays bound to one focused element, not just the browser HWND.
 pub(super) struct Edit<'a> {
-    pub request: &'a Request,
-    pub field: &'a Field,
+    pub request: &'a mut Request,
+    pub config: &'a ResolvedHostConfig,
+    pub field: &'a mut Field,
     pub layouts: &'a Layouts,
     pub limit: i32,
 }
@@ -43,7 +44,7 @@ impl Edit<'_> {
     }
 
     pub fn apply(
-        &self,
+        &mut self,
         before: &Position,
         word: &Word,
         plan: &Replacement,
@@ -166,11 +167,45 @@ impl Edit<'_> {
         Ok(Some(gate))
     }
 
+    fn follow_value_focus(&mut self, root: HWND, trace: &mut Progress) -> Result<(), Reason> {
+        let next = crate::host::focus().ok_or(Reason::FocusUnavailable)?;
+        if next == self.field.hwnd {
+            return Ok(());
+        }
+        trace.stage = Stage::ValueIdentity;
+        let candidate = self.request.value_candidate(next)?;
+        let facts = self.field.compare_window(next, root);
+        trace.transition = Some(facts);
+        verify_transition(facts, EDIT.collision())?;
+        wait_for_value_focus(
+            || {
+                if !self.layouts.unchanged()
+                    || EDIT.collision() != crate::selection::Collision::None
+                {
+                    return Err(Reason::StaleRequest);
+                }
+                candidate.current()?;
+                self.field.validate_focused_element()
+            },
+            trace,
+            std::thread::sleep,
+        )?;
+        self.field.verify_window(next, &candidate, self.config)?;
+        if EDIT.collision() != crate::selection::Collision::None {
+            return Err(Reason::StaleRequest);
+        }
+        // These are transaction-local. The session only remembers the change
+        // after exact value, caret and layout confirmation.
+        *self.request = candidate;
+        self.field.hwnd = next;
+        Ok(())
+    }
+
     // UIA TextPattern has no range setter. Never select a prefix and then
     // stream WM_CHAR messages into a shared host window. Require one writable
     // element whose complete value and document are the exact target word.
     fn replace_value(
-        &self,
+        &mut self,
         before: &Position,
         range: &IUIAutomationTextRange,
         word: &Word,
@@ -194,20 +229,21 @@ impl Edit<'_> {
         trace.stage = Stage::ValueCommit;
         self.current()?;
         before.check_caret(self.field)?;
+        let root = unsafe { GetAncestor(self.field.hwnd, GA_ROOT) };
         let gate = EDIT.begin()?;
         self.request.current()?;
         let sent = gate.set_value(|| {
             trace.stage = Stage::ValueWrite;
             unsafe { pattern.SetValue(&text) }.map_err(|e| Reason::EditFailed(e.code().0 as u32))
         });
-        let observe = |trace: &mut Progress| -> Result<ValueMatch, Reason> {
+        let observe = |field: &Field, trace: &mut Progress| -> Result<ValueMatch, Reason> {
             let actual = read()?;
             let value = classify_value(&actual, &old, &text);
             trace.value = Some(ValueObservation {
                 value,
                 units: actual.len(),
                 collapsed: if value != ValueMatch::New || trace.stage == Stage::ValueWrite {
-                    range::selection_collapsed(self.field).ok()
+                    range::selection_collapsed(field).ok()
                 } else {
                     None
                 },
@@ -221,19 +257,32 @@ impl Edit<'_> {
             // A failed RPC may have delivered the write. Observe once only.
             if trace.stage == Stage::ValueWrite
                 && self.current().is_ok()
-                && observe(trace) == Ok(ValueMatch::New)
+                && observe(self.field, trace) == Ok(ValueMatch::New)
             {
                 trace.stage = Stage::ValueAppliedAfterError;
             }
             return Err(error);
         }
-        trace.stage = Stage::ValueReadback;
-        wait_for_value_focus(|| self.current(), trace, std::thread::sleep)?;
-        self.wait(|| match observe(trace)? {
-            ValueMatch::New => Ok(Some(())),
-            ValueMatch::Old => Ok(None),
-            ValueMatch::Other => Err(Reason::EditFailed(0)),
-        })?;
+        crate::readback::wait(
+            Reason::EditFailed(0),
+            || {
+                trace.stage = Stage::ValueReadback;
+                // Allow at most one proven handoff, including on a delayed read.
+                if trace.transition.is_none() {
+                    self.follow_value_focus(root, trace)?;
+                }
+                trace.stage = Stage::ValueReadback;
+                wait_for_value_focus(|| self.current(), trace, std::thread::sleep)?;
+                let value = observe(self.field, trace)?;
+                self.request.current()?;
+                match value {
+                    ValueMatch::New => Ok(Some(())),
+                    ValueMatch::Old => Ok(None),
+                    ValueMatch::Other => Err(Reason::EditFailed(0)),
+                }
+            },
+            std::thread::sleep,
+        )?;
         trace.stage = Stage::VerifyEdit;
         let state = self.wait(|| {
             let capture = Position::capture(self.field, self.limit);
@@ -373,8 +422,24 @@ impl Edit<'_> {
     }
 }
 
-// Only a false keyboard-focus property on the same focused UIA identity
-// can settle. Never wait for a different element or HWND to change back.
+fn verify_transition(
+    facts: FocusComparison,
+    collision: crate::selection::Collision,
+) -> Result<(), Reason> {
+    if collision != crate::selection::Collision::None {
+        return Err(Reason::StaleRequest);
+    }
+    if !facts.same_root || !facts.same_process || !facts.same_thread || !facts.nested {
+        return Err(Reason::WindowChanged);
+    }
+    match (facts.same_element, facts.same_owner) {
+        (Some(true), Some(true)) => Ok(()),
+        (Some(false), _) | (_, Some(false)) => Err(Reason::ElementChanged),
+        _ => Err(Reason::ElementUnavailable),
+    }
+}
+
+// Never wait for a different element or HWND to change back.
 fn wait_for_value_focus(
     mut current: impl FnMut() -> Result<(), Reason>,
     trace: &mut Progress,
@@ -498,4 +563,77 @@ fn only_restore_provider_resets_to_end_or_middle() {
     }
     assert_eq!(needs_restore(1, 2, 4), Err(Reason::StaleRequest));
     assert_eq!(needs_restore(0, 5, 4), Err(Reason::NoRange));
+}
+
+#[test]
+fn value_handoff_requires_every_identity_check_and_no_intervening_input() {
+    use crate::selection::Collision;
+    let same = FocusComparison {
+        same_process: true,
+        same_thread: true,
+        same_root: true,
+        nested: true,
+        same_owner: Some(true),
+        same_element: Some(true),
+    };
+    assert_eq!(verify_transition(same, Collision::None), Ok(()));
+    for different in [
+        FocusComparison {
+            same_root: false,
+            ..same
+        },
+        FocusComparison {
+            same_thread: false,
+            ..same
+        },
+        FocusComparison {
+            same_process: false,
+            ..same
+        },
+        FocusComparison {
+            nested: false,
+            ..same
+        },
+        FocusComparison {
+            same_owner: Some(false),
+            ..same
+        },
+        FocusComparison {
+            same_owner: None,
+            ..same
+        },
+        FocusComparison {
+            same_element: Some(false),
+            ..same
+        },
+        FocusComparison {
+            same_element: None,
+            ..same
+        },
+    ] {
+        assert!(verify_transition(different, Collision::None).is_err());
+    }
+    for collision in [
+        Collision::InFlight,
+        Collision::WriteTimeout,
+        Collision::ValueTimeout,
+        Collision::Cancelled,
+        Collision::SelectionTimeout,
+    ] {
+        assert_eq!(
+            verify_transition(same, collision),
+            Err(Reason::StaleRequest)
+        );
+    }
+}
+
+#[test]
+fn eight_units_are_neither_an_exact_replacement_nor_a_partial_write() {
+    let other = [8u16; 8];
+    let expected = [5, 6, 7, 8];
+    assert_eq!(
+        classify_value(&other, &[1, 2, 3, 4], &expected),
+        ValueMatch::Other
+    );
+    assert_eq!(value_mismatch(&other, &expected), Stage::ValueUnexpected);
 }

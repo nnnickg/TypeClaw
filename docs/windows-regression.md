@@ -26,10 +26,21 @@ physical keys. Leave the console open. No installation is required.
 | Physical keys | Expected result |
 | --- | --- |
 | Type the automatic word quickly without pausing, several times | Complete word on the secondary source, caret at the end. Unchanged input counts as a miss. A lone suffix, lost characters or a selection are failures. |
-| `port`, tap Left Alt, pause, tap again | Secondary rendering of `port`, then `port` on the original EN source. Repeat with rapid taps. Overlapping taps can coalesce. No duplicates, stuck menu or selection. |
+| `port`, tap Left Alt three times, waiting for each result | Secondary rendering of `port`, then `port` on the original EN source, then the first result again. Verify the caret stays at the end after each tap. Repeat with rapid taps. Overlapping taps can coalesce. No duplicates, stuck menu or selection. |
 | `port`, Backspace, tap Left Alt | Secondary rendering of `por`. Repeat with Left, Delete instead of Backspace. Retyping `t` before the tap converts all of `port`. |
 | `port`, Left, Backspace, tap Left Alt | Secondary rendering of `po│t`. Repeat with Left twice, Delete. Retyping `r` before the tap converts `por│t`. The bar marks the caret. |
 | `port`, tap Left Alt, wait for the secondary layout, Backspace, tap again | `por` on the original EN source. In a fresh Notepad test Ctrl+Z directly after one conversion should undo that replacement. |
+
+Repeat the three taps with the caret one position left of the end.
+Run each Chrome field separately so a second-tap failure can be tied to
+its provider. If a tap leaves a selection, stop typing and record the stage.
+Do not infer the content of an unexpected value from its length.
+
+In the formatted paragraph, replace only the middle word by typing `port`.
+Tap Left Alt once. Check the bold and italic neighbors, spacing and caret.
+A generic UIA value setter can replace only an entire field. Expect a safe
+skip here and record the missing conversion separately. In Notepad check
+that the middle word converts without changing its neighbors.
 
 ## Reading a stage report
 
@@ -49,6 +60,7 @@ contents, window handles and timestamps.
 | WindowAnchor / TextPattern / SelectionSupport / Caret / Range | Could not verify the focused editor, its selection or the target word |
 | SourcePair / Plan / ManualMatch | Source resolution, spelling decision or mismatch between the two manual snapshots |
 | ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
+| ValueIdentity | A post-write HWND change requires the same root, process, thread, nested windows, UIA element and owner, then a fresh field safety check. Unknown identity stops recovery. |
 | ValueWrite / ValueReadback | One provider call failed or its result could not be confirmed |
 | ValuePartial / ValueUnexpected / ValueAppliedAfterError | Observed a prefix, different content, or the expected result despite a provider error. No retry. |
 | VerifyEdit / RestoreCaret / LayoutRequest / LayoutConfirm | Text, caret or actual layout verification |

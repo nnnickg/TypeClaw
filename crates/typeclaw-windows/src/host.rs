@@ -76,6 +76,7 @@ fn source(hwnd: HWND) -> usize {
     }
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub boundary: u64,
     pub hkl: usize,
@@ -124,6 +125,17 @@ impl Request {
             return Err(Reason::StaleRequest);
         }
         Ok(hwnd)
+    }
+
+    // A candidate for post-write checks only. Preserve the original source,
+    // input generation, boundary and expiry even if the HWND has changed.
+    pub fn value_candidate(&self, hwnd: HWND) -> Result<Self, Reason> {
+        let candidate = Self {
+            focus: hwnd.0 as usize,
+            ..*self
+        };
+        candidate.current()?;
+        Ok(candidate)
     }
 
     pub fn current(&self) -> Result<HWND, Reason> {
