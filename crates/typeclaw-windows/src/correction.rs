@@ -175,26 +175,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires TYPECLAW_TEST_RU with a local ru/ pack"]
-    fn russian_fixtures() -> Result<(), Box<dyn std::error::Error>> {
-        let path =
-            std::path::PathBuf::from(std::env::var_os("TYPECLAW_TEST_RU").ok_or("missing pack")?)
-                .join("ru");
-        let mut e = Engine::new(
-            EngineConfig::default(),
-            LanguageBundle::from_secondary_pack_dir(&path)?,
-        )?;
+    fn bundled_pack_fixtures() -> Result<(), Box<dyn std::error::Error>> {
+        let mut e = engine()?;
         for (input, typed, expected) in [
             ("port", None, "зщке"),
             ("Port", None, "Зщке"),
-            ("ghbd", Some(PhysicalKey::D), "прив"),
-            ("ghbdtn", Some(PhysicalKey::N), "привет"),
-            ("gjxt", Some(PhysicalKey::T), "поче"),
-            ("gjxtve", Some(PhysicalKey::E), "почему"),
-            ("hf,jnf", Some(PhysicalKey::F), "работа"),
+            ("ghsd", Some(PhysicalKey::D), "прив"),
+            ("ghsdbn", Some(PhysicalKey::N), "привіт"),
+            ("lj,ht", Some(PhysicalKey::T), "добре"),
             (",", None, "б"),
         ] {
-            let result = correction(&mut e, Layout::English, input, typed).ok_or("missing plan")?;
+            let result = correction(&mut e, Layout::English, input, typed)
+                .ok_or_else(|| format!("missing plan for fixture {input}"))?;
             assert_eq!(result.text, expected);
             assert_eq!(result.delete, expected.encode_utf16().count());
         }

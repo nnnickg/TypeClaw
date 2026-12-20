@@ -13,12 +13,12 @@ See the [physical keyboard checks](windows-acceptance.md) for editor coverage.
    as a regular user. Look for the TypeClaw icon in the notification area,
    including the hidden icons list. There is no main window or console.
 3. Try a native Windows Edit or RichEdit field, such as a blank Notepad document.
-   With Ukrainian active, type `руддщ` and pause before pressing space. Check for
+   With your secondary layout active, press the physical H E L L O keys and pause. Check for
    `hello` and an English layout on the next key. A correction can happen before
    you finish the word.
 4. Tap **Left Alt** by itself. Try typing `ab` in English and tapping Left Alt
-   twice, pausing after each tap. Expect `фи` and then `ab` on a standard
-   Ukrainian keyboard. After whitespace the tap only requests a layout change.
+   twice, pausing after each tap. Expect the secondary rendering of `ab`,
+   then `ab` in English. After whitespace the tap only changes the layout.
    Check that no menu opens and that Alt+Tab, Alt+F, Shift+Alt, Alt+click and
    Right Alt / AltGr still behave normally.
 5. Right-click the TypeClaw tray icon to quit. A second launch in the same
@@ -139,9 +139,10 @@ Queue drops are separate. No per-event timing is stored.
 
 ## Physical Notepad check
 
-With the diagnostic agent running, use the existing Russian pack, `secondary = "ru"`
-and multiple English keyboards. Run the following from a
-second PowerShell window at the repository root.
+Enable multiple English keyboards and one keyboard matching your secondary
+pack. Start the diagnostic agent. In a second PowerShell window at the
+repository root, choose an automatic test word for your pack as described in
+[the checklist](windows-acceptance.md), then run the observer.
 
 ```powershell
 cargo test --locked -p typeclaw-windows notepad_physical -- --ignored --nocapture
@@ -151,8 +152,8 @@ Keep the console visible beside the new scratch Notepad tab. The observer
 checks the focused Notepad control and its thread HKL. It never sets a layout,
 injects typing or invokes the correction path.
 
-Start with `port`, Backspace and a standalone Left Alt. Expect `зщк` and
-Russian, then `por` on the exact starting source after another tap.
+Start with `port`, Backspace and a standalone Left Alt. Expect the secondary
+layout’s rendering of `por`. Tap again to restore `por` and the starting source.
 Follow [the full checklist](windows-acceptance.md) for the remaining rows.
 
 ## Build and check

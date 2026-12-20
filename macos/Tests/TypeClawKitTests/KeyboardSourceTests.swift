@@ -81,26 +81,20 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertNil(engine.convertEditedWord("зщк"))
     }
 
-    func testLocalRussianPackOnNativeMaps() throws {
-        guard let dir = ProcessInfo.processInfo.environment["TYPECLAW_TEST_RU"] else {
-            throw XCTSkip("Set TYPECLAW_TEST_RU to a directory with config.toml and ru/")
-        }
-        let config = try TypeClawHostConfig.load(environment: [
-            "TYPECLAW_CONFIG": dir + "/config.toml", "TYPECLAW_PACK_DIR": dir
-        ])
-        let engine = try TypeClawEngine(hostConfig: config)
-        let russian = try native("Russian")
+    func testBundledPackOnNativeMaps() throws {
+        let engine = try TypeClawEngine()
+        let secondary = try native("Ukrainian")
         for name in ["ABC", "US", "British-PC", "Canadian-CSA"] {
             engine.clearSources()
             engine.addSource(id: 1, map: try native(name))
-            engine.addSource(id: 2, map: russian)
+            engine.addSource(id: 2, map: secondary)
             XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
-            for key: UInt8 in [6, 9, 23, 19, 21, 4] {
+            for key: UInt8 in [6, 7, 18, 3, 1, 13] {
                 if try engine.observe(physicalKey: key) == .switchFutureLayout(.secondary) {
                     let plan = try XCTUnwrap(engine.takePendingReplacement())
                     if engine.tokenLength == 6 {
-                        XCTAssertEqual(plan.inverseText, "gjxtve")
-                        XCTAssertEqual(plan.text, "почему")
+                        XCTAssertEqual(plan.inverseText, "ghsdbn")
+                        XCTAssertEqual(plan.text, "привіт")
                     } else {
                         XCTAssertTrue(engine.resumeUncommittedToken())
                         XCTAssertFalse(engine.resumeUncommittedToken())
@@ -114,8 +108,8 @@ final class KeyboardSourceTests: XCTestCase {
             XCTAssertEqual(engine.tokenLength, 0)
             for (keys, original, output, manual): ([UInt8], String, String, Bool) in [
                 ([15,14,17,19], "port", "зщке", true),
-                ([6,9,23,19], "gjxt", "поче", false),
-                ([7,5,31,9,13,5], "hf,jnf", "работа", false)
+                ([6,7,18,3], "ghsd", "прив", false),
+                ([7,9,31,9,13,5], "hj,jnf", "робота", false)
             ] {
                 XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
                 engine.resetToken()
@@ -133,7 +127,7 @@ final class KeyboardSourceTests: XCTestCase {
                 XCTAssertEqual(action, .switchFutureLayout(.secondary), name)
                 let replacement = try XCTUnwrap(engine.takePendingReplacement())
                 XCTAssertEqual(replacement.inverseText, String(original.prefix(consumed)))
-                let rest = keys.dropFirst(consumed).compactMap { UnicodeScalar(russian[Int($0)]) }
+                let rest = keys.dropFirst(consumed).compactMap { UnicodeScalar(secondary[Int($0)]) }
                 XCTAssertEqual(replacement.text + String(String.UnicodeScalarView(rest)), output, name)
                 XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
             }

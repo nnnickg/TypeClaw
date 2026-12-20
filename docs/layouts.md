@@ -23,36 +23,38 @@ Editors that do not expose the required ranges are skipped.
 
 ## One pass on a physical keyboard
 
-Use a blank scratch tab per case, a regular user session and the existing
-Russian pack. Disable editor smart quotes for the quote test or skip it.
-Run only one TypeClaw agent. Leave all test sources enabled together.
+Use a blank scratch tab for each case and run only one TypeClaw agent.
+Keep all test sources enabled together. Use the secondary keyboard that
+matches your configured pack. Turn off smart quotes for the quote test or
+skip that row.
 
-| Host | Editor | English sources | Other source | Tap |
-| --- | --- | --- | --- | --- |
-| Windows 11 x64 | Notepad | US, second US profile, United Kingdom, Canadian Multilingual Standard | Russian | Left Alt |
-| macOS | TextEdit, plain text | ABC, U.S., British – PC, Canadian – CSA | Russian | Option |
+| Host | Editor | English sources | Tap |
+| --- | --- | --- | --- |
+| Windows 11 x64 | Notepad | US, second US profile, United Kingdom, Canadian Multilingual Standard | Left Alt |
+| macOS | TextEdit, plain text | ABC, U.S., British – PC, Canadian – CSA | Option |
 
-Start each row on **each English source**. Type physical positions, without
-pasting. Pause after each step so you can record both the exact source and
-the visible text. On Windows the [physical observer](windows.md#physical-notepad-check)
-checks the first two cases using the focused editor's HKL.
+Start each row on **each English source**. Use physical keys. Pause after each
+step to record the exact source and visible text. To determine expected text,
+try the same physical positions with the secondary keyboard active and TypeClaw
+stopped. Choose an [automatic test word](windows-acceptance.md) for your pack.
+Only run punctuation cases for positions your pack maps to letters.
 
 | Physical positions | Expected result |
 | --- | --- |
-| P O R T, tap, tap again | port → зщке on Russian → port on the exact starting source |
-| G J X T, pause, V E | поче on Russian, then почему on Russian |
-| H F comma J N F | работа on Russian. The comma position is immediately right of M. |
-| Comma alone, pause, tap | Literal comma on the starting source, then б on Russian |
-| Shift+comma, release Shift, tap, tap | Б on Russian, then the original symbol and source. The symbol is an apostrophe on both Canadian test variants and < on US and British – PC. |
-| Shift+P O R T, tap | Зщке on Russian |
-| Caps Lock on, P O R T, tap, Caps Lock off | ЗЩКЕ on Russian |
-| P O R T, tap, Ctrl+Z (Windows) or Command+Z (Mac) | One Undo restores port. Record the source separately. |
-| A 2 B, tap | a2b, starting source |
+| P O R T, tap, tap again | Secondary rendering, then `port` on the exact starting source |
+| Automatic prefix, pause until switched, remaining keys | Complete word on the secondary source |
+| Word containing a punctuation position | Correct word on the secondary source. The comma position is immediately right of M. |
+| Comma alone, pause, tap | Literal comma, then the character at that position on the secondary source |
+| Shift+comma, release Shift, tap, tap | Shifted secondary character, then original symbol and source. Check apostrophe on the Canadian variants and < on US and British – PC. |
+| Shift+P O R T, tap | Secondary rendering with the first position shifted |
+| Caps Lock on, P O R T, tap, Caps Lock off | Secondary rendering with Caps Lock |
+| P O R T, tap, Ctrl+Z (Windows) or Command+Z (Mac) | One Undo restores `port`. Record the source separately. |
+| A 2 B, tap | `a2b`, starting source |
 | Canadian key immediately right of P, then E, tap | Composed ê remains literal, starting source |
 | AltGr+7 on Windows Canadian or Option+E then E on Mac ABC | Normal OS output, starting source. Releasing the modifier must not switch. |
-| Type P O in one field, focus another and type R T, tap | No edit of the first field. Only the second field's rt can become ке. |
-| Type P O, change to another English source, type R T, tap | port stays literal with the new source |
-| P O R T, tap, remove starting English source while on Russian, tap | Only an equivalent remaining map may restore port. With no equivalent keep зщке and Russian. Re-enable the source and repeat in a fresh field without restarting. |
+| Type P O in one field, focus another and type R T, tap | Only the second field’s `rt` can change. |
+| Type P O, change to another English source, type R T, tap | `port` stays literal with the new source |
+| P O R T, tap, remove the starting English source, tap | Only an equivalent remaining map may restore `port`. With no equivalent, keep the secondary text and source. Re-enable the source and repeat in a fresh field without restarting. |
 
 For a failure record the stage, exact starting and ending IDs, and whether
 text matched. The optional Windows diagnostics contain codes and numeric

@@ -4,8 +4,8 @@ Use disposable documents. The generic editor path can leave a selection or a
 partial word if a provider stops accepting input. Stop on the first lost,
 repeated or misplaced character. Do not test with sensitive data.
 
-1. Keep the existing Russian pack and `secondary = "ru"`. Enable one Russian
-   keyboard plus English US, English Canada with the US keyboard, United Kingdom
+1. Enable one keyboard matching your configured secondary pack, plus
+   English US, English Canada with the US keyboard, United Kingdom
    and Canadian Multilingual Standard together. Quit the old tray agent.
 2. With the **release** ZIP, start `typeclaw-windows.exe` and open a blank
    Notepad document. Run all rows manually. Use the input menu for visible
@@ -15,8 +15,8 @@ repeated or misplaced character. Do not test with sensitive data.
    second console and opens a scratch Notepad tab. Leave both consoles visible.
    It leaves the installation, configuration, packs and startup shortcut alone.
 3. In the test build, use Win+Space to identify each starting HKL. **EN** below means that exact
-   handle, even when two entries produce the same characters. **RU** means the
-   Russian HKL. Follow the Notepad prompts first. The observer checks rows 1–3
+   handle, even when two entries produce the same characters. **Secondary** means the
+   keyboard matching your chosen pack. Follow the Notepad prompts first. The observer checks rows 1–3
    for every recognized English source. Record a missing source as a failure.
 4. Run the remaining rows in Notepad and all rows in each other field below,
    starting each row empty on each EN. Type physical keys, without pasting.
@@ -24,30 +24,50 @@ repeated or misplaced character. Do not test with sensitive data.
    alone. The bar in a result marks the caret. Check the current HKL while the
    field still has focus. Record any menu activation.
 
+### Choosing test keys
+
+For each sequence, **secondary text** means the characters the same physical
+keys produce on your secondary keyboard. Check them with TypeClaw stopped.
+For automatic tests, choose a word that triggers a switch before the final
+letters. With the built-in pack, use `ghsd` followed by `bn`. For a different
+pack, set `$env:TYPECLAW_TEST_AUTO` to your own lowercase English key sequence
+with a `+` between the switching prefix and the remaining keys before launching
+the check. Use at most 16 letters in total and only dummy words.
+
+```powershell
+# Built-in example. Substitute the keys for your own pack.
+$env:TYPECLAW_TEST_AUTO = "ghsd+bn"
+.\run-check.cmd
+```
+
+The observer uses the installed keyboard map
+to compute expected output. Skip punctuation rows if the selected position
+does not map to a letter.
+
 | # | Keys | Expected text and source |
 |---|---|---|
-| 1 | P O R T, Backspace, tap, tap | `por` EN → `зщк` RU → `por` EN |
-| 2 | P O R T, tap, tap | `зщке` RU → `port` EN |
-| 3 | G J X T, pause until switched, V E | `поче` RU → `почему` RU, exactly once |
-| 4 | P O R T, Left, Backspace, tap | `po│t` EN → `зщ│е` RU |
-| 5 | P O R T, Left twice, Delete, tap | `po│t` EN → `зщ│е` RU |
-| 6 | Same as 5, insert R before tapping | `por│t` EN → `зщк│е` RU |
-| 7 | P O R T, tap, Backspace, tap | `зщке` RU → `зщк` RU → `por` EN |
-| 8 | Repeat 3, Backspace, tap | `почем` RU → `gjxtv` EN |
-| 9 | H F comma J N F, pause | `работа` RU. Use the key immediately right of M. |
-| 10 | Comma, pause, tap, tap | `,` EN → `б` RU → `,` EN |
-| 11 | Shift+comma, release Shift, tap twice | Original symbol EN → `Б` RU → original symbol EN. Expect apostrophe on Canadian Multilingual, < on US and UK. |
-| 12 | Shift+P, O R T, tap. Repeat with Caps Lock on and no Shift, then turn Caps Lock off | `Зщке` RU, then `ЗЩКЕ` RU |
+| 1 | P O R T, Backspace, tap, tap | `por` on EN → secondary text → `por` on the original EN |
+| 2 | P O R T, tap, tap | Secondary text → `port` on the original EN |
+| 3 | Automatic prefix, pause until switched, remaining keys | Complete word on the secondary source, exactly once |
+| 4 | P O R T, Left, Backspace, tap | Secondary text for `po│t`, caret before the last character |
+| 5 | P O R T, Left twice, Delete, tap | Same result as row 4 |
+| 6 | Same as 5, insert R before tapping | Secondary text for `por│t` |
+| 7 | P O R T, tap, Backspace, tap | Secondary text loses its final character, then `por` on EN |
+| 8 | Repeat 3, Backspace, tap | Original English key sequence without its last character, on EN |
+| 9 | Automatic word containing the comma position immediately right of M | Complete secondary word |
+| 10 | Comma, pause, tap, tap | Literal comma → secondary character → original comma and EN |
+| 11 | Shift+comma, release Shift, tap twice | Shifted secondary character, then original symbol and EN. Expect apostrophe on Canadian Multilingual, < on US and UK. |
+| 12 | Shift+P, O R T, tap. Repeat with Caps Lock on and no Shift, then turn it off | Secondary text with the first letter shifted, then the Caps Lock rendering |
 | 13 | P O R T, tap, Ctrl+Z | One Undo restores `port`. Record the resulting HKL separately. |
-| 14 | A 2 B, tap. Then select the whole word and tap | `a2b` EN, no edit or layout request in either case |
-| 15 | P O in A, click B, R T, tap | A stays `po`. B alone becomes `ке` RU. Also click B immediately after G J X T in A. No write in B. |
+| 14 | A 2 B, tap. Then select the whole word and tap | `a2b` on EN, no edit or layout request in either case |
+| 15 | P O in A, click B, R T, tap | A stays `po`. Only B converts `rt`. Clicking B immediately after the automatic prefix in A must never write in B. |
 | 16 | P O, switch to another EN with Win+Space, R T, tap | `port` stays on the newly chosen EN |
 | 17 | Canadian Multilingual only. Key immediately right of P, E, tap. Separately AltGr+7 | Composed `ê` stays literal. AltGr gives normal output. Both keep EN. |
 | 18 | Alt+Tab away and back, Alt+F, Esc, Right Alt, Alt+click | Native shortcuts, no TypeClaw edits or layout switch |
-| 19 | Type G J X T V E continuously ten times in fresh fields | Exactly `почему` RU each time. Record any mixed, dropped or repeated characters. |
-| 20 | In rich text, type P O R T between bold and italic words separated by spaces, tap, then Ctrl+Z | `зщке` RU, neighbors and styles unchanged, one Undo restores `port` |
-| 21 | Type `port` 3, 8 and 12 times without spaces in separate fields, then tap twice | Exactly 3, 8 and 12 copies of `зщке` RU, then the full original EN. Check both ends and the caret. |
-| 22 | Type G J X T rapidly, immediately continue V E, then pause. Repeat with a click in field B during the pause | First run gives `почему` RU. On focus change, B stays untouched. |
+| 19 | Type the automatic word continuously ten times in fresh fields | Exact secondary word each time. Record any mixed, dropped or repeated characters. |
+| 20 | In rich text, type P O R T between bold and italic words separated by spaces, tap, then Ctrl+Z | Only the word changes. One Undo restores `port` and preserves neighboring styles. |
+| 21 | Type `port` 3, 8 and 12 times without spaces in separate fields, then tap twice | Exactly 3, 8 and 12 copies on the secondary source, then the full original on EN. Check both ends and the caret. |
+| 22 | Type the prefix rapidly, immediately continue with the remaining keys, then pause. Repeat with a click in B during the pause | First run gives the complete secondary word. On focus change, B stays untouched. |
 
 ## Physical results
 
@@ -70,7 +90,7 @@ Use [windows-fields.html](windows-fields.html) directly in each browser.
 | Word | Protected or read-only document | Expected skip, unverified |
 | Existing excluded or elevated app, IME composition | If already available | Expected skip, unverified |
 
-For negative checks use dummy P O R T and tap, then G J X T. Expect normal app
+For negative checks use dummy P O R T and tap, then the automatic prefix. Expect normal app
 behavior, no correction or source switch. Never elevate TypeClaw or change security
 settings. Record unavailable cases separately. Check a full exclusion and an
 automatic-only exclusion separately if configured. Manual should work in the latter.

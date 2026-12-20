@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo Quit every TypeClaw tray agent. Keep your usual ru pack and config.
+echo Quit every TypeClaw tray agent. Keep your configured pack and keyboard. See windows-regression.md.
 choice /c BC /m "B for verified 1.3.0 baseline, C for candidate"
 if errorlevel 3 exit /b 1
 if errorlevel 2 (set "APP=typeclaw-windows.exe") else (set "APP=baseline-1.3.0.exe")

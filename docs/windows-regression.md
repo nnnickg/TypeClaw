@@ -1,9 +1,17 @@
 # Windows typing regression check
 
-Use the same Windows 11 session, Notepad version, US source, Russian layout,
-installed ru pack and config for both runs. No installation is needed. Right-click
-the tray icon to quit before switching builds. Leave your startup shortcut alone.
-Use dummy text only. The test programs do not submit or save your drafts.
+Use the same Windows 11 session, Notepad version, English US source, secondary
+keyboard, pack and config for both builds. No installation is needed. Right-click
+the tray icon to quit before switching builds. Use dummy text in scratch fields.
+
+Choose a word that triggers automatic correction before its final letters.
+For the built-in pack, press G H S D, pause until the layout changes, then B N.
+For another pack, set `$env:TYPECLAW_TEST_AUTO` in PowerShell before starting
+`.\measure.cmd`. Use your own lowercase English switching prefix and remaining
+letters separated by `+` (built-in example `"ghsd+bn"`, up to 16 letters total).
+The last letter of the prefix must occur only once in the prefix. Keep one
+matching secondary keyboard enabled. The observer derives expected characters
+from that keyboard.
 
 ## One physical pass
 
@@ -16,7 +24,7 @@ Use dummy text only. The test programs do not submit or save your drafts.
    ChatGPT Desktop draft and Settings search. Clear each field between rows.
    Start each row in EN. Never press Enter in the draft. Record any skipped
    field or failure, including the first unexpected text, selection or layout.
-3. In Chrome type `ghbd` and immediately Tab from A to B, then repeat switching
+3. In Chrome type the switching prefix and immediately Tab from A to B, then repeat switching
    tab and window. Neither field may receive a late write or retain a new selection.
    Alt+Tab, Alt+F and AltGr should work normally. In the dummy password field
    `port` + Left Alt must leave four characters and EN. Clear the test fields
@@ -24,18 +32,19 @@ Use dummy text only. The test programs do not submit or save your drafts.
 
 | Physical keys | Expected result |
 | --- | --- |
-| Fast `ghbdtn` without a pause, several times | `привет`, RU, caret at the end. `ghbdtn` in EN counts as a missed correction. `tn`, lost characters or a selection are failures. |
-| `port`, tap Left Alt, pause, tap again | `зщке` in RU, then `port` with the original EN source. Repeat with rapid taps. Overlapping taps can coalesce. No duplicates, stuck menu or selection. |
-| `port`, Backspace, tap Left Alt | `зщк`, RU. Repeat with Left, Delete instead of Backspace. Retyping `t` before the tap gives `зщке`. |
-| `port`, Left, Backspace, tap Left Alt | `зщ│е`, RU. Repeat with Left twice, Delete. Retyping `r` before the tap gives `зщк│е`. The bar marks the caret. |
-| `port`, tap Left Alt, wait for RU, Backspace, tap again | `por` in the original EN source. In a fresh Notepad test Ctrl+Z directly after one conversion should undo that replacement. |
+| Type the automatic word quickly without pausing, several times | Complete word on the secondary source, caret at the end. Unchanged input counts as a miss. A lone suffix, lost characters or a selection are failures. |
+| `port`, tap Left Alt, pause, tap again | Secondary rendering of `port`, then `port` on the original EN source. Repeat with rapid taps. Overlapping taps can coalesce. No duplicates, stuck menu or selection. |
+| `port`, Backspace, tap Left Alt | Secondary rendering of `por`. Repeat with Left, Delete instead of Backspace. Retyping `t` before the tap converts all of `port`. |
+| `port`, Left, Backspace, tap Left Alt | Secondary rendering of `po│t`. Repeat with Left twice, Delete. Retyping `r` before the tap converts `por│t`. The bar marks the caret. |
+| `port`, tap Left Alt, wait for the secondary layout, Backspace, tap again | `por` on the original EN source. In a fresh Notepad test Ctrl+Z directly after one conversion should undo that replacement. |
 
 ## Timing and limitations
 
-The same external observer measures both executables in Notepad. It samples
-D-down in `ghbd` and Left Alt release after `port` only in the named scratch tab.
-It times the first observation of `прив` or `зщке` with a collapsed end caret,
-requiring Russian and a final text check within the observation window.
+The same external observer measures both executables in Notepad. In the named
+scratch tab it samples the final key-down of the automatic prefix or Left Alt
+release after `port`. It times the first observation of the expected secondary
+text with a collapsed end caret. It also checks the exact secondary keyboard
+handle and verifies the final text within the observation window.
 It reports nearest-rank p50/p95 in microseconds for successes and the failure
 count out of 20 per mode. Keep failures with the results. A lost trigger or
 focus aborts the run. This estimate includes polling, scheduling and UI

@@ -260,7 +260,7 @@ fn ordered_dispatch_stops_on_focus_change_or_failed_delivery() {
     let mut sent = String::new();
     assert_eq!(
         dispatch(
-            "привет",
+            "привіт",
             |_| Ok(()),
             |ch| {
                 sent.push(ch);
@@ -269,7 +269,7 @@ fn ordered_dispatch_stops_on_focus_change_or_failed_delivery() {
         ),
         Ok(())
     );
-    assert_eq!(sent, "привет");
+    assert_eq!(sent, "привіт");
     for error in [
         Reason::FocusChanged,
         Reason::StaleRequest,
@@ -278,7 +278,7 @@ fn ordered_dispatch_stops_on_focus_change_or_failed_delivery() {
         sent.clear();
         let mut count = 0;
         let result = dispatch(
-            "привет",
+            "привіт",
             |_| {
                 count += 1;
                 if count == 2 && error != Reason::EditFailed(5) {

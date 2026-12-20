@@ -349,7 +349,7 @@ mod tests {
             let hwnd = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
-                w!("ghbd"),
+                w!("ghsd"),
                 WS_POPUP,
                 0,
                 0,
@@ -382,21 +382,21 @@ mod tests {
             );
             assert_eq!(result, Err(Reason::StaleRequest));
             assert_eq!(selection(hwnd), Ok((4, 4)));
-            for key in b"tn" {
+            for key in b"bn" {
                 SendMessageW(hwnd, WM_CHAR, Some(WPARAM(*key as usize)), Some(LPARAM(1)));
             }
             let mut buf = [0; 32];
             let len = GetWindowTextW(hwnd, &mut buf);
-            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "ghbdtn");
+            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "ghsdbn");
             assert_eq!(selection(hwnd), Ok((6, 6)));
             let plan = Correction {
                 target: Layout::Secondary,
                 delete: 6,
-                text: "привет".into(),
+                text: "привіт".into(),
             };
             assert_eq!(replace(hwnd, 6, 0, &plan, |_| Ok(()), || true), Ok(()));
             let len = GetWindowTextW(hwnd, &mut buf);
-            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "привет");
+            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "привіт");
             assert_eq!(selection(hwnd), Ok((6, 6)));
             // Never erase an intervening user selection, even in the same HWND.
             let _ = replace(

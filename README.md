@@ -17,18 +17,18 @@
 </p>
 
 <p align="center">
-  <code>руддщ</code> → <strong>hello</strong> &nbsp; · &nbsp;
   <a href="https://github.com/nnnickg/TypeClaw/releases/latest">Release notes and checksums</a>
 </p>
 
 ## Getting started
 
-Enable **English** and **Ukrainian** in your keyboard settings. Both are built in.
-For Russian or another secondary language, [install a local pack](#configuration)
-and enable the corresponding keyboard instead.
+Enable **English** and **your secondary keyboard** in system settings.
+TypeClaw includes Ukrainian by default. To use another language,
+[install its pack](#configuration) and select it in your config.
 
-TypeClaw runs in the background. With Ukrainian active, type `руддщ` and pause.
-When TypeClaw recognizes `hello`, it replaces the word and switches to English.
+TypeClaw runs in the background. With your secondary layout active, press the
+physical keys for `hello` on the English layout. When TypeClaw recognizes the
+word, it replaces the text and switches to English.
 
 **To switch manually**, tap <kbd>Option</kbd> on macOS or <kbd>Left Alt</kbd>
 on Windows by itself. The shortcut converts the current word, even after a
@@ -96,15 +96,18 @@ and [Windows text access](docs/windows.md#limits-and-privacy).
 | macOS | `~/.config/typeclaw/config.toml` | `~/Library/Application Support/TypeClaw/packs/` |
 | Windows | `%USERPROFILE%\.config\typeclaw\config.toml` | `%USERPROFILE%\.local\share\typeclaw\packs\` |
 
-**For Russian**, install the [language pack](docs/pack-spec.md) in the `ru`
-subfolder of the packs directory. Change `secondary = "uk"` to `secondary = "ru"`
-under `[language]` and restart TypeClaw. One secondary language can be active at a time.
+Use English with any [compatible language pack](docs/pack-spec.md).
+To change the secondary language, put the unpacked files under
+`<packs directory>/<pack ID>/`, set `secondary` to the ID from `pack.toml`,
+enable the matching keyboard in your OS and restart TypeClaw.
+One secondary language is active at a time.
 
 Create the config file if needed. Both apps use the same TOML settings for
 languages and exclusions. Use bundle IDs on macOS and lowercase executable names on Windows.
 
 ```toml
 [language]
+# Built-in default. Replace with your installed pack ID.
 secondary = "uk"
 
 [apps]
@@ -126,7 +129,7 @@ A normal build needs no corpus downloads.
 ```sh
 # CLI
 cargo install --locked --path crates/typeclaw-cli
-typeclaw predict руддщ
+typeclaw predict hello
 typeclaw --help
 ```
 
@@ -142,11 +145,11 @@ typeclaw --help
 
 ```sh
 # Inspect a decision or follow each key.
-typeclaw predict --json руддщ
-typeclaw type руддщ
+typeclaw predict --json hello
+typeclaw type hello
 typeclaw model
 typeclaw repl
-printf 'руддщ\nhello\n' | typeclaw stream
+printf 'hello\nworld\n' | typeclaw stream
 
 # Create a commented config or inspect effective settings.
 typeclaw config init
