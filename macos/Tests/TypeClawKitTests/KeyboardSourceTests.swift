@@ -157,7 +157,7 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertTrue(engine.queuedAutomatic)
         XCTAssertEqual(try engine.observeSpace(), .switchFutureLayout(.secondary))
         XCTAssertFalse(engine.queuedAutomatic)
-        XCTAssertEqual(engine.correctionDelay(intervalUs: 38_000), 8)
+        XCTAssertEqual(engine.correctionDelay(intervalUs: 38_000), 2)
         XCTAssertGreaterThan(engine.prepareEdit(Array("ghsd".utf16), caret: 4).retry_ms, 0)
         XCTAssertEqual(engine.prepareEdit(Array("ghsd ".utf16), caret: 5, retry: true).ready, 1)
         let plan = try XCTUnwrap(engine.takePendingReplacement())

@@ -62,7 +62,7 @@ executable. Your personal configuration and language packs are separate.
   operation TypeClaw skips the field. The editor controls Undo grouping.
 - Windows schedules corrections after 15 ms, or 80 ms for automatic
   correction when keys arrive less than 60 ms apart. A plain Space can
-  complete a queued word after 8 ms. Other input interrupts the wait.
+  complete a queued word after 2 ms. Other input interrupts the wait.
   UI Automation runs on the worker. If a text provider starts late, the worker can recheck the same focused element. After selection,
   insertion or caret restoration, it can repeat a read only while the exact
   previous state remains visible. A focus change or unexpected range cancels

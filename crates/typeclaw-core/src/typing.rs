@@ -122,7 +122,7 @@ impl Typing {
 
     pub fn delay_ms(&self, interval_us: u64) -> u32 {
         match self.trigger {
-            Trigger::AfterSpace => 8,
+            Trigger::AfterSpace => 2,
             Trigger::Manual => correction_delay_ms(true, interval_us),
             Trigger::Automatic => correction_delay_ms(false, interval_us),
         }

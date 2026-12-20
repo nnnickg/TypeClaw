@@ -67,7 +67,8 @@ public struct EditorCaret {
         position = sample.position
         original = text
         end = position + trailing
-        guard matches(original, location: position) else { return nil }
+        // Nonempty edits recheck the live sample immediately before selecting.
+        if text.isEmpty, !matches(original, location: position) { return nil }
     }
 
     private static func string(_ element: AXUIElement, _ location: Int, _ length: Int) -> String? {
@@ -79,24 +80,28 @@ public struct EditorCaret {
         return value as? String
     }
 
-    private func matches(_ text: String, location: Int, selected: Bool = false) -> Bool {
+    private func matches(_ text: String, location: Int) -> Bool {
+        guard let selection = Self.selection(element),
+              selection.location == location, selection.length == 0 else { return false }
+        return readWord()?.elementsEqual(text.utf16) == true
+    }
+
+    private func readWord() -> ArraySlice<UInt16>? {
         let length = original.utf16.count
         let offset = position - sample.caret
         let upper = end - offset
         let lower = upper - length
         var total: CFTypeRef?
-        guard lower >= 0, upper <= sample.units.count, text.utf16.count == length,
-              let selection = Self.selection(element),
-              selection.location == location, selection.length == (selected ? length : 0),
+        guard lower >= 0, upper <= sample.units.count,
               AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
-              total as? Int == sample.count else { return false }
-        if sample.units.isEmpty { return true }
-        guard let actual = Self.string(element, offset, sample.units.count) else { return false }
+              total as? Int == sample.count else { return nil }
+        if sample.units.isEmpty { return [] }
+        guard let actual = Self.string(element, offset, sample.units.count) else { return nil }
         let units = Array(actual.utf16)
-        return units.count == sample.units.count &&
-            units[..<lower].elementsEqual(sample.units[..<lower]) &&
-            units[lower..<upper].elementsEqual(text.utf16) &&
-            units[upper...].elementsEqual(sample.units[upper...])
+        guard units.count == sample.units.count,
+              units[..<lower].elementsEqual(sample.units[..<lower]),
+              units[upper...].elementsEqual(sample.units[upper...]) else { return nil }
+        return units[lower..<upper]
     }
 
     func requestSelection() -> Bool {
@@ -106,14 +111,39 @@ public struct EditorCaret {
 
     // A successful setter only acknowledges the request. Chromium may
     // continue to report the exact previous state for several milliseconds.
+    private func readback(from prior: CFRange, _ before: String,
+                          to expected: CFRange, _ after: String) -> EditReadback {
+        Self.readback(from: prior, before, to: expected, after,
+                      selection: { Self.selection(element) }, content: readWord)
+    }
+
+    static func readback(from prior: CFRange, _ before: String,
+                         to expected: CFRange, _ after: String,
+                         selection: () -> CFRange?, content: () -> ArraySlice<UInt16>?) -> EditReadback {
+        func matches(_ range: CFRange?, _ target: CFRange) -> Bool {
+            range?.location == target.location && range?.length == target.length
+        }
+        let range = selection()
+        guard matches(range, prior) || matches(range, expected), let units = content() else { return .invalid }
+        if matches(range, expected) { return units.elementsEqual(after.utf16) ? .confirmed : .invalid }
+        if units.elementsEqual(before.utf16) { return .pending }
+        // AX may deliver the insertion between the selection and content reads.
+        // Only the exact new word and a fresh, collapsed destination caret count.
+        guard expected.length == 0, units.elementsEqual(after.utf16),
+              matches(selection(), expected) else { return .invalid }
+        return .confirmed
+    }
+
+    private var word: CFRange { CFRange(location: end - original.utf16.count, length: original.utf16.count) }
+    private var caret: CFRange { CFRange(location: position, length: 0) }
+    private var inserted: CFRange { CFRange(location: end, length: 0) }
+
     func selectionState() -> EditReadback {
-        if matches(original, location: position) { return .pending }
-        return matches(original, location: end - original.utf16.count, selected: true) ? .confirmed : .invalid
+        readback(from: caret, original, to: word, original)
     }
 
     func insertionState(_ text: String) -> EditReadback {
-        if matches(original, location: end - original.utf16.count, selected: true) { return .pending }
-        return matches(text, location: end) ? .confirmed : .invalid
+        readback(from: word, original, to: inserted, text)
     }
 
     var needsRestoration: Bool { position != end }
@@ -123,8 +153,7 @@ public struct EditorCaret {
     }
 
     func restoredState(_ text: String) -> EditReadback {
-        if matches(text, location: end) { return .pending }
-        return matches(text, location: position) ? .confirmed : .invalid
+        readback(from: inserted, text, to: caret, text)
     }
 
     private func setSelection(_ location: Int, _ length: Int) -> Bool {

@@ -91,6 +91,7 @@ public final class TypeClawTextReplacer {
 
         func advance(_ step: Step, attempt: Int = 0) {
             guard generation == scheduledGeneration else { return }
+            let readStarted = ProcessInfo.processInfo.systemUptime
             guard isStillValid(), ProcessInfo.processInfo.systemUptime < deadline else {
                 abandon(reason: "stale", didAbandon: didAbandon)
                 return
@@ -116,7 +117,9 @@ public final class TypeClawTextReplacer {
                     abandon(reason: "readbackTimeout", didAbandon: didAbandon)
                     return
                 }
-                enqueue(step, attempt + 1, delay: Int(delay))
+                // AX round trips count toward the interval between reads.
+                let elapsed = Int((ProcessInfo.processInfo.systemUptime - readStarted) * 1000)
+                enqueue(step, attempt + 1, delay: max(0, Int(delay) - elapsed))
             case .invalid:
                 abandon(reason: "unverifiedRange", didAbandon: didAbandon)
             case .confirmed:
@@ -130,7 +133,8 @@ public final class TypeClawTextReplacer {
                         abandon(reason: "unicodePostFailed", didAbandon: didAbandon)
                         return
                     }
-                    enqueue(.inserted, 0, delay: 2)
+                    // A ready edit must commit before the next key cancels pending work.
+                    advance(.inserted)
                 case .inserted where range.needsRestoration:
                     guard range.restore(text) else {
                         abandon(reason: "restoreFailed", didAbandon: didAbandon)

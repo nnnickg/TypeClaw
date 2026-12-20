@@ -6,7 +6,7 @@ Both hosts feed physical actions into the same [Rust typing session](../crates/t
 It tracks the exact source pair, pending correction, edits and caret offset.
 A manual request or ordinary typing waits 15 ms. During a burst the automatic
 delay is 80 ms. Another letter can resume the queued token on its original map.
-An unmodified Space can instead finish the proposal after 8 ms. Rust requires
+An unmodified Space can instead finish the proposal after 2 ms. Rust requires
 the exact word and a single space or nonbreaking space in the editor.
 
 The adapter supplies a bounded [snapshot](../crates/typeclaw-core/src/edit.rs)

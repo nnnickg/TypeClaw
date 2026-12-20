@@ -378,7 +378,7 @@ fn manual_and_automatic_edits_keep_the_destination_for_the_next_word() {
                     typing.observe(&mut engine, Action::Space),
                     ObservationAction::SwitchFutureLayout(Layout::Secondary)
                 );
-                assert_eq!(typing.delay_ms(38_000), 8);
+                assert_eq!(typing.delay_ms(38_000), 2);
                 let old = Snapshot::new("before ghsdbn".into(), "");
                 assert_eq!(typing.prepare(&engine, &old, false), Err(Check::Wait(5)));
                 assert_eq!(typing.prepare(&engine, &old, true), Err(Check::Reject));
