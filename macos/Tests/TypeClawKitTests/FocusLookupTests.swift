@@ -42,6 +42,29 @@ final class FocusLookupTests: XCTestCase {
         return result
     }
 
+    func testUnsupportedEnabledRequiresWritableSelectedText() {
+        XCTAssertTrue(FocusLookup.acceptsEnabledState(.attributeUnsupported, value: nil, canReplaceSelection: true))
+        XCTAssertFalse(FocusLookup.acceptsEnabledState(.attributeUnsupported, value: nil, canReplaceSelection: false))
+        XCTAssertFalse(FocusLookup.acceptsEnabledState(.attributeUnsupported, value: kCFBooleanFalse,
+                                                       canReplaceSelection: true))
+    }
+
+    func testWritableTextCannotOverrideDisabledOrIndeterminateState() {
+        func unexpectedProbe() -> Bool {
+            XCTFail("Only an unsupported AXEnabled may probe selected text")
+            return true
+        }
+        XCTAssertTrue(FocusLookup.acceptsEnabledState(.success, value: kCFBooleanTrue,
+                                                      canReplaceSelection: unexpectedProbe()))
+        for (status, raw) in [
+            (AXError.success, kCFBooleanFalse), (.success, nil), (.success, NSNumber(value: 1)),
+            (.noValue, nil), (.cannotComplete, nil), (.invalidUIElement, nil)
+        ] as [(AXError, CFTypeRef?)] {
+            XCTAssertFalse(FocusLookup.acceptsEnabledState(status, value: raw,
+                                                           canReplaceSelection: unexpectedProbe()))
+        }
+    }
+
     func testNewlyExposedPrimaryFocusRequiresCurrentPolicy() {
         XCTAssertEqual(resolve(.success(7), recovering: true, invalid: .policyPending), .failure(.policyPending))
         XCTAssertEqual(resolve(.success(7), recovering: true, owner: 77), .failure(.wrongOwner))

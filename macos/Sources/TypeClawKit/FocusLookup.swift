@@ -70,6 +70,14 @@ enum FocusLookup {
         return subrole as? String == kAXSecureTextFieldSubrole ? .secureField : nil
     }
 
+    static func acceptsEnabledState(_ status: AXError, value: CFTypeRef?,
+                                    canReplaceSelection: @autoclosure () -> Bool) -> Bool {
+        // Some native editors omit AXEnabled. A selectable range alone can be read-only.
+        if status == .attributeUnsupported && value == nil { return canReplaceSelection() }
+        guard status == .success, let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return value as? Bool == true
+    }
+
     static func validateEditor(_ element: AXUIElement) -> Failure? {
         if let failure = securityFailure(element) { return failure }
         func attribute(_ name: String) -> CFTypeRef? {
@@ -79,11 +87,17 @@ enum FocusLookup {
         }
         guard let role = attribute(kAXRoleAttribute) as? String,
               role == kAXTextAreaRole || role == kAXTextFieldRole else { return .notEditor }
-        guard attribute(kAXEnabledAttribute) as? Bool == true else { return .disabledEditor }
+        func writable(_ name: String) -> Bool {
+            var settable: DarwinBoolean = false
+            return AXUIElementIsAttributeSettable(element, name as CFString, &settable) == .success
+                && settable.boolValue
+        }
+        var enabled: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled)
+        guard acceptsEnabledState(status, value: enabled, canReplaceSelection: writable(kAXSelectedTextAttribute))
+        else { return .disabledEditor }
         guard attribute(kAXFocusedAttribute) as? Bool == true else { return .notFocused }
-        var settable: DarwinBoolean = false
-        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success,
-              settable.boolValue else { return .noEditableRange }
+        guard writable(kAXSelectedTextRangeAttribute) else { return .noEditableRange }
         return nil
     }
 }

@@ -36,8 +36,11 @@ and system candidate PID. Zero denotes an unavailable PID. Repeated identical
 results are suppressed. It excludes document text and key codes.
 
 Only `app_ax=no_value` can trigger a system lookup. `system_ax=verified`
-requires two consistent observations of the same focused, enabled editor,
-the foreground PID, a non-secure field and a matching field policy.
+requires two consistent observations of the same focused editor, the
+foreground PID, a non-secure field and a matching field policy. Recovery
+requires a writable selection range. Only when the editor reports
+`AXEnabled` as unsupported can a writable `AXSelectedText` establish
+editability. An explicit disabled state or a failed read blocks recovery.
 `field_policy_pending` waits for fresh policy information and drops the
 current request. A second `lookup_failed` includes the system AX status.
 A verified lookup permits input-source binding. It does not prove a write
