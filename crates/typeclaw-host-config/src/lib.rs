@@ -33,8 +33,6 @@ const TERMINAL_SURFACE_MARKERS: &[&str] = &[
     "iterm",
     "kitty",
     "pty",
-    "pseudo terminal",
-    "shell",
     "terminal",
     "tty",
     "vt100",
@@ -509,7 +507,7 @@ impl HostSurfaceFactsView<'_> {
         ]
         .into_iter()
         .flatten()
-        .any(contains_terminal_surface_marker)
+        .any(|value| terminal_surface_marker(value).is_some())
     }
 }
 
@@ -528,15 +526,24 @@ fn is_terminal_bundle_id(bundle_id: &str) -> bool {
         .any(|terminal_bundle_id| bundle_id.eq_ignore_ascii_case(terminal_bundle_id))
 }
 
-fn contains_terminal_surface_marker(value: &str) -> bool {
+/// Return only a known policy marker, never the input string. A stronger
+/// signal must win even if a layout class contains "shell" first.
+pub fn terminal_surface_marker(value: &str) -> Option<&'static str> {
     let lower = value.to_ascii_lowercase();
     if lower.contains("pseudo terminal") {
-        return true;
+        return Some("terminal");
     }
-
-    lower
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .any(|token| !token.is_empty() && TERMINAL_SURFACE_MARKERS.contains(&token))
+    let mut shell = None;
+    for token in lower.split(|ch: char| !ch.is_ascii_alphanumeric()) {
+        if token == "shell" {
+            shell = Some("shell");
+        } else if !token.is_empty()
+            && let Some(&marker) = TERMINAL_SURFACE_MARKERS.iter().find(|&&m| m == token)
+        {
+            return Some(marker);
+        }
+    }
+    shell
 }
 
 fn normalized_bundle_ids(bundle_ids: impl IntoIterator<Item = String>) -> HashSet<String> {
@@ -826,6 +833,24 @@ disable_bundle_id = ["com.example.Editor"]
         assert!(policy.disable_automatic_processing);
         assert!(policy.disable_manual_switch);
         assert!(policy.terminal_surface);
+    }
+
+    #[test]
+    fn shell_token_in_a_focused_class_still_blocks_both_modes() {
+        let config =
+            ResolvedHostConfig::load_with_environment(None, &HostEnvironment::default()).unwrap();
+        for class in ["document-shell grid", "SHELL__container", "shell"] {
+            let policy = config.resolve_input_policy_view(&super::HostSurfaceFactsView {
+                input_client_class: Some(class),
+                ..Default::default()
+            });
+            assert_eq!(policy.reason, HostInputPolicyReason::TerminalSurface);
+            assert_eq!(super::terminal_surface_marker(class), Some("shell"));
+            assert!(policy.disable_manual_switch && policy.disable_automatic_processing);
+        }
+        for class in ["document grid", "container", "shellfish"] {
+            assert_eq!(super::terminal_surface_marker(class), None);
+        }
     }
 
     #[test]

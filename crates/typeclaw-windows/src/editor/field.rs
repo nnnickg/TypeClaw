@@ -438,6 +438,128 @@ fn rendering_child_needs_anchor_and_sibling_is_foreign() -> windows::core::Resul
     Ok(())
 }
 
+// A shell class on a container can describe page structure. Never
+// discount it on the focused control or in a role, identifier or name.
+fn check_surface(
+    config: &ResolvedHostConfig,
+    class: &str,
+    role: &str,
+    id: &str,
+    name: &str,
+    editor_ancestor: impl FnOnce() -> bool,
+    trace: &mut Progress,
+) -> Result<(), Reason> {
+    if let Some(marker) = typeclaw_host_config::terminal_surface_marker(class) {
+        trace.class_marker = Some(marker);
+        if marker != "shell" || !editor_ancestor() || shell_prompt(class) {
+            trace.stage = Stage::AncestorClass;
+            return Err(Reason::Excluded);
+        }
+        trace.class_marker = Some("shell_container");
+    }
+    if class.to_ascii_lowercase().contains("xterm") {
+        trace.class_marker = Some("xterm");
+        trace.stage = Stage::TerminalClass;
+        return Err(Reason::Excluded);
+    }
+    let facts = HostSurfaceFactsView {
+        focused_element_role: Some(role),
+        focused_element_identifier: Some(id),
+        focused_element_context: Some(name),
+        ..Default::default()
+    };
+    if config
+        .resolve_input_policy_view(&facts)
+        .disable_manual_switch
+    {
+        trace.stage = if typeclaw_host_config::terminal_surface_marker(role).is_some() {
+            Stage::AncestorRole
+        } else if typeclaw_host_config::terminal_surface_marker(id).is_some() {
+            Stage::AncestorId
+        } else {
+            Stage::AncestorName
+        };
+        return Err(Reason::Excluded);
+    }
+    if role.eq_ignore_ascii_case("log") {
+        trace.stage = Stage::LogRole;
+        return Err(Reason::Excluded);
+    }
+    Ok(())
+}
+
+fn shell_prompt(class: &str) -> bool {
+    class
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| {
+            [
+                "prompt",
+                "command",
+                "session",
+                "interactive",
+                "input",
+                "repl",
+                "powershell",
+                "bash",
+                "zsh",
+            ]
+            .iter()
+            .any(|part| token.eq_ignore_ascii_case(part))
+        })
+}
+
+#[test]
+fn shell_class_is_weak_only_on_ancestors_of_a_verified_editor() -> Result<(), String> {
+    let config = ResolvedHostConfig::load_with_environment(
+        None,
+        &typeclaw_host_config::HostEnvironment::default(),
+    )?;
+    let check = |class: &str, role: &str, id: &str, name: &str, ancestor: bool| {
+        let mut trace = Progress::default();
+        let result = check_surface(&config, class, role, id, name, || ancestor, &mut trace);
+        (result, trace.stage, trace.class_marker)
+    };
+    for class in [
+        "document-shell grid",
+        "SHELL__container",
+        "app-shell",
+        "shell",
+    ] {
+        let (result, _, marker) = check(class, "group", "page-content", "", true);
+        assert_eq!(result, Ok(()));
+        assert_eq!(marker, Some("shell_container"));
+        assert_eq!(
+            check(class, "textbox", "", "", false),
+            (Err(Reason::Excluded), Stage::AncestorClass, Some("shell"))
+        );
+    }
+    assert_eq!(check("shellfish", "group", "", "", true).2, None);
+    for (class, marker) in [
+        ("workbench-shell xterm-helper-textarea", "xterm"),
+        ("shell pseudo-terminal", "terminal"),
+        ("console shell", "console"),
+        ("shell-prompt", "shell"),
+        ("interactive-shell", "shell"),
+        ("shell-session", "shell"),
+        ("shell xtermHiddenInput", "xterm"),
+    ] {
+        let (result, _, rule) = check(class, "", "", "", true);
+        assert_eq!(result, Err(Reason::Excluded));
+        assert_eq!(rule, Some(marker));
+    }
+    for (role, id, name, stage) in [
+        ("terminal", "", "", Stage::AncestorRole),
+        ("group", "workspace-terminal-panel", "", Stage::AncestorId),
+        ("group", "", "Shell prompt", Stage::AncestorName),
+        ("log", "", "", Stage::LogRole),
+    ] {
+        let (result, rejected, _) = check("app-shell", role, id, name, true);
+        assert_eq!(result, Err(Reason::Excluded));
+        assert_eq!(rejected, stage);
+    }
+    Ok(())
+}
+
 // Web documents can expose many different focused elements with no HWND.
 // Require an accessible ancestor in this exact window, and inspect its role
 // chain for embedded terminals before asking for any text range.
@@ -452,6 +574,7 @@ fn check_ancestry(
         let walker = ui.RawViewWalker().map_err(|_| Reason::NoRange)?;
         let mut item = element.clone();
         let root = GetAncestor(hwnd, GA_ROOT);
+        let mut textbox = false;
         for depth in 0..40 {
             trace.stage = Stage::Ancestry;
             let class = item
@@ -462,53 +585,28 @@ fn check_ancestry(
                 .CurrentAutomationId()
                 .map_err(|_| Reason::EditorRejected)?
                 .to_string();
-            let role = item.CurrentAriaRole().unwrap_or_default().to_string();
-            let name = item.CurrentName().unwrap_or_default().to_string();
-            let facts = HostSurfaceFactsView {
-                input_client_class: Some(&class),
-                focused_element_role: Some(&role),
-                focused_element_identifier: Some(&id),
-                focused_element_context: Some(&name),
-                ..Default::default()
-            };
-            if config
-                .resolve_input_policy_view(&facts)
-                .disable_manual_switch
-            {
-                // Identify the policy signal only for a rejected surface.
-                let blocked = |facts| {
-                    config
-                        .resolve_input_policy_view(&facts)
-                        .disable_manual_switch
-                };
-                trace.stage = if blocked(HostSurfaceFactsView {
-                    input_client_class: Some(&class),
-                    ..Default::default()
-                }) {
-                    Stage::AncestorClass
-                } else if blocked(HostSurfaceFactsView {
-                    focused_element_role: Some(&role),
-                    ..Default::default()
-                }) {
-                    Stage::AncestorRole
-                } else if blocked(HostSurfaceFactsView {
-                    focused_element_identifier: Some(&id),
-                    ..Default::default()
-                }) {
-                    Stage::AncestorId
-                } else {
-                    Stage::AncestorName
-                };
-                return Err(Reason::Excluded);
+            let role = item.CurrentAriaRole();
+            let name = item.CurrentName();
+            let complete = role.is_ok() && name.is_ok();
+            let role = role.unwrap_or_default().to_string();
+            let name = name.unwrap_or_default().to_string();
+            if depth == 0 {
+                textbox = role.eq_ignore_ascii_case("textbox");
             }
-            if role.eq_ignore_ascii_case("log") {
-                trace.stage = Stage::LogRole;
-                return Err(Reason::Excluded);
-            }
-            if class.to_ascii_lowercase().contains("xterm") {
-                trace.stage = Stage::TerminalClass;
-                return Err(Reason::Excluded);
-            }
+            check_surface(
+                config,
+                &class,
+                &role,
+                &id,
+                &name,
+                || {
+                    depth > 0
+                        && complete
+                        && (textbox
+                            || element.CurrentControlType().ok() == Some(UIA_EditControlTypeId))
+                },
+                trace,
+            )?;
             trace.stage = Stage::WindowAnchor;
             let parent = item
                 .CurrentNativeWindowHandle()

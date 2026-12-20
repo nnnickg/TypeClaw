@@ -72,6 +72,7 @@ pub struct Progress {
     pub route: Route,
     pub field: u64,
     pub alt_unverified: bool,
+    pub class_marker: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -138,9 +139,12 @@ impl Attempts {
                 0,
             ),
         };
+        let marker = progress
+            .class_marker
+            .map_or_else(String::new, |m| format!(" class_rule={m}"));
         writeln!(
             file,
-            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}",
+            "attempt={} field={} mode={} hkl=0x{:08X} route={:?} stage={:?} result={} os=0x{:08X} collision={:?}{hint}{marker}",
             self.number,
             progress.field,
             mode,
@@ -193,6 +197,7 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
     let mut trace = Progress {
         field: 1,
         alt_unverified: false,
+        class_marker: None,
         stage: Stage::TextPattern,
         route: Route::Uia,
     };
@@ -211,6 +216,7 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
         )?;
     }
     trace.field = 2;
+    trace.class_marker = Some("shell_container");
     log.write(
         &mut out,
         (now, Action::Arm, 1),
@@ -238,8 +244,8 @@ fn trace_separates_attempts_fields_and_modes_but_never_emits_input() -> io::Resu
         String::from_utf8_lossy(&out),
         concat!(
             "attempt=1 field=1 mode=auto hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None\n",
-            "attempt=2 field=2 mode=manual hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None\n",
-            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified\n"
+            "attempt=2 field=2 mode=manual hkl=0x00000001 route=Uia stage=TextPattern result=unverified_text_range os=0x00000000 collision=None class_rule=shell_container\n",
+            "attempt=3 field=2 mode=manual hkl=0x00000002 route=Uia stage=ValuePartial result=edit_failed os=0x00000005 collision=ValueTimeout menu=alt_not_verified class_rule=shell_container\n"
         )
     );
     Ok(())

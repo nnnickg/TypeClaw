@@ -54,6 +54,19 @@ contents, window handles and timestamps.
 | VerifyEdit / RestoreCaret / LayoutRequest / LayoutConfirm | Text, caret or actual layout verification |
 | SelectionTimeout / WriteTimeout / ValueTimeout | Input arrived during preparation, a committed edit or a pending value setter and exceeded its wait budget |
 
+An optional `class_rule` identifies a fixed terminal policy marker. For example,
+`class_rule=shell_container` means an ancestor of a focused editor matched
+only the generic shell token, so the agent continued checking the field.
+`stage=AncestorClass` with `class_rule=shell` or `class_rule=xterm` means
+the class blocked correction. The report never copies the provider's class
+string. Check the final stage and result even when the container passed.
+
+To isolate the class rule in Chrome, use the last two fixtures in
+`windows-fields.html`. In each, type `port` and tap Left Alt. The ordinary
+composer should convert. The embedded prompt fixture must keep `port` and
+the original source. Check the marker in each report. A browser that omits
+the class from its accessibility tree cannot verify that rule.
+
 The generic UI Automation path needs a writable value equal to the entire
 verified word. Fields with other content or without a safe setter are skipped.
 An unchanged word is a miss. A timed-out provider may complete late.
