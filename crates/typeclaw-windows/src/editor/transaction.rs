@@ -278,15 +278,30 @@ impl Edit<'_> {
         trace.stage = Stage::BatchReadback;
         // Only read after dispatch. UIA can expose a transient selection
         // or a partial sequence before the target drains its input queue.
-        let after = self.wait(flow, || match Position::capture(self.field, self.limit) {
-            Ok(pos) if pos.snapshot.confirms_restored(word, replacement) => Ok(Some(pos)),
-            Ok(_) | Err(Reason::SelectedRange | Reason::NoRange) => Ok(None),
-            Err(reason) => Err(reason),
+        self.wait(flow, || {
+            match Position::capture(self.field, self.limit) {
+                Ok(pos) if pos.snapshot.confirms_restored(word, replacement) => {
+                    trace.stage = Stage::BatchCaret;
+                    self.current()?;
+                    pos.check_caret(self.field)?;
+                }
+                Err(Reason::SelectedRange) if word.trailing == 0 => {
+                    if !range::selected_completion(
+                        self.field,
+                        &before.snapshot,
+                        replacement,
+                        self.limit,
+                    )? {
+                        return Ok(None);
+                    }
+                    trace.stage = Stage::BatchCaret;
+                    self.current()?;
+                }
+                Ok(_) | Err(Reason::SelectedRange | Reason::NoRange) => return Ok(None),
+                Err(reason) => return Err(reason),
+            }
+            Ok(Some(()))
         })?;
-        trace.stage = Stage::BatchCaret;
-        self.current()?;
-        after.check_caret(self.field)?;
-        self.request.current()?;
         Ok(gate)
     }
 

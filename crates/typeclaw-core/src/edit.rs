@@ -90,6 +90,41 @@ impl Snapshot {
         })
     }
 
+    /// A full left window could be a clipped tail of a longer field.
+    pub fn at_unclipped_end(&self, radius: usize) -> bool {
+        self.caret == self.text.len() && self.text.encode_utf16().count() < radius
+    }
+
+    /// Only after a write. The provider must prove that the selection reaches
+    /// the field end and is stable. This never authorizes selecting or writing.
+    pub fn confirms_completion(
+        &self,
+        replacement: &str,
+        observed: &str,
+        selected_units: usize,
+    ) -> bool {
+        if self.caret != self.text.len() || selected_units == 0 {
+            return false;
+        }
+        let Some(word) = self.word(crate::MAX_CONFIG_TOKEN_LEN) else {
+            return false;
+        };
+        let Some(extra) = observed
+            .strip_prefix(word.prefix)
+            .and_then(|rest| rest.strip_prefix(replacement))
+        else {
+            return false;
+        };
+        !replacement.is_empty()
+            && replacement != word.text
+            && replacement.encode_utf16().count() == word.text.encode_utf16().count()
+            && extra.encode_utf16().count() == selected_units
+            && selected_units <= crate::MAX_CONFIG_TOKEN_LEN
+            && extra != word.text
+            && extra != replacement
+            && !extra.chars().any(char::is_control)
+    }
+
     /// When the editor also restored the caret, the bounded context must
     /// match on both sides without allowing any clipping adjustment.
     pub fn confirms_restored(&self, old: &Word, replacement: &str) -> bool {
@@ -124,6 +159,38 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_completion_must_be_new_and_follow_the_exact_edit() {
+        let before = Snapshot::new("before port".into(), "");
+        assert!(before.at_unclipped_end(12));
+        assert!(!before.at_unclipped_end(11));
+        assert!(before.confirms_completion("зщке", "before зщкеx", 1));
+        assert!(before.confirms_completion("зщке", "before зщке😀", 2));
+        for (observed, selected) in [
+            ("before зщке", 0),
+            ("before зщкеx", 0),
+            ("before зщкеx", 2),
+            ("before зщкеxy", 1),
+            ("before зщкx", 1),
+            ("before portx", 1),
+            ("other зщкеx", 1),
+            ("before зщкеport", 4),
+            ("before зщкезщке", 4),
+            ("before зщке\n", 1),
+        ] {
+            assert!(!before.confirms_completion("зщке", observed, selected));
+        }
+        for after in ["t", " after"] {
+            assert!(
+                !Snapshot::new("before por".into(), after).confirms_completion(
+                    "зщке",
+                    "before зщкеx",
+                    1
+                )
+            );
+        }
+    }
+
     #[test]
     fn restored_word_requires_exact_context_and_caret() -> Result<(), &'static str> {
         let before = Snapshot::new("before por".into(), "t after");

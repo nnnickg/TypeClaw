@@ -309,6 +309,54 @@ fn deleted_or_retyped_word_needs_an_explicit_manual_request() {
 }
 
 #[test]
+fn backspace_after_round_trip_uses_the_fresh_word() {
+    use PhysicalKey::*;
+    // An editor may consume Backspace to dismiss a completion without deleting a letter.
+    for (remaining, converted) in [("port", "зщке"), ("por", "зщк")] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 3, Some(pair));
+        press(&mut typing, &mut engine, &[P, O, R, T]);
+        for (backspace, before, after, id) in [
+            (true, "port", "зщке", 2),
+            (false, "зщке", "port", 1),
+            (true, remaining, converted, 2),
+        ] {
+            if backspace {
+                typing.observe(&mut engine, Action::Backspace);
+            }
+            typing.observe(&mut engine, Action::Manual);
+            let sample = Snapshot::new(before.into(), "");
+            typing.prepare_detailed(&engine, &sample, false).unwrap();
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.inverse_text, before);
+            assert_eq!(plan.text, after);
+            if !backspace {
+                assert!(sample.confirms_completion(&plan.text, "portal", 2));
+            }
+            assert_eq!(typing.check_source(&mut engine, id, 0), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn automatic_write_with_selected_suffix_keeps_target_for_next_letter() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert!(typing.queued_automatic());
+    let sample = Snapshot::new("ghsd".into(), "");
+    typing.prepare(&engine, &sample, false).unwrap();
+    let plan = typing.submit().unwrap();
+    assert!(sample.confirms_completion(&plan.text, "привіт", 2));
+    assert_eq!(typing.check_source(&mut engine, 2, 0), Ok(()));
+    typing.observe(&mut engine, letter(B));
+    assert_eq!(engine.current_layout(), Layout::Secondary);
+}
+
+#[test]
 fn stale_history_cannot_authorize_a_reverse_switch() {
     use PhysicalKey::*;
     for case in 0..7 {

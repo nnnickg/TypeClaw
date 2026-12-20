@@ -179,6 +179,26 @@ final class TextReplacerTests: XCTestCase {
         }
     }
 
+    func testOnlyAnExactWriteWithAStableNewSuffixConfirms() {
+        let suffix = CFRange(location: 5, length: 1)
+        let before = Array("abcde".utf16)
+        func observe(_ value: String, _ last: CFRange, _ total: Int = 6, changed: String? = nil) -> EditReadback {
+            var values = [value, changed ?? value]
+            var ranges = [suffix, last]
+            var counts = [6, total]
+            return EditorCaret.completionState(before: before, replacement: "ABCDE", radius: 129,
+                selection: { ranges.removeFirst() }, count: { counts.removeFirst() },
+                read: { _ in values.removeFirst() })
+        }
+        XCTAssertEqual(observe("ABCDEF", suffix), .confirmed)
+        XCTAssertEqual(observe("ABCDxF", suffix), .invalid)
+        XCTAssertEqual(observe("ABCDEF", suffix, changed: "ABCXEF"), .invalid)
+        XCTAssertEqual(observe("ABCDEF", suffix, 7), .invalid)
+        XCTAssertEqual(observe("ABCDEF", CFRange(location: 5, length: 0)), .invalid)
+        XCTAssertEqual(observe("ABCDEF", CFRange(location: 4, length: 1)), .invalid)
+        XCTAssertEqual(observe("ABCDEF", CFRange(location: 5, length: 2)), .invalid)
+    }
+
     func testReadyInsertionCommitsBeforeNextKeyCancelsPendingWork() {
         let editor = EventPoster()
         var queue: [DispatchWorkItem] = []

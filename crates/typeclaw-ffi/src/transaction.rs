@@ -89,6 +89,52 @@ pub unsafe extern "C" fn typeclaw_edit_status(flow: *const TcEditFlow) -> *const
         .as_ptr()
 }
 
+/// Verify a newly selected suffix only after a same-length edit at field end.
+/// # Safety
+/// Each pointer must address its specified number of readable UTF-16 units.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_edit_confirms_completion(
+    before: *const u16,
+    before_len: usize,
+    replacement: *const u16,
+    replacement_len: usize,
+    observed: *const u16,
+    observed_len: usize,
+    selected_units: usize,
+) -> u8 {
+    let limit = typeclaw_core::MAX_CONFIG_TOKEN_LEN;
+    if before.is_null()
+        || replacement.is_null()
+        || observed.is_null()
+        || before_len > limit + 1
+        || replacement_len > limit
+        || observed_len > 2 * limit + 1
+    {
+        return 0;
+    }
+    let (before, replacement, observed) = unsafe {
+        (
+            std::slice::from_raw_parts(before, before_len),
+            std::slice::from_raw_parts(replacement, replacement_len),
+            std::slice::from_raw_parts(observed, observed_len),
+        )
+    };
+    let (Ok(before), Ok(replacement), Ok(observed)) = (
+        String::from_utf16(before),
+        String::from_utf16(replacement),
+        String::from_utf16(observed),
+    ) else {
+        return 0;
+    };
+    u8::from(
+        typeclaw_core::edit::Snapshot::new(before, "").confirms_completion(
+            &replacement,
+            &observed,
+            selected_units,
+        ),
+    )
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn typeclaw_edit_classify(
     prior: u8,

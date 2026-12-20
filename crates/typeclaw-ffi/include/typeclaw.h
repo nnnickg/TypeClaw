@@ -732,6 +732,19 @@ int32_t typeclaw_edit_observe(TcEditFlow *flow, uint8_t state, uint8_t restore, 
  */
 const char *typeclaw_edit_status(const TcEditFlow *flow);
 
+/**
+ * Verify a newly selected suffix only after a same-length edit at field end.
+ * # Safety
+ * Each pointer must address its specified number of readable UTF-16 units.
+ */
+uint8_t typeclaw_edit_confirms_completion(const uint16_t *before,
+                                          size_t before_len,
+                                          const uint16_t *replacement,
+                                          size_t replacement_len,
+                                          const uint16_t *observed,
+                                          size_t observed_len,
+                                          size_t selected_units);
+
 uint8_t typeclaw_edit_classify(uint8_t prior,
                                uint8_t expected,
                                uint8_t old,

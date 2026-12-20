@@ -10,6 +10,7 @@ public struct EditorSample {
     public let units: [UInt16]
     public let caret: Int
     fileprivate let count: Int
+    fileprivate let radius: Int
 
     public func follows(_ previous: EditorSample) -> Bool {
         CFEqual(element, previous.element) && position == previous.position + 1
@@ -98,7 +99,7 @@ public struct EditorCaret {
         let text = end == start ? "" : string(element, start, end - start)
         guard let text, text.utf16.count == end - start else { return nil }
         return EditorSample(element: element, position: range.location, units: Array(text.utf16),
-                            caret: range.location - start, count: count)
+                            caret: range.location - start, count: count, radius: radius)
     }
 
     public init?(_ sample: EditorSample, expecting text: String, trailing: Int) {
@@ -189,7 +190,35 @@ public struct EditorCaret {
     }
 
     func insertionState(_ text: String) -> EditReadback {
-        readback(from: word, original, to: inserted, text)
+        let result = readback(from: word, original, to: inserted, text)
+        guard result == .invalid, !needsRestoration, position == sample.count,
+              position == sample.caret, position < sample.radius else { return result }
+        return Self.completionState(before: sample.units, replacement: text, radius: sample.radius,
+            selection: { Self.selection(element) },
+            count: {
+                var total: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString,
+                                                    &total) == .success else { return nil }
+                return total as? Int
+            },
+            read: { Self.string(element, 0, $0) })
+    }
+
+    // A suggestion can arrive in the same frame as the write. Observe it only.
+    static func completionState(before: [UInt16], replacement: String, radius: Int,
+                                selection: () -> CFRange?, count: () -> Int?,
+                                read: (Int) -> String?) -> EditReadback {
+        guard let range = selection(), range.location == before.count,
+              range.length > 0, range.length < radius,
+              let total = count(), total == before.count + range.length,
+              let value = read(total), value.utf16.count == total else { return .invalid }
+        let inserted = Array(replacement.utf16)
+        guard typeclaw_edit_confirms_completion(before, before.count, inserted, inserted.count,
+                                               Array(value.utf16), total, range.length) != 0,
+              let current = selection(), current.location == range.location,
+              current.length == range.length, count() == total,
+              read(total)?.utf16.elementsEqual(value.utf16) == true else { return .invalid }
+        return .confirmed
     }
 
     var needsRestoration: Bool { position != end }
