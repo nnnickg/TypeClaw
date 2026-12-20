@@ -44,6 +44,18 @@ final class AccessibilityActivationTests: XCTestCase {
         XCTAssertEqual(probe(.enhanced(manualEnabled: true), [missing, missing], framework: false), .next(.poll))
     }
 
+    func testLiveLookupFailureRequiresVerificationForTheRestOfTheActivation() {
+        let activation = Activation()
+        for status in [AXError.cannotComplete, AXError.noValue] {
+            XCTAssertFalse(activation.requiresVerifiedFocus)
+            activation.recordLookup(Reading.failure(.lookup(status.rawValue)))
+            activation.recordLookup(Reading.success(42))
+            activation.stopProbing()
+            XCTAssertTrue(activation.requiresVerifiedFocus)
+            activation.reset()
+        }
+    }
+
     func testLateFocusWithoutObserverRefreshesOnceOnMainThread() {
         let activation = Activation()
         let ready = expectation(description: "editor published silently")
@@ -59,6 +71,8 @@ final class AccessibilityActivationTests: XCTestCase {
             ready.fulfill()
         })
         wait(for: [ready], timeout: 2)
+        // No event-tap lookup saw noValue. The worker detected it independently.
+        XCTAssertTrue(activation.requiresVerifiedFocus)
     }
 
     func testMissingProviderStopsAfterBudget() {
@@ -88,7 +102,7 @@ final class AccessibilityActivationTests: XCTestCase {
             return .refresh
         }, refresh: { XCTFail("delivered stale focus") })
         wait(for: [started], timeout: 2)
-        activation.cancel()
+        activation.reset()
         release.signal()
         activation.run(delays: [0], probe: { _ in .refresh }, refresh: { current.fulfill() })
         wait(for: [current], timeout: 2)

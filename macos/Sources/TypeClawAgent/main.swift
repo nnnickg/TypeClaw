@@ -142,7 +142,6 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityObservedApplication: AXUIElement?
     private let accessibilityRefresh = AccessibilityRefresh()
     private let accessibilityActivation = AccessibilityActivation()
-    private var requiresVerifiedFocus = false
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
     private var pendingOptionManualSwitch = false
@@ -718,7 +717,7 @@ private final class TypeClawAgent: NSObject {
             return .failure(.frontmostChanged)
         }
         let result = EditorCaret.focusResult(
-            pid: pid, recovering: requiresVerifiedFocus,
+            pid: pid, recovering: accessibilityActivation.requiresVerifiedFocus,
             foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
             policyMatches: { [self] candidate in
                 guard let policyElement else { return false }
@@ -728,11 +727,7 @@ private final class TypeClawAgent: NSObject {
                 layoutTrace?.compareSystem(owner: owner, failure: failure)
             }
         )
-        // A tree that appears later can replace its focused element silently.
-        // Keep validating it through the write, even after a successful bind.
-        if case .failure(.lookup(AXError.noValue.rawValue)) = result {
-            requiresVerifiedFocus = true
-        }
+        accessibilityActivation.recordLookup(result)
         return result
     }
 
@@ -1108,7 +1103,7 @@ private final class TypeClawAgent: NSObject {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         observesFieldChanges = false
-        accessibilityActivation.cancel()
+        accessibilityActivation.stopProbing()
         accessibilityObserver = nil
         accessibilityObservedApplication = nil
     }
@@ -1146,7 +1141,7 @@ private final class TypeClawAgent: NSObject {
             // Enabling accessibility can replace the initially bound element
             // before focus notifications have been registered.
             if syncLayoutWithCurrentInputSource(verifyField: true), policyElement != nil {
-                accessibilityActivation.cancel()
+                accessibilityActivation.stopProbing()
             }
         }
     }
@@ -1425,7 +1420,7 @@ private final class TypeClawAgent: NSObject {
 
     private func resetCachedHostState() {
         layoutTrace?.reset()
-        requiresVerifiedFocus = false
+        accessibilityActivation.reset()
         previousKeyTime = 0
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown

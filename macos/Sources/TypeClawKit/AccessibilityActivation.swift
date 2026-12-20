@@ -6,9 +6,26 @@ import Foundation
 /// to publish focus is read-only and never blocks the event tap.
 public final class AccessibilityActivation {
     private let worker = AccessibilityRefresh()
+    public private(set) var requiresVerifiedFocus = false
+
     public init() {}
 
-    public func cancel() { worker.invalidate() }
+    public func recordLookup<Element>(_ result: Result<Element, LayoutTrace.FocusFailure>) {
+        // The event tap and activation probe can observe different stages of
+        // the same startup. Neither a timeout nor a late tree grants trust.
+        switch result {
+        case .failure(.lookup(AXError.noValue.rawValue)), .failure(.lookup(AXError.cannotComplete.rawValue)):
+            requiresVerifiedFocus = true
+        default: break
+        }
+    }
+
+    public func stopProbing() { worker.invalidate() }
+
+    public func reset() {
+        stopProbing()
+        requiresVerifiedFocus = false
+    }
 
     public func start(pid: pid_t, bundleURL: URL?, active: @escaping () -> Bool,
                       refresh: @escaping () -> Void) {
@@ -48,6 +65,7 @@ public final class AccessibilityActivation {
             case .stop: return
             case .refresh: refresh()
             case .next(let next):
+                if next == .poll { self?.requiresVerifiedFocus = true }
                 self?.run(delays: delays.dropFirst(), step: next, probe: probe, refresh: refresh)
             }
         }
