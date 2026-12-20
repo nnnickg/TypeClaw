@@ -15,6 +15,10 @@ private let logger = Logger(
     subsystem: "io.github.nnnickg.typeclaw.agent",
     category: "Agent"
 )
+private let layoutLogger = Logger(
+    subsystem: "io.github.nnnickg.typeclaw.agent",
+    category: "Layout"
+)
 private let performanceLogger = Logger(
     subsystem: "io.github.nnnickg.typeclaw.agent",
     category: "Performance"
@@ -124,6 +128,9 @@ private final class TypeClawAgent: NSObject {
     private let hostConfig: TypeClawHostConfig
     private let engine: TypeClawEngine
     private let sourceSwitcher: InputSourceSwitcher
+    private let layoutTrace: LayoutTrace? = ProcessInfo.processInfo.environment["TYPECLAW_STAGE_LOG"]?.isEmpty == false
+        ? LayoutTrace { message in layoutLogger.notice("\(message, privacy: .public)") }
+        : nil
     private let textReplacer = TypeClawTextReplacer()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -134,6 +141,7 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityObserver: AXObserver?
     private var accessibilityObservedApplication: AXUIElement?
     private let accessibilityRefresh = AccessibilityRefresh()
+    private let accessibilityActivation = AccessibilityActivation()
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
     private var pendingOptionManualSwitch = false
@@ -144,6 +152,7 @@ private final class TypeClawAgent: NSObject {
     /// engine with the real input source or the two diverge silently.
     private var engineSwitchAwaitingSelection = false
     private var currentReplacementFocus: ReplacementFocus?
+    private var policyElement: AXUIElement?
     private var inputSourceStateReady = false
     private var inputSourceObserverRegistered = false
     private var inputSourceSelectionGeneration: UInt64 = 0
@@ -365,10 +374,11 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled {
+            traceBlocked(.automatic, hostContext)
             engine.resetToken()
             return
         }
-        guard syncLayoutWithCurrentInputSource() else {
+        guard syncLayoutWithCurrentInputSource(path: .automatic) else {
             engine.resetToken()
             return
         }
@@ -419,6 +429,7 @@ private final class TypeClawAgent: NSObject {
             }
 
             if let physical = TypeClawMacKeyCode.physicalKeyIndex(for: keyCode) {
+                layoutTrace?.engineEntry(.automatic)
                 let action = try measured("ffi.observe", thresholdMs: slowCallThresholdMs) {
                     try engine.observe(physicalKey: physical, modifiers: modifiers)
                 }
@@ -462,8 +473,8 @@ private final class TypeClawAgent: NSObject {
             cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
         }
 
-        guard syncLayoutWithCurrentInputSource() else { return }
         let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
+        guard syncLayoutWithCurrentInputSource(path: isOptionKey ? .manual : .context) else { return }
         guard isOptionKey else {
             engine.forgetToggle()
             cancelPendingManualSwitch()
@@ -504,10 +515,12 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "flagsChanged")
         guard !hostContext.manualSwitchDisabled else {
+            traceBlocked(.manual, hostContext)
             return
         }
 
         do {
+            layoutTrace?.engineEntry(.manual)
             let action = try measured("ffi.forceSwitchLayout", thresholdMs: slowCallThresholdMs) {
                 try engine.forceSwitchLayout()
             }
@@ -678,7 +691,7 @@ private final class TypeClawAgent: NSObject {
             return false
         }
         guard !cachedHostContext().automaticProcessingDisabled,
-              let element = focusedEditor() else { return false }
+              case .success(let element) = focusedEditor() else { return false }
         return sourceSwitcher.unchanged(element) && sourceSwitcher.canSelect()
     }
 
@@ -688,28 +701,69 @@ private final class TypeClawAgent: NSObject {
         }
     }
 
-    private func focusedEditor() -> AXUIElement? {
-        guard let pid = currentReplacementFocus?.pid else { return nil }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+    private func traceBlocked(_ path: LayoutTrace.Path, _ context: HostContextSnapshot) {
+        let state: LayoutTrace.State = context.secureInput ? .secureInput
+            : (currentReplacementFocus == nil ? .refreshing : .policy)
+        layoutTrace?.record(path, state)
+    }
+
+    private func focusedEditor() -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+        let app = NSWorkspace.shared.frontmostApplication
+        layoutTrace?.beginLookup(frontmost: app?.processIdentifier, bundle: app?.bundleIdentifier,
+                                 queryPID: currentReplacementFocus?.pid)
+        guard let pid = currentReplacementFocus?.pid else { return .failure(.missingContext) }
+        guard app?.processIdentifier == pid else {
             DispatchQueue.main.async { [weak self] in self?.reconcileApplication() }
-            return nil
+            return .failure(.frontmostChanged)
         }
-        return EditorCaret.focused(pid: pid)
+        let result = EditorCaret.focusResult(
+            pid: pid, recovering: accessibilityActivation.requiresVerifiedFocus,
+            foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
+            policyMatches: { [self] candidate in
+                guard let policyElement else { return false }
+                return CFEqual(policyElement, candidate)
+            },
+            report: { [self] owner, failure in
+                layoutTrace?.compareSystem(owner: owner, failure: failure)
+            }
+        )
+        accessibilityActivation.recordLookup(result)
+        return result
     }
 
     @discardableResult
-    private func syncLayoutWithCurrentInputSource(verifyField: Bool = false) -> Bool {
+    private func syncLayoutWithCurrentInputSource(
+        verifyField: Bool = false, path: LayoutTrace.Path = .context
+    ) -> Bool {
         // AX focus notifications invalidate this binding. Live field and range
         // validation still gates every selection, write and source change.
-        if !verifyField, inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged { return true }
-        let element = focusedEditor()
-        if inputSourceStateReady, let element, sourceSwitcher.unchanged(element) { return true }
+        if !verifyField, inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged {
+            layoutTrace?.record(path, .cached)
+            return true
+        }
+        let focus = focusedEditor()
+        if inputSourceStateReady, case .success(let element) = focus, sourceSwitcher.unchanged(element) {
+            layoutTrace?.record(path, .focused(.unchanged))
+            return true
+        }
         engineSwitchAwaitingSelection = false
         resetPendingManualSwitch()
         cancelPendingInputSourceSelection(reason: "contextChanged")
         cancelPendingReplacement(reason: "contextChanged")
         engine.resetToken()
-        inputSourceStateReady = element.map(sourceSwitcher.bind) ?? false
+        switch focus {
+        case .failure(let failure):
+            inputSourceStateReady = false
+            layoutTrace?.record(path, .focusFailed(failure))
+            // A newly exposed field needs its own terminal and exclusion policy.
+            // Only fresh input may request another read. Never replay this event.
+            if failure == .policyPending, path != .context, !accessibilityRefresh.isPending {
+                requestAccessibilityRefresh(reason: "fieldPolicy", force: true, allowUnobserved: true)
+            }
+        case .success(let element):
+            inputSourceStateReady = sourceSwitcher.bind(element)
+            layoutTrace?.record(path, .focused(sourceSwitcher.bindingOutcome))
+        }
         return inputSourceStateReady
     }
 
@@ -799,6 +853,7 @@ private final class TypeClawAgent: NSObject {
         let engineFlags: UInt32
         let policy: TypeClawHostInputPolicy
         let facts: TypeClawHostSurfaceFacts
+        let element: AXUIElement?
         let pid: pid_t
         let secureInput: Bool
     }
@@ -835,7 +890,7 @@ private final class TypeClawAgent: NSObject {
         }
         if secureInput {
             engine.resetToken()
-            return .unknown
+            return HostContextSnapshot(secureInput: true, automaticProcessingDisabled: true, manualSwitchDisabled: true)
         }
 
         if let cachedHostContextSnapshot,
@@ -875,8 +930,8 @@ private final class TypeClawAgent: NSObject {
         return resolved
     }
 
-    private func requestAccessibilityRefresh(reason: String, force: Bool) {
-        guard let app = currentFrontmostApplication, accessibilityObserver != nil else { return }
+    private func requestAccessibilityRefresh(reason: String, force: Bool, allowUnobserved: Bool = false) {
+        guard let app = currentFrontmostApplication, accessibilityObserver != nil || allowUnobserved else { return }
         let hostConfig = hostConfig
         let delay = force ? 0 : accessibilityRefreshDebounceSeconds
         accessibilityRefresh.request(after: delay) { [weak self] () -> ResolvedHostContext? in
@@ -965,6 +1020,7 @@ private final class TypeClawAgent: NSObject {
             engineFlags: flags,
             policy: policy,
             facts: facts,
+            element: accessibility.element,
             pid: app?.processIdentifier ?? 0,
             secureInput: secureInput
         )
@@ -986,6 +1042,15 @@ private final class TypeClawAgent: NSObject {
             return
         }
 
+        // Publishing a focused element and supporting notifications are
+        // independent capabilities. Do not gate discovery on the observer.
+        accessibilityActivation.start(pid: app.processIdentifier, bundleURL: app.bundleURL,
+                                      active: { app.isActive }) { [weak self] in
+            guard let self, self.currentFrontmostApplication?.processIdentifier == app.processIdentifier,
+                  !IsSecureEventInputEnabled() else { return }
+            self.requestAccessibilityRefresh(reason: "editorReady", force: true, allowUnobserved: true)
+        }
+
         var observer: AXObserver?
         let observerStatus = AXObserverCreate(
             app.processIdentifier,
@@ -1003,16 +1068,6 @@ private final class TypeClawAgent: NSObject {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
-        // Electron can hide its web editor tree until an accessibility client
-        // requests it. Only opt in on hosts that advertise this capability.
-        let manual = "AXManualAccessibility" as CFString
-        var enabled: CFTypeRef?
-        var writable: DarwinBoolean = false
-        if AXUIElementCopyAttributeValue(appElement, manual, &enabled) == .success,
-           enabled as? Bool == false,
-           AXUIElementIsAttributeSettable(appElement, manual, &writable) == .success, writable.boolValue {
-            _ = AXUIElementSetAttributeValue(appElement, manual, kCFBooleanTrue)
-        }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         var registeredNotification = false
         for notification in [
@@ -1048,6 +1103,7 @@ private final class TypeClawAgent: NSObject {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
         observesFieldChanges = false
+        accessibilityActivation.stopProbing()
         accessibilityObserver = nil
         accessibilityObservedApplication = nil
     }
@@ -1079,11 +1135,14 @@ private final class TypeClawAgent: NSObject {
         }
 
         cachedHostContextSnapshot = resolved.snapshot
+        policyElement = resolved.element
         currentReplacementFocus = ReplacementFocus(resolved)
         if !resolved.snapshot.automaticProcessingDisabled {
             // Enabling accessibility can replace the initially bound element
             // before focus notifications have been registered.
-            syncLayoutWithCurrentInputSource(verifyField: true)
+            if syncLayoutWithCurrentInputSource(verifyField: true), policyElement != nil {
+                accessibilityActivation.stopProbing()
+            }
         }
     }
 
@@ -1211,6 +1270,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private struct AccessibilitySnapshot {
+        let element: AXUIElement?
         let focusedElementRole: String?
         let focusedElementSubrole: String?
         let focusedElementRoleDescription: String?
@@ -1220,6 +1280,7 @@ private final class TypeClawAgent: NSObject {
         let focusedWindowTitle: String?
 
         static let empty = AccessibilitySnapshot(
+            element: nil,
             focusedElementRole: nil,
             focusedElementSubrole: nil,
             focusedElementRoleDescription: nil,
@@ -1238,7 +1299,7 @@ private final class TypeClawAgent: NSObject {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
         let focusedElement = measured("AX.focusedElement", thresholdMs: slowCallThresholdMs) {
-            copyAXElement(appElement, attribute: kAXFocusedUIElementAttribute as CFString)
+            EditorCaret.policyFocus(app: appElement, pid: app.processIdentifier)
         }
         let focusedWindow = measured("AX.focusedWindow", thresholdMs: slowCallThresholdMs) {
             copyAXElement(appElement, attribute: kAXFocusedWindowAttribute as CFString)
@@ -1251,6 +1312,7 @@ private final class TypeClawAgent: NSObject {
         }
 
         return AccessibilitySnapshot(
+            element: focusedElement,
             focusedElementRole: focusedElement.flatMap { element in
                 measured("AX.elementRole", thresholdMs: slowCallThresholdMs) {
                     copyAXString(element, attribute: kAXRoleAttribute as CFString)
@@ -1357,10 +1419,13 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func resetCachedHostState() {
+        layoutTrace?.reset()
+        accessibilityActivation.reset()
         previousKeyTime = 0
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
+        policyElement = nil
         inputSourceStateReady = false
         cancelPendingReplacement(reason: "hostStateReset")
         cancelPendingInputSourceSelection(reason: "hostStateReset")
@@ -1368,9 +1433,11 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func invalidateHostContext(reason: String) {
+        layoutTrace?.reset()
         resetPendingManualSwitch()
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
+        policyElement = nil
         inputSourceStateReady = false
         cancelPendingReplacement(reason: reason)
         cancelPendingInputSourceSelection(reason: reason)
@@ -1493,14 +1560,22 @@ private final class InputSourceSwitcher {
         }
     }
 
-    var current: UInt64 {
-        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let name = KeyboardSource.id(source) else { return 0 }
-        return ids[name] ?? 0
+    private var currentName: String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+        return KeyboardSource.id(source)
+    }
+
+    var current: UInt64 { currentName.flatMap { ids[$0] } ?? 0 }
+
+    private var hadCurrentSource = false
+    var bindingOutcome: LayoutTrace.Binding {
+        .outcome(hasCurrent: hadCurrentSource, active: active, mapped: sources[active] != nil, target: target)
     }
 
     func bind(_ element: AXUIElement) -> Bool {
-        let id = current
+        let name = currentName
+        hadCurrentSource = name != nil
+        let id = name.flatMap { ids[$0] } ?? 0
         let previous = contexts.firstIndex { CFEqual($0.0, element) }
         let context: UInt64
         if let previous {

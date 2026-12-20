@@ -16,6 +16,45 @@ default. To log every measured path:
 TYPECLAW_PERF_LOG_ALL=1 "$HOME/Applications/TypeClaw.app/Contents/MacOS/TypeClaw"
 ```
 
+### Focus lookup on macOS
+
+Quit the other copy first. From the directory containing the diagnostic app,
+run the following command, then reproduce in a disposable empty editor.
+
+```sh
+TYPECLAW_STAGE_LOG=1 ./TypeClaw.app/Contents/MacOS/TypeClaw
+```
+
+In a second terminal, inspect the last two minutes of layout decisions.
+
+```sh
+/usr/bin/log show --last 2m --style compact --predicate 'subsystem == "io.github.nnnickg.typeclaw.agent" AND category == "Layout"'
+```
+
+This opt-in trace includes the foreground PID, bundle identifier, AX query PID
+and system candidate PID. Zero denotes an unavailable PID. Repeated identical
+results are suppressed. It excludes document text and key codes.
+
+Only `app_ax=no_value` can trigger a system lookup. `system_ax=verified`
+requires two consistent observations of the same focused editor, the
+foreground PID, a non-secure field and a matching field policy. Recovery
+requires a writable selection range. Only when the editor reports
+`AXEnabled` as unsupported can a writable `AXSelectedText` establish
+editability. An explicit disabled state or a failed read blocks recovery.
+`field_policy_pending` waits for fresh policy information and drops the
+current request. A second `lookup_failed` includes the system AX status.
+A verified lookup permits input-source binding. It does not prove a write
+or a source change. Verify the next character in the same field.
+
+TypeClaw checks for a writable `AXManualAccessibility` on activation, even
+when the app cannot send focus notifications. If both focus APIs still
+report `-25212`, only hosts advertising `ChromiumBaseVersion` qualify for
+`AXEnhancedUserInterface`. Both flags require readback. TypeClaw checks
+for delayed focus in the background for about four seconds and cancels
+pending checks when you switch apps. Fresh input can still discover a
+field later. A recovered field must pass two focus reads and the normal
+field policy and range checks. Input during initialization is never replayed.
+
 ## Config
 
 Dump the effective merged CLI/host config:
