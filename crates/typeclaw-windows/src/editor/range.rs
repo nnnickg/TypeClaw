@@ -400,13 +400,15 @@ impl Position {
         if read(expected, original.encode_utf16().count() as i32)? != original {
             return Err(Reason::StaleRequest);
         }
-        if same_range(expected, &actual) {
-            return Ok(Some(()));
+        use typeclaw_core::transaction::{Observation as State, classify};
+        let at_target = same_range(expected, &actual);
+        let prior = !at_target && self.at(&actual) && collapsed(&actual)?;
+        // Both ranges contain the original word, as verified above.
+        match classify(prior, at_target, true, true, || false) {
+            State::Confirmed => Ok(Some(())),
+            State::Pending => Ok(None),
+            State::Invalid => Err(Reason::StaleRequest),
         }
-        if self.at(&actual) && collapsed(&actual)? {
-            return Ok(None);
-        }
-        Err(Reason::StaleRequest)
     }
 
     pub fn word_range(&self, word: &Word, field: &Field) -> Result<IUIAutomationTextRange, Reason> {

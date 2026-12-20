@@ -232,6 +232,7 @@ pub struct Progress {
     pub class_marker: Option<&'static str>,
     pub plan_error: Option<PlanError>,
     pub replaced: bool,
+    pub edit_state: Option<typeclaw_core::transaction::Operation>,
     pub switch: Option<Switch>,
     pub ia2: Option<(bool, bool)>,
     pub bridge: Option<&'static str>,
@@ -381,6 +382,10 @@ impl Attempts {
         }
         if let Some((text, editable)) = progress.ia2 {
             details.push_str(&format!(" msaa_text={text} msaa_editable={editable}"));
+        }
+        if let Some(state) = progress.edit_state {
+            details.push_str(" transaction=");
+            details.push_str(&state.code().to_string_lossy());
         }
         if progress.replaced {
             details.push_str(" edit=verified");

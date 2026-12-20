@@ -1,0 +1,140 @@
+//! Synchronous driver for the same transaction that Swift drives asynchronously.
+//! A provider may need several observations to prove one edit. They all charge
+//! the same deadline, including nested focus and caret checks.
+use super::Reason;
+use std::time::{Duration, Instant};
+use typeclaw_core::transaction::{Observation, Operation, Transaction};
+
+pub(super) struct Flow(Transaction);
+
+impl Flow {
+    pub fn new(selection: bool) -> Self {
+        Self(Transaction::new(selection))
+    }
+
+    pub fn operation(&self) -> Operation {
+        self.0.operation()
+    }
+
+    pub fn dispatch(&mut self, op: Operation) -> Result<(), Reason> {
+        if self.0.dispatch(op) {
+            Ok(())
+        } else {
+            Err(Reason::StaleRequest)
+        }
+    }
+
+    // Require the specific next command. An incomplete write can never
+    // transition directly to layout selection.
+    pub fn confirmed(&mut self, next: Operation) -> Result<(), Reason> {
+        let _ = self
+            .0
+            .observe(Observation::Confirmed, next == Operation::Restore, 0);
+        if self.operation() == next {
+            Ok(())
+        } else {
+            Err(Reason::EditFailed(0))
+        }
+    }
+
+    pub fn poll<T>(
+        &mut self,
+        timeout: Reason,
+        mut read: impl FnMut(&mut Self) -> Result<Option<T>, Reason>,
+        mut sleep: impl FnMut(Duration),
+    ) -> Result<T, Reason> {
+        loop {
+            if !self.0.active() {
+                return Err(timeout);
+            }
+            let start = Instant::now();
+            let value = read(self)?;
+            if !self.0.active() {
+                return Err(timeout);
+            }
+            if let Some(value) = value {
+                return Ok(value);
+            }
+            let delay = self
+                .0
+                .observe(
+                    Observation::Pending,
+                    false,
+                    start.elapsed().as_millis() as u32,
+                )
+                .ok_or(timeout)?;
+            if delay != 0 {
+                sleep(Duration::from_millis(delay.into()));
+            }
+        }
+    }
+
+    pub fn end(&mut self, reason: Reason) {
+        if matches!(
+            reason,
+            Reason::StaleRequest
+                | Reason::FocusChanged
+                | Reason::WindowChanged
+                | Reason::ElementChanged
+        ) {
+            self.0.cancel();
+        } else {
+            let _ = self.0.observe(Observation::Invalid, false, 0);
+        }
+    }
+}
+
+#[test]
+fn shared_edit_contract() -> Result<(), Box<dyn std::error::Error>> {
+    use Operation::*;
+    let cases = include_str!("../../../../docs/edit-contract.tsv");
+    let mut tested = 0;
+    for row in cases.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<_> = row.split('\t').collect();
+        assert_eq!(fields.len(), 7);
+        let mut flow = Flow::new(true);
+        let mut counts = [0usize; 3];
+        let result = (|| -> Result<(), Reason> {
+            for (i, op) in [Select, Write, Restore].into_iter().enumerate() {
+                flow.dispatch(op)?;
+                if i > 0 {
+                    counts[i - 1] += 1;
+                }
+                let mut reads = fields[i + 1].bytes();
+                flow.poll(
+                    Reason::EditFailed(0),
+                    |_| match reads.next() {
+                        Some(b'c') => Ok(Some(())),
+                        Some(b'p') => Ok(None),
+                        _ => Err(Reason::StaleRequest),
+                    },
+                    |_| {},
+                )?;
+                let next = match op {
+                    Select => Write,
+                    Write if fields[3] != "-" => Restore,
+                    _ => Verified,
+                };
+                flow.confirmed(next)?;
+                if next == Verified {
+                    counts[2] += 1;
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(reason) = result {
+            flow.end(reason);
+        }
+        assert_eq!(
+            counts,
+            [fields[4].parse()?, fields[5].parse()?, fields[6].parse()?],
+            "{}",
+            fields[0]
+        );
+        assert_eq!(flow.operation() == Verified, counts[2] == 1);
+        tested += 1;
+    }
+    assert!(tested > 0);
+    Ok(())
+}

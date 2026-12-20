@@ -1,3 +1,4 @@
+use super::flow::Flow;
 use super::range::{Observation, Position, confirm_selection};
 use super::*;
 use crate::{
@@ -5,6 +6,7 @@ use crate::{
     stages::{FocusComparison, ValueMatch, ValueObservation},
 };
 use typeclaw_core::edit::Word;
+use typeclaw_core::transaction::Operation;
 
 /// A transaction stays bound to one focused element, not just the browser HWND.
 pub(super) struct Edit<'a> {
@@ -30,10 +32,14 @@ impl Edit<'_> {
         Ok(position)
     }
 
-    fn wait<T>(&self, mut read: impl FnMut() -> Result<Option<T>, Reason>) -> Result<T, Reason> {
-        crate::readback::wait(
+    fn wait<T>(
+        &self,
+        flow: &mut Flow,
+        mut read: impl FnMut() -> Result<Option<T>, Reason>,
+    ) -> Result<T, Reason> {
+        flow.poll(
             Reason::EditFailed(0),
-            || {
+            |_| {
                 self.current()?;
                 let value = read()?;
                 self.request.current()?;
@@ -73,22 +79,47 @@ impl Edit<'_> {
         let selection = fresh.word_range(word, self.field)?;
         self.current()?;
         fresh.check_caret(self.field)?;
+        let mut flow = Flow::new(!self.field.native && self.field.office.is_some());
+        let result = self
+            .perform(&fresh, &selection, word, plan, trace, &mut flow)
+            .and_then(|gate| {
+                flow.confirmed(Operation::Verified)?;
+                Ok(Some(gate))
+            });
+        if let Err(error) = &result {
+            flow.end(*error);
+        }
+        trace.edit_state = Some(flow.operation());
+        if result.is_ok()
+            && let Some(t) = crate::timing::METRICS.get()
+        {
+            t.replaced.elapsed(self.request.created);
+        }
+        result
+    }
+
+    fn perform(
+        &mut self,
+        fresh: &Position,
+        selection: &IUIAutomationTextRange,
+        word: &Word,
+        plan: &Replacement,
+        trace: &mut Progress,
+        flow: &mut Flow,
+    ) -> Result<Selection<'static>, Reason> {
         if !self.field.native && self.field.office.is_none() {
             // Decide before dispatch. A failed write must never fall through
             // to another adapter, even if the provider reports an RPC error.
-            if !range::plain_word(self.field, &selection, word.text)? {
-                return self
-                    .replace_range(&fresh, word, &plan.text, trace)
-                    .map(Some);
+            if !range::plain_word(self.field, selection, word.text)? {
+                return self.replace_range(fresh, word, &plan.text, trace, flow);
             }
-            return self
-                .replace_value(&fresh, &selection, word, &plan.text, trace)
-                .map(Some);
+            return self.replace_value(fresh, selection, word, &plan.text, trace, flow);
         }
         let gate = EDIT.begin()?;
         self.request.current()?;
         if let Some(pos) = fresh.native {
             trace.stage = Stage::NativeEdit;
+            flow.dispatch(Operation::Write)?;
             // EM_GETSEL is synchronous on the exact HWND. No UIA round trip
             // between selecting a native word and EM_REPLACESEL.
             replace(
@@ -114,19 +145,24 @@ impl Edit<'_> {
             trace.stage = Stage::OfficeSelect;
             let mut dispatched = false;
             let result = (|| {
+                flow.dispatch(Operation::Select)?;
                 unsafe {
                     selection
                         .Select()
                         .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
                 }
-                self.wait(|| fresh.selection_ready(self.field, &selection, word.text))?;
+                self.wait(flow, || {
+                    fresh.selection_ready(self.field, selection, word.text)
+                })?;
+                flow.confirmed(Operation::Write)?;
                 window.replace(
                     word.text,
                     &plan.text,
                     || {
                         self.current()?;
-                        confirm_selection(self.field, &selection, word.text)?;
+                        confirm_selection(self.field, selection, word.text)?;
                         self.request.current()?;
+                        flow.dispatch(Operation::Write)?;
                         gate.commit()?;
                         dispatched = true;
                         trace.stage = Stage::OfficeWrite;
@@ -137,44 +173,41 @@ impl Edit<'_> {
             })();
             if let Err(reason) = result {
                 if !dispatched {
-                    let _ = self.cancel_selection(&fresh, &selection, word.text);
+                    let _ = self.cancel_selection(fresh, selection, word.text);
                 }
                 return Err(reason);
             }
         }
         trace.stage = Stage::VerifyEdit;
-        let after = self.inserted(&selection, word, &plan.text)?;
+        let after = self.inserted(selection, word, &plan.text, flow)?;
         self.current()?;
         after.check_caret(self.field)?;
         self.request.current()?;
         if word.trailing != 0 {
             trace.stage = Stage::RestoreCaret;
+            flow.confirmed(Operation::Restore)?;
+            flow.dispatch(Operation::Restore)?;
             let target = after.restore(self.field, word.trailing)?;
-            self.wait(|| {
+            self.wait(flow, || {
                 let restored = Position::capture(self.field, self.limit)?;
                 if restored.same_ui_position(&after) {
                     return Ok(None);
                 }
-                let verified = restored
-                    .snapshot
-                    .word((self.limit - 1) as usize)
-                    .ok_or(Reason::NoRange)?;
-                if !restored.at(&target)
-                    || verified.text != plan.text
-                    || verified.trailing != word.trailing
-                {
+                if !restored.at(&target) || !restored.snapshot.confirms_restored(word, &plan.text) {
                     return Err(Reason::EditFailed(0));
                 }
                 Ok(Some(()))
             })?;
         }
-        if let Some(t) = crate::timing::METRICS.get() {
-            t.replaced.elapsed(self.request.created);
-        }
-        Ok(Some(gate))
+        Ok(gate)
     }
 
-    fn follow_value_focus(&mut self, root: HWND, trace: &mut Progress) -> Result<(), Reason> {
+    fn follow_value_focus(
+        &mut self,
+        root: HWND,
+        trace: &mut Progress,
+        flow: &mut Flow,
+    ) -> Result<(), Reason> {
         let next = crate::host::focus().ok_or(Reason::FocusUnavailable)?;
         if next == self.field.hwnd {
             return Ok(());
@@ -185,6 +218,7 @@ impl Edit<'_> {
         trace.transition = Some(facts);
         verify_transition(facts, EDIT.collision())?;
         wait_for_value_focus(
+            flow,
             || {
                 if !self.layouts.unchanged()
                     || EDIT.collision() != crate::selection::Collision::None
@@ -214,6 +248,7 @@ impl Edit<'_> {
         word: &Word,
         replacement: &str,
         trace: &mut Progress,
+        flow: &mut Flow,
     ) -> Result<Selection<'static>, Reason> {
         trace.stage = Stage::BatchPrepare;
         let current = self.capture()?;
@@ -230,11 +265,12 @@ impl Edit<'_> {
         self.current()?;
         current.check_caret(self.field)?;
         trace.stage = Stage::BatchDispatch;
+        flow.dispatch(Operation::Write)?;
         let gate = crate::batch::post(self.request, word.text, replacement, word.trailing)?;
         trace.stage = Stage::BatchReadback;
         // Only read after dispatch. UIA can expose a transient selection
         // or a partial sequence before the target drains its input queue.
-        let after = self.wait(|| match Position::capture(self.field, self.limit) {
+        let after = self.wait(flow, || match Position::capture(self.field, self.limit) {
             Ok(pos) if pos.snapshot.confirms_restored(word, replacement) => Ok(Some(pos)),
             Ok(_) | Err(Reason::SelectedRange | Reason::NoRange) => Ok(None),
             Err(reason) => Err(reason),
@@ -243,9 +279,6 @@ impl Edit<'_> {
         self.current()?;
         after.check_caret(self.field)?;
         self.request.current()?;
-        if let Some(t) = crate::timing::METRICS.get() {
-            t.replaced.elapsed(self.request.created);
-        }
         Ok(gate)
     }
 
@@ -255,6 +288,7 @@ impl Edit<'_> {
         word: &Word,
         replacement: &str,
         trace: &mut Progress,
+        flow: &mut Flow,
     ) -> Result<Selection<'static>, Reason> {
         let editor = match ia2::Editor::focused(self.field, trace) {
             Ok(editor) => editor,
@@ -270,7 +304,7 @@ impl Edit<'_> {
                             | Stage::RangeFocus
                     ) =>
             {
-                return self.replace_batch(before, word, replacement, trace);
+                return self.replace_batch(before, word, replacement, trace, flow);
             }
             Err(reason) => return Err(reason),
         };
@@ -292,14 +326,15 @@ impl Edit<'_> {
         self.request.current()?;
         gate.set_value(|| {
             trace.stage = Stage::RangeWrite;
+            flow.dispatch(Operation::Write)?;
             editor.replace(span, replacement)
         })?;
 
         trace.stage = Stage::RangeReadback;
-        self.follow_value_focus(root, trace)?;
+        self.follow_value_focus(root, trace, flow)?;
         trace.stage = Stage::RangeReadback;
-        wait_for_value_focus(|| self.current(), trace, std::thread::sleep)?;
-        let (state, caret) = self.wait(|| {
+        wait_for_value_focus(flow, || self.current(), trace, std::thread::sleep)?;
+        let (state, caret) = self.wait(flow, || {
             let state = Position::capture(self.field, self.limit)?;
             if state.matches(before) {
                 return Ok(None);
@@ -319,8 +354,10 @@ impl Edit<'_> {
             }
             state.check_caret(self.field)?;
             self.request.current()?;
+            flow.confirmed(Operation::Restore)?;
+            flow.dispatch(Operation::Restore)?;
             editor.restore(span)?;
-            self.wait(|| {
+            self.wait(flow, || {
                 let pos = Position::capture(self.field, self.limit)?;
                 if pos.matches(&state) {
                     return Ok(None);
@@ -336,9 +373,6 @@ impl Edit<'_> {
         self.current()?;
         verified.check_caret(self.field)?;
         self.request.current()?;
-        if let Some(t) = crate::timing::METRICS.get() {
-            t.replaced.elapsed(self.request.created);
-        }
         Ok(gate)
     }
 
@@ -352,6 +386,7 @@ impl Edit<'_> {
         word: &Word,
         replacement: &str,
         trace: &mut Progress,
+        flow: &mut Flow,
     ) -> Result<Selection<'static>, Reason> {
         trace.stage = Stage::ValuePattern;
         let pattern: IUIAutomationValuePattern =
@@ -375,6 +410,7 @@ impl Edit<'_> {
         self.request.current()?;
         let sent = gate.set_value(|| {
             trace.stage = Stage::ValueWrite;
+            flow.dispatch(Operation::Write)?;
             unsafe { pattern.SetValue(&text) }.map_err(|e| Reason::EditFailed(e.code().0 as u32))
         });
         let observe = |field: &Field, trace: &mut Progress| -> Result<ValueMatch, Reason> {
@@ -404,16 +440,16 @@ impl Edit<'_> {
             }
             return Err(error);
         }
-        crate::readback::wait(
+        flow.poll(
             Reason::EditFailed(0),
-            || {
+            |flow| {
                 trace.stage = Stage::ValueReadback;
                 // Allow at most one proven handoff, including on a delayed read.
                 if trace.transition.is_none() {
-                    self.follow_value_focus(root, trace)?;
+                    self.follow_value_focus(root, trace, flow)?;
                 }
                 trace.stage = Stage::ValueReadback;
-                wait_for_value_focus(|| self.current(), trace, std::thread::sleep)?;
+                wait_for_value_focus(flow, || self.current(), trace, std::thread::sleep)?;
                 let value = observe(self.field, trace)?;
                 self.request.current()?;
                 match value {
@@ -425,7 +461,7 @@ impl Edit<'_> {
             std::thread::sleep,
         )?;
         trace.stage = Stage::ValueDocument;
-        let state = self.wait(|| {
+        let state = self.wait(flow, || {
             let capture = Position::capture_value(self.field, text.len() as i32);
             if let Some(obs) = &mut trace.value {
                 obs.collapsed = match &capture {
@@ -447,6 +483,7 @@ impl Edit<'_> {
         let (state, actual) = state;
         let verified = if needs_restore(actual, word.trailing, text.len())? {
             trace.stage = Stage::RestoreCaret;
+            flow.confirmed(Operation::Restore)?;
             Position::restore_value(self.field, replacement, word.trailing, || {
                 self.current()?;
                 if read()? != text {
@@ -457,9 +494,10 @@ impl Edit<'_> {
                 if EDIT.collision() != crate::selection::Collision::None {
                     return Err(Reason::StaleRequest);
                 }
-                self.request.current().map(|_| ())
+                self.request.current()?;
+                flow.dispatch(Operation::Restore)
             })?;
-            self.wait(|| {
+            self.wait(flow, || {
                 // Select can complete between the two caret reads in capture_value.
                 // Wait on the exact reset point before taking a stable snapshot.
                 if state.still_at_point(self.field)? {
@@ -483,9 +521,6 @@ impl Edit<'_> {
         }
         verified.check_caret(self.field)?;
         self.request.current()?;
-        if let Some(t) = crate::timing::METRICS.get() {
-            t.replaced.elapsed(self.request.created);
-        }
         Ok(gate)
     }
 
@@ -529,9 +564,10 @@ impl Edit<'_> {
         selection: &IUIAutomationTextRange,
         word: &Word,
         expected: &str,
+        flow: &mut Flow,
     ) -> Result<Position, Reason> {
         let observe = || range::observe(self.field, self.limit, selection);
-        let state = self.wait(|| {
+        let state = self.wait(flow, || {
             let observed = observe()?;
             match &observed {
                 Observation::Selected(old) if old == word.text => Ok(None),
@@ -550,7 +586,7 @@ impl Edit<'_> {
         // Word may retain the new selection. Collapse it once, then only read.
         self.current()?;
         range::collapse_replaced(self.field, selection, expected)?;
-        self.wait(|| match observe()? {
+        self.wait(flow, || match observe()? {
             Observation::Selected(new) if new == expected => Ok(None),
             Observation::Caret(pos) if pos.snapshot.confirms(word, expected) => Ok(Some(pos)),
             _ => Err(Reason::EditFailed(0)),
@@ -577,13 +613,14 @@ fn verify_transition(
 
 // Never wait for a different element or HWND to change back.
 fn wait_for_value_focus(
+    flow: &mut Flow,
     mut current: impl FnMut() -> Result<(), Reason>,
     trace: &mut Progress,
     sleep: impl FnMut(std::time::Duration),
 ) -> Result<(), Reason> {
-    crate::readback::wait(
+    flow.poll(
         Reason::KeyboardFocusMissing,
-        || match current() {
+        |_| match current() {
             Ok(()) => Ok(Some(())),
             Err(Reason::KeyboardFocusMissing) => {
                 trace.waited_for_focus = true;
@@ -642,11 +679,17 @@ fn partial_delivery_is_distinct_from_an_unexpected_value() {
 
 #[test]
 fn post_write_wait_only_accepts_the_original_focused_element() {
+    let flow = || {
+        let mut f = Flow::new(false);
+        assert!(f.dispatch(Operation::Write).is_ok());
+        f
+    };
     let mut trace = Progress::default();
     let mut states = [Err(Reason::KeyboardFocusMissing), Ok(())].into_iter();
     let mut sleeps = 0;
     assert_eq!(
         wait_for_value_focus(
+            &mut flow(),
             || states.next().ok_or(Reason::NoRange)?,
             &mut trace,
             |_| sleeps += 1
@@ -668,13 +711,23 @@ fn post_write_wait_only_accepts_the_original_focused_element() {
     ] {
         let mut states = [Err(Reason::KeyboardFocusMissing), Err(reason), Ok(())].into_iter();
         assert_eq!(
-            wait_for_value_focus(|| states.next().ok_or(Reason::NoRange)?, &mut trace, |_| {}),
+            wait_for_value_focus(
+                &mut flow(),
+                || states.next().ok_or(Reason::NoRange)?,
+                &mut trace,
+                |_| {}
+            ),
             Err(reason)
         );
         assert_eq!(states.len(), 1);
     }
     assert_eq!(
-        wait_for_value_focus(|| Err(Reason::KeyboardFocusMissing), &mut trace, |_| {}),
+        wait_for_value_focus(
+            &mut flow(),
+            || Err(Reason::KeyboardFocusMissing),
+            &mut trace,
+            |_| {}
+        ),
         Err(Reason::KeyboardFocusMissing)
     );
 }

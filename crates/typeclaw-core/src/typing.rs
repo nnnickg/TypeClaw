@@ -87,6 +87,7 @@ pub struct Typing {
     edited: bool,
     trailing: usize,
     disallow_empty: bool,
+    context_changed: bool,
 }
 
 impl Typing {
@@ -97,6 +98,9 @@ impl Typing {
     pub fn bind(&mut self, engine: &mut Engine, context: u64, pair: Option<Pair>) -> u64 {
         let binding = pair.map(|p| (context, p));
         if self.binding != binding || binding.is_none() {
+            // A token reset can be recovered from a fresh snapshot in the same
+            // field. A new binding needs fresh input before recovering a word.
+            self.context_changed |= self.binding.is_some();
             self.binding = binding;
             self.reset(engine);
         }
@@ -213,6 +217,7 @@ impl Typing {
             self.edited = matches!(action, Action::Letter(_));
         }
         self.plan = Plan::None;
+        self.context_changed = false;
         self.disallow_empty = matches!(action, Action::Letter(_) | Action::Bypass);
         let output = match action {
             Action::Letter(stroke) => {
@@ -327,6 +332,7 @@ impl Typing {
         let recover = manual
             && plan.delete == 0
             && !self.disallow_empty
+            && !self.context_changed
             && word.trailing < word.text.encode_utf16().count();
         self.check_word(engine, word.text, word.trailing, manual, recover)?;
         Ok(word)

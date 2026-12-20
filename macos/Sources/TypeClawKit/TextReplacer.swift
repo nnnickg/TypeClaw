@@ -50,6 +50,7 @@ public final class TypeClawTextReplacer {
         subsystem: "io.github.nnnickg.typeclaw.agent",
         category: "Replacement"
     )
+    private let traceEnabled = ProcessInfo.processInfo.environment["TYPECLAW_STAGE_LOG"]?.isEmpty == false
     private let performanceLogger = Logger(
         subsystem: "io.github.nnnickg.typeclaw.agent",
         category: "Performance"
@@ -71,14 +72,9 @@ public final class TypeClawTextReplacer {
         self.scheduler = scheduler
     }
 
-    public func cancelPending(reason: String) {
-        guard pendingWorkItem != nil else {
-            return
-        }
-        generation &+= 1
-        pendingWorkItem?.cancel()
-        pendingWorkItem = nil
-        logger.debug("cancelled pending replacement reason=\(reason, privacy: .public)")
+    public func cancelPending(reason _: String) {
+        guard pendingWorkItem != nil else { return }
+        invalidate("stale_request")
     }
 
     public func replaceLastToken(
@@ -123,6 +119,7 @@ public final class TypeClawTextReplacer {
                 switch typeclaw_edit_take(flow.raw) {
                 case UInt8(TC_EDIT_SELECT):
                     guard range.requestSelection() else {
+                        guard generation == scheduledGeneration else { return }
                         abandon(reason: "selection_failed", didAbandon: didAbandon)
                         return
                     }
@@ -130,7 +127,8 @@ public final class TypeClawTextReplacer {
                 case UInt8(TC_EDIT_CHECK_SELECTION):
                     observed = range.selectionState()
                 case UInt8(TC_EDIT_WRITE):
-                    guard measured("replacement.postUnicode.\(reason)", { poster.postUnicode(text) }) else {
+                    guard measured("replacement.postUnicode", { poster.postUnicode(text) }) else {
+                        guard generation == scheduledGeneration else { return }
                         abandon(reason: "edit_failed", didAbandon: didAbandon)
                         return
                     }
@@ -139,6 +137,7 @@ public final class TypeClawTextReplacer {
                     observed = range.insertionState(text)
                 case UInt8(TC_EDIT_RESTORE):
                     guard range.restore(text) else {
+                        guard generation == scheduledGeneration else { return }
                         abandon(reason: "restore_failed", didAbandon: didAbandon)
                         return
                     }
@@ -147,7 +146,10 @@ public final class TypeClawTextReplacer {
                     observed = range.restoredState(text)
                 case UInt8(TC_EDIT_VERIFIED):
                     pendingWorkItem = nil
-                    logPerformance(name: "replacement.confirmed.\(reason)", started: started)
+                    if traceEnabled {
+                        logger.debug("transaction=edit_verified")
+                    }
+                    logPerformance(name: "replacement.confirmed", started: started)
                     didPost()
                     return
                 default:
@@ -174,8 +176,17 @@ public final class TypeClawTextReplacer {
     }
 
     private func abandon(reason: String, didAbandon: () -> Void) {
-        cancelPending(reason: reason)
+        invalidate(reason)
         didAbandon()
+    }
+
+    private func invalidate(_ reason: String) {
+        if traceEnabled {
+            logger.debug("transaction=\(reason, privacy: .public)")
+        }
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
+        generation &+= 1
     }
 
     private func measured<T>(_ name: String, _ body: () -> T) -> T {
@@ -185,6 +196,7 @@ public final class TypeClawTextReplacer {
     }
 
     private func logPerformance(name: String, started: TimeInterval) {
+        guard traceEnabled else { return }
         let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
         guard elapsedMs >= 0.25 else {
             return

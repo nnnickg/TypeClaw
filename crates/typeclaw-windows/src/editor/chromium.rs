@@ -425,6 +425,7 @@ fn layout_case(ui: &IUIAutomation, hwnd: HWND, automatic: bool) -> Result<(), St
                 );
                 letters.push_str(ch);
             }
+            let worker_started = std::time::Instant::now();
             corrected = session
                 .handle(&req, ui, &config, &mut layouts, &mut engine, |delay| {
                     std::thread::sleep(
@@ -434,6 +435,10 @@ fn layout_case(ui: &IUIAutomation, hwnd: HWND, automatic: bool) -> Result<(), St
                 })
                 .map_err(|e| format!("worker {:?} {e:?}", session.trace.stage))?;
             if corrected {
+                eprintln!(
+                    "layout fixture automatic={automatic} worker_us={}",
+                    worker_started.elapsed().as_micros()
+                );
                 if !automatic && req.action != Action::Manual {
                     return Err("automatic correction preempted the manual fixture".into());
                 }

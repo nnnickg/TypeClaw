@@ -83,9 +83,6 @@ impl Transaction {
     pub fn operation(&self) -> Operation {
         self.operation
     }
-    pub fn started(&self) -> Instant {
-        self.started
-    }
 
     pub fn cancel(&mut self) {
         self.operation = Operation::Cancelled;

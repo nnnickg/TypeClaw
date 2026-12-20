@@ -444,6 +444,32 @@ fn only_an_exact_unmodified_space_can_complete_a_queued_automatic_edit() {
 }
 
 #[test]
+fn manual_snapshot_recovery_does_not_cross_a_binding_change() {
+    for detached in [false, true] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair.clone()));
+        if detached {
+            typing.bind(&mut engine, 1, None);
+        }
+        typing.bind(&mut engine, 2, Some(pair));
+        typing.reset(&mut engine);
+        let sample = Snapshot::new("before port".into(), "");
+        typing.observe(&mut engine, Action::Arm);
+        typing.observe(&mut engine, Action::Manual);
+        assert_eq!(
+            typing.prepare_detailed(&engine, &sample, false),
+            Err(PlanError::NoToken)
+        );
+        typing.reset(&mut engine);
+        use PhysicalKey::*;
+        press(&mut typing, &mut engine, &[P, O, R, T]);
+        typing.observe(&mut engine, Action::Manual);
+        assert!(typing.prepare(&engine, &sample, false).is_ok());
+    }
+}
+
+#[test]
 fn manual_snapshot_recovers_a_lost_token_and_preserves_the_caret() {
     for (left, right, trailing) in [("before port", "", 0), ("before por", "t after", 1)] {
         let (mut engine, pair) = fixture().unwrap();
