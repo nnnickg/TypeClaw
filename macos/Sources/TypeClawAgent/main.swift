@@ -151,6 +151,7 @@ private final class TypeClawAgent: NSObject {
     /// engine with the real input source or the two diverge silently.
     private var engineSwitchAwaitingSelection = false
     private var currentReplacementFocus: ReplacementFocus?
+    private var policyElement: AXUIElement?
     private var inputSourceStateReady = false
     private var inputSourceObserverRegistered = false
     private var inputSourceSelectionGeneration: UInt64 = 0
@@ -706,12 +707,25 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func focusedEditor() -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+        let app = NSWorkspace.shared.frontmostApplication
+        layoutTrace?.beginLookup(frontmost: app?.processIdentifier, bundle: app?.bundleIdentifier,
+                                 queryPID: currentReplacementFocus?.pid)
         guard let pid = currentReplacementFocus?.pid else { return .failure(.missingContext) }
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        guard app?.processIdentifier == pid else {
             DispatchQueue.main.async { [weak self] in self?.reconcileApplication() }
             return .failure(.frontmostChanged)
         }
-        return EditorCaret.focusResult(pid: pid)
+        return EditorCaret.focusResult(
+            pid: pid,
+            foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
+            policyMatches: { [self] candidate in
+                guard let policyElement else { return false }
+                return CFEqual(policyElement, candidate)
+            },
+            report: { [self] owner, failure in
+                layoutTrace?.compareSystem(owner: owner, failure: failure)
+            }
+        )
     }
 
     @discardableResult
@@ -738,6 +752,11 @@ private final class TypeClawAgent: NSObject {
         case .failure(let failure):
             inputSourceStateReady = false
             layoutTrace?.record(path, .focusFailed(failure))
+            // A newly exposed field needs its own terminal and exclusion policy.
+            // Only fresh input may request another read. Never replay this event.
+            if failure == .policyPending, path != .context, !accessibilityRefresh.isPending {
+                requestAccessibilityRefresh(reason: "fieldPolicy", force: true, allowUnobserved: true)
+            }
         case .success(let element):
             inputSourceStateReady = sourceSwitcher.bind(element)
             layoutTrace?.record(path, .focused(sourceSwitcher.bindingOutcome))
@@ -831,6 +850,7 @@ private final class TypeClawAgent: NSObject {
         let engineFlags: UInt32
         let policy: TypeClawHostInputPolicy
         let facts: TypeClawHostSurfaceFacts
+        let element: AXUIElement?
         let pid: pid_t
         let secureInput: Bool
     }
@@ -907,8 +927,8 @@ private final class TypeClawAgent: NSObject {
         return resolved
     }
 
-    private func requestAccessibilityRefresh(reason: String, force: Bool) {
-        guard let app = currentFrontmostApplication, accessibilityObserver != nil else { return }
+    private func requestAccessibilityRefresh(reason: String, force: Bool, allowUnobserved: Bool = false) {
+        guard let app = currentFrontmostApplication, accessibilityObserver != nil || allowUnobserved else { return }
         let hostConfig = hostConfig
         let delay = force ? 0 : accessibilityRefreshDebounceSeconds
         accessibilityRefresh.request(after: delay) { [weak self] () -> ResolvedHostContext? in
@@ -997,6 +1017,7 @@ private final class TypeClawAgent: NSObject {
             engineFlags: flags,
             policy: policy,
             facts: facts,
+            element: accessibility.element,
             pid: app?.processIdentifier ?? 0,
             secureInput: secureInput
         )
@@ -1111,6 +1132,7 @@ private final class TypeClawAgent: NSObject {
         }
 
         cachedHostContextSnapshot = resolved.snapshot
+        policyElement = resolved.element
         currentReplacementFocus = ReplacementFocus(resolved)
         if !resolved.snapshot.automaticProcessingDisabled {
             // Enabling accessibility can replace the initially bound element
@@ -1243,6 +1265,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private struct AccessibilitySnapshot {
+        let element: AXUIElement?
         let focusedElementRole: String?
         let focusedElementSubrole: String?
         let focusedElementRoleDescription: String?
@@ -1252,6 +1275,7 @@ private final class TypeClawAgent: NSObject {
         let focusedWindowTitle: String?
 
         static let empty = AccessibilitySnapshot(
+            element: nil,
             focusedElementRole: nil,
             focusedElementSubrole: nil,
             focusedElementRoleDescription: nil,
@@ -1270,7 +1294,7 @@ private final class TypeClawAgent: NSObject {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
         let focusedElement = measured("AX.focusedElement", thresholdMs: slowCallThresholdMs) {
-            copyAXElement(appElement, attribute: kAXFocusedUIElementAttribute as CFString)
+            EditorCaret.policyFocus(app: appElement, pid: app.processIdentifier)
         }
         let focusedWindow = measured("AX.focusedWindow", thresholdMs: slowCallThresholdMs) {
             copyAXElement(appElement, attribute: kAXFocusedWindowAttribute as CFString)
@@ -1283,6 +1307,7 @@ private final class TypeClawAgent: NSObject {
         }
 
         return AccessibilitySnapshot(
+            element: focusedElement,
             focusedElementRole: focusedElement.flatMap { element in
                 measured("AX.elementRole", thresholdMs: slowCallThresholdMs) {
                     copyAXString(element, attribute: kAXRoleAttribute as CFString)
@@ -1394,6 +1419,7 @@ private final class TypeClawAgent: NSObject {
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
+        policyElement = nil
         inputSourceStateReady = false
         cancelPendingReplacement(reason: "hostStateReset")
         cancelPendingInputSourceSelection(reason: "hostStateReset")
@@ -1405,6 +1431,7 @@ private final class TypeClawAgent: NSObject {
         resetPendingManualSwitch()
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
+        policyElement = nil
         inputSourceStateReady = false
         cancelPendingReplacement(reason: reason)
         cancelPendingInputSourceSelection(reason: reason)

@@ -1,0 +1,82 @@
+import ApplicationServices
+import XCTest
+@testable import TypeClawKit
+
+final class FocusLookupTests: XCTestCase {
+    typealias Failure = LayoutTrace.FocusFailure
+    typealias Reading = Result<Int, Failure>
+    private let missing = Reading.failure(.lookup(AXError.noValue.rawValue))
+
+    private func resolve(
+        _ primary: Reading, system: [Reading] = [], owner: pid_t? = 42,
+        foreground: [Bool] = [true, true], invalid: Failure? = nil
+    ) -> Reading {
+        var reads = system.makeIterator()
+        var checks = foreground.makeIterator()
+        var comparisons = 0
+        let result = FocusLookup.resolve(
+            app: primary, pid: 42,
+            system: {
+                guard let read = reads.next() else {
+                    XCTFail("Unexpected system focus lookup")
+                    return .failure(.invalidElement)
+                }
+                return read
+            },
+            owner: { _ in owner }, same: { $0 == $1 },
+            foreground: { checks.next() ?? false },
+            validate: { _ in
+                XCTAssertEqual(owner, 42)
+                return invalid
+            },
+            report: { _, _ in comparisons += 1 }
+        )
+        XCTAssertNil(reads.next())
+        XCTAssertEqual(comparisons, primary == missing ? 1 : 0)
+        return result
+    }
+
+    func testOnlyAppNoValueCanConsultSystemFocus() {
+        XCTAssertEqual(resolve(.success(7)), .success(7))
+        for failure in [Failure.lookup(AXError.cannotComplete.rawValue), .untrusted, .invalidElement,
+                        .secureField, .secureInput, .subrole(AXError.noValue.rawValue)] {
+            XCTAssertEqual(resolve(.failure(failure)), .failure(failure))
+        }
+        XCTAssertEqual(resolve(missing, system: [missing]), missing)
+        XCTAssertEqual(resolve(missing, system: [.success(7), missing]), missing)
+    }
+
+    func testRequiresStableForegroundOwnerAndIdentity() {
+        let stable: [Reading] = [.success(7), .success(7)]
+        XCTAssertEqual(resolve(missing, system: stable), .success(7))
+        XCTAssertEqual(resolve(missing, foreground: [false]), .failure(.frontmostChanged))
+        XCTAssertEqual(resolve(missing, system: stable, foreground: [true, false]), .failure(.frontmostChanged))
+        XCTAssertEqual(resolve(missing, system: [.success(7), .success(8)]), .failure(.focusChanged))
+        XCTAssertEqual(resolve(missing, system: [.success(7)], owner: 77), .failure(.wrongOwner))
+        XCTAssertEqual(resolve(missing, system: [.success(7)], owner: nil), .failure(.wrongOwner))
+    }
+
+    func testUnsafeEditorsNeverAuthorizeRecovery() {
+        for failure in [Failure.notFocused, .disabledEditor, .notEditor, .secureField, .noEditableRange,
+                        .secureInput, .policyPending, .subrole(AXError.cannotComplete.rawValue)] {
+            XCTAssertEqual(resolve(missing, system: [.success(7)], invalid: failure), .failure(failure))
+        }
+    }
+
+    func testOptInComparisonLogStartsWithProcessIdentityAndReportsBothFailures() {
+        var lines: [String] = []
+        let trace = LayoutTrace { lines.append($0) }
+        for _ in 0..<3 {
+            trace.beginLookup(frontmost: 42, bundle: "org.example.Editor", queryPID: 42)
+            trace.compareSystem(owner: nil, failure: .lookup(AXError.noValue.rawValue))
+        }
+        trace.compareSystem(owner: 42, failure: nil)
+        trace.beginLookup(frontmost: 43, bundle: nil, queryPID: 42)
+        XCTAssertEqual(lines, [
+            "frontmost_pid=42 frontmost_bundle=org.example.Editor query_pid=42",
+            "app_ax=no_value app_status=-25212 system_pid=0 system_ax=lookup_failed ax_status=-25212",
+            "app_ax=no_value app_status=-25212 system_pid=42 system_ax=verified",
+            "frontmost_pid=43 frontmost_bundle=unknown query_pid=42",
+        ])
+    }
+}

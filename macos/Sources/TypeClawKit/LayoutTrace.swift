@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 /// Main-thread, opt-in diagnostics. Emit state transitions, never an event stream.
@@ -8,6 +9,7 @@ public final class LayoutTrace {
     public enum FocusFailure: Error, Equatable {
         case missingContext, frontmostChanged, invalidPID, untrusted, secureInput
         case lookup(Int32), invalidElement, subrole(Int32), secureField
+        case wrongOwner, focusChanged, notEditor, disabledEditor, notFocused, noEditableRange, policyPending
 
         fileprivate var code: String {
             switch self {
@@ -20,6 +22,13 @@ public final class LayoutTrace {
             case .invalidElement: return "invalid_element"
             case .subrole(let status): return "subrole_failed ax_status=\(status)"
             case .secureField: return "secure_field"
+            case .wrongOwner: return "owner_mismatch"
+            case .focusChanged: return "focus_changed"
+            case .notEditor: return "not_text_editor"
+            case .disabledEditor: return "disabled_editor"
+            case .notFocused: return "not_focused"
+            case .noEditableRange: return "no_editable_range"
+            case .policyPending: return "field_policy_pending"
             }
         }
     }
@@ -54,6 +63,23 @@ public final class LayoutTrace {
         }
     }
 
+    private var query: (pid_t?, String?, pid_t?)?
+    private var comparison: (pid_t?, FocusFailure?)?
+
+    public func beginLookup(frontmost: pid_t?, bundle: String?, queryPID: pid_t?) {
+        if let query, query == (frontmost, bundle, queryPID) { return }
+        query = (frontmost, bundle, queryPID)
+        comparison = nil
+        emit("frontmost_pid=\(frontmost ?? 0) frontmost_bundle=\(bundle ?? "unknown") query_pid=\(queryPID ?? 0)")
+    }
+
+    public func compareSystem(owner: pid_t?, failure: FocusFailure?) {
+        if let comparison, comparison == (owner, failure) { return }
+        comparison = (owner, failure)
+        let code = failure?.code ?? "verified"
+        emit("app_ax=no_value app_status=\(AXError.noValue.rawValue) system_pid=\(owner ?? 0) system_ax=\(code)")
+    }
+
     private var last: [Path: State] = [:]
     private var entered: Set<Path> = []
     private let emit: (String) -> Void
@@ -63,6 +89,8 @@ public final class LayoutTrace {
     }
 
     public func reset() {
+        query = nil
+        comparison = nil
         last.removeAll(keepingCapacity: true)
         entered.removeAll(keepingCapacity: true)
     }

@@ -16,6 +16,33 @@ default. To log every measured path:
 TYPECLAW_PERF_LOG_ALL=1 "$HOME/Applications/TypeClaw.app/Contents/MacOS/TypeClaw"
 ```
 
+### Focus lookup on macOS
+
+Quit the other copy first. From the directory containing the diagnostic app,
+run the following command, then reproduce in a disposable empty editor.
+
+```sh
+TYPECLAW_STAGE_LOG=1 ./TypeClaw.app/Contents/MacOS/TypeClaw
+```
+
+In a second terminal, inspect the last two minutes of layout decisions.
+
+```sh
+/usr/bin/log show --last 2m --style compact --predicate 'subsystem == "io.github.nnnickg.typeclaw.agent" AND category == "Layout"'
+```
+
+This opt-in trace includes the foreground PID, bundle identifier, AX query PID
+and system candidate PID. Zero denotes an unavailable PID. Repeated identical
+results are suppressed. It excludes document text and key codes.
+
+Only `app_ax=no_value` can trigger a system lookup. `system_ax=verified`
+requires two consistent observations of the same focused, enabled editor,
+the foreground PID, a non-secure field and a matching field policy.
+`field_policy_pending` waits for fresh policy information and drops the
+current request. A second `lookup_failed` includes the system AX status.
+A verified lookup permits input-source binding. It does not prove a write
+or a source change. Verify the next character in the same field.
+
 ## Config
 
 Dump the effective merged CLI/host config:

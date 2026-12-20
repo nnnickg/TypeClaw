@@ -34,19 +34,49 @@ public struct EditorCaret {
         guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.02)
-        var value: CFTypeRef?
-        let lookup = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
-        guard lookup == .success else { return .failure(.lookup(lookup.rawValue)) }
-        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return .failure(.invalidElement) }
-        let element = value as! AXUIElement
-        AXUIElementSetMessagingTimeout(element, 0.02)
-        var subrole: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        guard status == .success || status == .noValue || status == .attributeUnsupported else {
-            return .failure(.subrole(status.rawValue))
+        let primary = FocusLookup.read(app)
+        if case .success(let element) = primary, let error = FocusLookup.securityFailure(element) {
+            return .failure(error)
         }
-        guard subrole as? String != kAXSecureTextFieldSubrole else { return .failure(.secureField) }
-        return .success(element)
+        return primary
+    }
+
+    /// Keep the app-scoped lookup for ordinary fields. The explicit foreground
+    /// and policy checks are supplied by the host for the cross-process query.
+    public static func focusResult(
+        pid: pid_t, foreground: () -> Bool, policyMatches: (AXUIElement) -> Bool,
+        report: (pid_t?, LayoutTrace.FocusFailure?) -> Void
+    ) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+        let primary = focusResult(pid: pid)
+        return FocusLookup.resolve(
+            app: primary, pid: pid,
+            system: {
+                guard AXIsProcessTrusted() else { return .failure(.untrusted) }
+                guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
+                return FocusLookup.read(AXUIElementCreateSystemWide())
+            },
+            owner: FocusLookup.owner, same: { CFEqual($0, $1) },
+            foreground: foreground,
+            validate: { element in
+                if let failure = FocusLookup.validateEditor(element) { return failure }
+                guard policyMatches(element) else { return .policyPending }
+                return nil
+            }, report: report
+        )
+    }
+
+    /// Background policy discovery only. The live edit path must independently
+    /// validate ownership, foreground identity, focus, security and selection.
+    public static func policyFocus(app: AXUIElement, pid: pid_t) -> AXUIElement? {
+        let primary = FocusLookup.read(app)
+        guard case .failure(.lookup(let status)) = primary, status == AXError.noValue.rawValue else {
+            return try? primary.get()
+        }
+        guard pid > 0, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
+              case .success(let candidate) = FocusLookup.read(AXUIElementCreateSystemWide()),
+              FocusLookup.owner(candidate) == pid, FocusLookup.validateEditor(candidate) == nil
+        else { return nil }
+        return candidate
     }
 
     private static func selection(_ element: AXUIElement) -> CFRange? {
