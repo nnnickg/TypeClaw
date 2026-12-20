@@ -25,19 +25,28 @@ public struct EditorCaret {
     private let position: Int
 
     public static func focused(pid: pid_t) -> AXUIElement? {
-        guard pid > 0, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        try? focusResult(pid: pid).get()
+    }
+
+    public static func focusResult(pid: pid_t) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+        guard pid > 0 else { return .failure(.invalidPID) }
+        guard AXIsProcessTrusted() else { return .failure(.untrusted) }
+        guard !IsSecureEventInputEnabled() else { return .failure(.secureInput) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.02)
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let lookup = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value)
+        guard lookup == .success else { return .failure(.lookup(lookup.rawValue)) }
+        guard let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return .failure(.invalidElement) }
         let element = value as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.02)
         var subrole: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        guard status == .success || status == .noValue || status == .attributeUnsupported,
-              subrole as? String != kAXSecureTextFieldSubrole else { return nil }
-        return element
+        guard status == .success || status == .noValue || status == .attributeUnsupported else {
+            return .failure(.subrole(status.rawValue))
+        }
+        guard subrole as? String != kAXSecureTextFieldSubrole else { return .failure(.secureField) }
+        return .success(element)
     }
 
     private static func selection(_ element: AXUIElement) -> CFRange? {

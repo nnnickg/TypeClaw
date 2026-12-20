@@ -15,6 +15,10 @@ private let logger = Logger(
     subsystem: "io.github.nnnickg.typeclaw.agent",
     category: "Agent"
 )
+private let layoutLogger = Logger(
+    subsystem: "io.github.nnnickg.typeclaw.agent",
+    category: "Layout"
+)
 private let performanceLogger = Logger(
     subsystem: "io.github.nnnickg.typeclaw.agent",
     category: "Performance"
@@ -124,6 +128,9 @@ private final class TypeClawAgent: NSObject {
     private let hostConfig: TypeClawHostConfig
     private let engine: TypeClawEngine
     private let sourceSwitcher: InputSourceSwitcher
+    private let layoutTrace: LayoutTrace? = ProcessInfo.processInfo.environment["TYPECLAW_STAGE_LOG"]?.isEmpty == false
+        ? LayoutTrace { message in layoutLogger.notice("\(message, privacy: .public)") }
+        : nil
     private let textReplacer = TypeClawTextReplacer()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -365,10 +372,11 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled {
+            traceBlocked(.automatic, hostContext)
             engine.resetToken()
             return
         }
-        guard syncLayoutWithCurrentInputSource() else {
+        guard syncLayoutWithCurrentInputSource(path: .automatic) else {
             engine.resetToken()
             return
         }
@@ -419,6 +427,7 @@ private final class TypeClawAgent: NSObject {
             }
 
             if let physical = TypeClawMacKeyCode.physicalKeyIndex(for: keyCode) {
+                layoutTrace?.engineEntry(.automatic)
                 let action = try measured("ffi.observe", thresholdMs: slowCallThresholdMs) {
                     try engine.observe(physicalKey: physical, modifiers: modifiers)
                 }
@@ -462,8 +471,8 @@ private final class TypeClawAgent: NSObject {
             cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
         }
 
-        guard syncLayoutWithCurrentInputSource() else { return }
         let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
+        guard syncLayoutWithCurrentInputSource(path: isOptionKey ? .manual : .context) else { return }
         guard isOptionKey else {
             engine.forgetToggle()
             cancelPendingManualSwitch()
@@ -504,10 +513,12 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "flagsChanged")
         guard !hostContext.manualSwitchDisabled else {
+            traceBlocked(.manual, hostContext)
             return
         }
 
         do {
+            layoutTrace?.engineEntry(.manual)
             let action = try measured("ffi.forceSwitchLayout", thresholdMs: slowCallThresholdMs) {
                 try engine.forceSwitchLayout()
             }
@@ -678,7 +689,7 @@ private final class TypeClawAgent: NSObject {
             return false
         }
         guard !cachedHostContext().automaticProcessingDisabled,
-              let element = focusedEditor() else { return false }
+              case .success(let element) = focusedEditor() else { return false }
         return sourceSwitcher.unchanged(element) && sourceSwitcher.canSelect()
     }
 
@@ -688,28 +699,49 @@ private final class TypeClawAgent: NSObject {
         }
     }
 
-    private func focusedEditor() -> AXUIElement? {
-        guard let pid = currentReplacementFocus?.pid else { return nil }
+    private func traceBlocked(_ path: LayoutTrace.Path, _ context: HostContextSnapshot) {
+        let state: LayoutTrace.State = context.secureInput ? .secureInput
+            : (currentReplacementFocus == nil ? .refreshing : .policy)
+        layoutTrace?.record(path, state)
+    }
+
+    private func focusedEditor() -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+        guard let pid = currentReplacementFocus?.pid else { return .failure(.missingContext) }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
             DispatchQueue.main.async { [weak self] in self?.reconcileApplication() }
-            return nil
+            return .failure(.frontmostChanged)
         }
-        return EditorCaret.focused(pid: pid)
+        return EditorCaret.focusResult(pid: pid)
     }
 
     @discardableResult
-    private func syncLayoutWithCurrentInputSource(verifyField: Bool = false) -> Bool {
+    private func syncLayoutWithCurrentInputSource(
+        verifyField: Bool = false, path: LayoutTrace.Path = .context
+    ) -> Bool {
         // AX focus notifications invalidate this binding. Live field and range
         // validation still gates every selection, write and source change.
-        if !verifyField, inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged { return true }
-        let element = focusedEditor()
-        if inputSourceStateReady, let element, sourceSwitcher.unchanged(element) { return true }
+        if !verifyField, inputSourceStateReady, observesFieldChanges, sourceSwitcher.sourceUnchanged {
+            layoutTrace?.record(path, .cached)
+            return true
+        }
+        let focus = focusedEditor()
+        if inputSourceStateReady, case .success(let element) = focus, sourceSwitcher.unchanged(element) {
+            layoutTrace?.record(path, .focused(.unchanged))
+            return true
+        }
         engineSwitchAwaitingSelection = false
         resetPendingManualSwitch()
         cancelPendingInputSourceSelection(reason: "contextChanged")
         cancelPendingReplacement(reason: "contextChanged")
         engine.resetToken()
-        inputSourceStateReady = element.map(sourceSwitcher.bind) ?? false
+        switch focus {
+        case .failure(let failure):
+            inputSourceStateReady = false
+            layoutTrace?.record(path, .focusFailed(failure))
+        case .success(let element):
+            inputSourceStateReady = sourceSwitcher.bind(element)
+            layoutTrace?.record(path, .focused(sourceSwitcher.bindingOutcome))
+        }
         return inputSourceStateReady
     }
 
@@ -835,7 +867,7 @@ private final class TypeClawAgent: NSObject {
         }
         if secureInput {
             engine.resetToken()
-            return .unknown
+            return HostContextSnapshot(secureInput: true, automaticProcessingDisabled: true, manualSwitchDisabled: true)
         }
 
         if let cachedHostContextSnapshot,
@@ -1357,6 +1389,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func resetCachedHostState() {
+        layoutTrace?.reset()
         previousKeyTime = 0
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown
@@ -1368,6 +1401,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func invalidateHostContext(reason: String) {
+        layoutTrace?.reset()
         resetPendingManualSwitch()
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
@@ -1493,14 +1527,22 @@ private final class InputSourceSwitcher {
         }
     }
 
-    var current: UInt64 {
-        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-              let name = KeyboardSource.id(source) else { return 0 }
-        return ids[name] ?? 0
+    private var currentName: String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+        return KeyboardSource.id(source)
+    }
+
+    var current: UInt64 { currentName.flatMap { ids[$0] } ?? 0 }
+
+    private var hadCurrentSource = false
+    var bindingOutcome: LayoutTrace.Binding {
+        .outcome(hasCurrent: hadCurrentSource, active: active, mapped: sources[active] != nil, target: target)
     }
 
     func bind(_ element: AXUIElement) -> Bool {
-        let id = current
+        let name = currentName
+        hadCurrentSource = name != nil
+        let id = name.flatMap { ids[$0] } ?? 0
         let previous = contexts.firstIndex { CFEqual($0.0, element) }
         let context: UInt64
         if let previous {
