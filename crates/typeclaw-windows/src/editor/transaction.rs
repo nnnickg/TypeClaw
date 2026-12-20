@@ -3,8 +3,8 @@ use super::*;
 use crate::{
     selection::{EDIT, Selection},
     stages::{ValueMatch, ValueObservation},
-    word::Word,
 };
+use typeclaw_core::edit::Word;
 
 /// A transaction stays bound to one focused element, not just the browser HWND.
 pub(super) struct Edit<'a> {
@@ -46,7 +46,7 @@ impl Edit<'_> {
         &self,
         before: &Position,
         word: &Word,
-        plan: &Correction,
+        plan: &Replacement,
         trace: &mut Progress,
     ) -> Result<Option<Selection<'static>>, Reason> {
         let fresh = self.capture()?;

@@ -81,6 +81,52 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertNil(engine.convertEditedWord("зщк"))
     }
 
+    func testRepeatedManualSwitchesKeepCaretAndSource() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("US"))
+        engine.addSource(id: 7, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        for trailing in [0, 1] {
+            XCTAssertEqual(engine.bindSource(context: 10, active: 7), 2)
+            engine.resetToken()
+            for key: UInt8 in [15, 14, 17, 19] { _ = try engine.observe(physicalKey: key) }
+            if trailing == 1 { try engine.observeArrow(left: true) }
+            for (before, after, target): (String, String, UInt64) in [
+                ("port", "зщке", 2), ("зщке", "port", 7), ("port", "зщке", 2)
+            ] {
+                _ = try engine.forceSwitchLayout()
+                XCTAssertEqual(engine.needsWord, trailing != 0)
+                XCTAssertTrue(engine.verifyManualWord(before, trailing: trailing))
+                XCTAssertEqual(engine.takePendingReplacement()?.text, after)
+                XCTAssertNil(engine.takePendingReplacement())
+                XCTAssertTrue(engine.confirmSource(target))
+                XCTAssertEqual(engine.bindSource(context: 10, active: target), target == 7 ? 2 : 7)
+            }
+        }
+    }
+
+    func testVerifiedEditAndFocusInvalidation() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        for forward in [true, false] {
+            XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+            if forward { try engine.observeForwardDelete() } else { _ = try engine.observeBackspace() }
+            _ = try engine.observe(physicalKey: 17)
+            _ = try engine.forceSwitchLayout()
+            XCTAssertTrue(engine.needsWord)
+            XCTAssertFalse(engine.verifyManualWord("a2b", trailing: 1))
+            XCTAssertTrue(engine.verifyManualWord("port", trailing: 1))
+            XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
+            XCTAssertTrue(engine.confirmSource(2))
+            _ = engine.bindSource(context: 2, active: 2)
+            _ = try engine.forceSwitchLayout()
+            XCTAssertFalse(engine.verifyManualWord("зщке", trailing: 1))
+        }
+    }
+
     func testBundledPackOnNativeMaps() throws {
         let engine = try TypeClawEngine()
         let secondary = try native("Ukrainian")

@@ -4,7 +4,6 @@ use crate::{
     editor,
     layouts::{self, Layouts},
     timing::{self, METRICS},
-    word::Action,
 };
 use std::cell::RefCell;
 use std::sync::{
@@ -14,6 +13,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use typeclaw_core::typing::Action;
 use typeclaw_core::{Engine, data::LanguageBundle, sources::Stroke};
 use typeclaw_host_config::{HostEnvironment, ResolvedHostConfig};
 use windows::{

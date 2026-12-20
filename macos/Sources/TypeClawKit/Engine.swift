@@ -109,6 +109,31 @@ public final class TypeClawEngine {
         return result
     }
 
+    public var needsWord: Bool { typeclaw_engine_needs_word(raw) != 0 }
+    public var hasReplacement: Bool { typeclaw_engine_pending_replacement_delete_count(raw) != 0 }
+
+    public func verifyManualWord(_ text: String, trailing: Int) -> Bool {
+        guard trailing >= 0, !text.utf8.contains(0) else { return false }
+        return text.withCString { typeclaw_engine_verify_manual_word(raw, $0, trailing) != 0 }
+    }
+
+    public func confirmSource(_ source: UInt64) -> Bool {
+        typeclaw_engine_confirm_source(raw, source) != 0
+    }
+
+    public func forgetToggle() {
+        typeclaw_engine_forget_toggle(raw)
+    }
+
+    public func observeForwardDelete() throws {
+        _ = try observe(event: TcEvent(tag: UInt8(TC_EVENT_DELETE), physical: 0, modifiers: 0, codepoint: 0))
+    }
+
+    public func observeArrow(left: Bool) throws {
+        let tag = UInt8(left ? TC_EVENT_LEFT : TC_EVENT_RIGHT)
+        _ = try observe(event: TcEvent(tag: tag, physical: 0, modifiers: 0, codepoint: 0))
+    }
+
     public func takePendingReplacement() -> TypeClawReplacement? {
         let deleteCount = Int(typeclaw_engine_pending_replacement_delete_count(raw))
         let length = Int(typeclaw_engine_pending_replacement_utf8_len(raw))

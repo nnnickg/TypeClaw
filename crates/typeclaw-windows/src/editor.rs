@@ -4,18 +4,19 @@ mod range;
 mod transaction;
 
 use crate::{
-    correction::Correction,
     diagnostics::Reason,
     host::Request,
     layouts::Layouts,
     stages::{Progress, Route, Stage},
-    word::{Action, Token},
 };
 use field::Field;
 #[cfg(test)]
 use field::executable;
 use std::path::Path;
-use typeclaw_core::Engine;
+use typeclaw_core::{
+    Engine, HostContext, ObservationAction,
+    typing::{Action, Replacement, Typing},
+};
 use typeclaw_host_config::{HostSurfaceFactsView, ResolvedHostConfig};
 use windows::{
     Win32::{
@@ -121,7 +122,7 @@ fn replace(
     hwnd: HWND,
     caret: u32,
     trailing: u32,
-    plan: &Correction,
+    plan: &Replacement,
     mut current: impl FnMut(bool) -> Result<(), Reason>,
     can_restore: impl FnOnce() -> bool,
 ) -> Result<(), Reason> {
@@ -172,7 +173,8 @@ fn replace(
 pub struct Session {
     pub trace: Progress,
     fields: field::Contexts,
-    token: Token,
+    typing: Typing,
+    boundary: u64,
     last_key: Option<(u64, usize, std::time::Instant)>,
     armed: Option<(u64, u64, range::Position)>,
 }
@@ -189,7 +191,7 @@ impl Session {
         {
             return;
         }
-        self.token = Token::default();
+        self.typing = Typing::default();
         self.last_key = None;
     }
 
@@ -215,13 +217,16 @@ impl Session {
         }
         trace.stage = Stage::Context;
         request.same_context()?;
-        self.token.observe(
-            id,
-            request.hkl,
-            request.boundary,
-            request.action,
-            config.engine.max_token_len,
-        );
+        let policy = HostContext {
+            automatic_switching_disabled: !field.automatic,
+            ..Default::default()
+        };
+        if self.boundary != request.boundary || engine.host_context() != policy {
+            self.typing.reset(engine);
+            self.boundary = request.boundary;
+            self.armed = None;
+        }
+        engine.set_host_context(policy);
         let pressed = self.armed.take();
         let interval_us = self
             .last_key
@@ -233,15 +238,6 @@ impl Session {
         if request.action != Action::Manual {
             request.remember(request.hkl, None);
         }
-        if matches!(
-            request.action,
-            Action::Delete | Action::Left | Action::Right
-        ) || (!field.automatic
-            && matches!(request.action, Action::Letter(_) | Action::Backspace))
-        {
-            return Ok(false);
-        }
-        request.current()?;
         trace.stage = Stage::SourcePair;
         layouts.refresh(engine.bundle());
         if !layouts
@@ -252,10 +248,21 @@ impl Session {
         {
             return Err(Reason::UnsupportedHkl(request.hkl));
         }
-        let pair = layouts
-            .sources
-            .resolve(id, request.hkl as u64, [0, 0])
-            .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+        let pair = layouts.sources.resolve(id, request.hkl as u64, [0, 0]);
+        let target = self.typing.bind(engine, id, pair) as usize;
+        if target == 0 {
+            return Err(Reason::NoCorrectionPlan(request.hkl));
+        }
+        // An arriving key supersedes only work still waiting for the editor.
+        self.typing.resume(engine);
+        let manual = request.action == Action::Manual;
+        if !manual && request.action != Action::Arm {
+            let decision = self.typing.observe(engine, request.action);
+            if !matches!(decision, ObservationAction::SwitchFutureLayout(_)) {
+                return Ok(false);
+            }
+        }
+        request.current()?;
         let edit = transaction::Edit {
             request,
             field: &field,
@@ -268,7 +275,6 @@ impl Session {
             self.armed = Some((id, request.generation, position));
             return Ok(false);
         }
-        let manual = request.action == Action::Manual;
         trace.stage = Stage::Coalesce;
         wait(typeclaw_core::edit::correction_delay_ms(
             manual,
@@ -289,18 +295,27 @@ impl Session {
             .word(config.engine.max_token_len)
             .ok_or(Reason::NoRange)?;
         trace.stage = Stage::Plan;
+        if manual {
+            self.typing.observe(engine, Action::Manual);
+        }
+        if !self
+            .typing
+            .verify_word(engine, word.text, word.trailing, manual)
+        {
+            self.typing.reset(engine);
+            return Err(Reason::NoCorrectionPlan(request.hkl));
+        }
         let plan = self
-            .token
-            .plan(engine, &pair, &word, manual)
+            .typing
+            .submit()
             .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
-        debug_assert_eq!(plan.target, pair.target.layout);
+        let edited = plan.delete != 0;
         let result = (|| {
             trace.stage = Stage::Revalidate;
-            let _selection = edit.apply(&before, &word, &plan, trace)?;
+            let _selection = edit.apply(&before, &word, plan, trace)?;
             trace.stage = Stage::BeforeLayout;
             edit.current()?;
             trace.stage = Stage::LayoutRequest;
-            let target = pair.target.id as usize;
             // The OS may change HKL before the worker sees confirmation.
             // Only the menu hint spans that gap. Edit authorization never does.
             request.remember(request.hkl, Some(target));
@@ -331,9 +346,13 @@ impl Session {
             }
             trace.stage = Stage::Confirmed;
             request.remember(target, None);
-            self.token.switched(target);
-            Ok(plan.delete != 0)
+            Ok(edited)
         })();
+        if result.is_ok() {
+            self.typing.confirm(engine, target as u64);
+        } else {
+            self.typing.reset(engine);
+        }
         if result.is_err() && matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
             request.remember(request.hkl, None);
         }
@@ -355,29 +374,49 @@ mod tests {
     #[test]
     fn repeated_taps_survive_missed_caret_reads_but_not_focus_loss()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::word::Snapshot;
-        use typeclaw_core::{PhysicalKey::*, sources::Stroke};
-        let (mut engine, mut pair) = crate::word::tests::fixture()?;
+        use typeclaw_core::{
+            EngineConfig,
+            PhysicalKey::*,
+            data::LanguageBundle,
+            sources::{MAP_LEN, Pair, Source, Stroke, WIDTH},
+        };
+        fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+            let bundle = LanguageBundle::embedded()?;
+            let source = |id, layout| {
+                let mut m = [0; MAP_LEN];
+                for (i, ch) in m.iter_mut().enumerate() {
+                    if let Some(key) = typeclaw_core::PhysicalKey::from_index((i % WIDTH) as u8) {
+                        let kb = &bundle.pack(layout).keyboard;
+                        let caps = i / WIDTH >= 2 && kb.render(key, false).is_alphabetic();
+                        *ch = kb.render(key, ((i / WIDTH) & 1 == 1) ^ caps) as u32;
+                    }
+                }
+                Source::probe(id, m, &bundle)
+            };
+            let pair = Pair {
+                active: source(1, Layout::English).ok_or("English")?,
+                target: source(2, Layout::Secondary).ok_or("secondary")?,
+            };
+            Ok((Engine::new(EngineConfig::default(), bundle)?, pair))
+        }
+        let (mut engine, pair) = fixture()?;
         let mut session = Session::default();
+        session.typing.bind(&mut engine, 7, Some(pair));
         for key in [P, O, R, T] {
-            session.token.observe(
-                7,
-                1,
-                0,
+            session.typing.observe(
+                &mut engine,
                 Action::Letter(Stroke {
                     key,
                     shift: false,
                     caps: false,
                 }),
-                12,
             );
         }
         for i in 0..20 {
-            let active = pair.active.id as usize;
-            let (before, expected) = if i % 2 == 0 {
-                ("port", "зщке")
+            let (before, expected, target) = if i % 2 == 0 {
+                ("port", "зщке", 2)
             } else {
-                ("зщке", "port")
+                ("зщке", "port", 1)
             };
             if i == 3 || i == 10 {
                 session.trace.stage = Stage::ManualArm;
@@ -388,27 +427,13 @@ mod tests {
                 session.trace.stage = Stage::Caret;
                 session.reject(Action::Manual, Reason::NoRange);
             }
-            for action in [Action::Arm, Action::Manual] {
-                session.token.observe(7, active, 0, action, 12);
-            }
-            let snap = Snapshot::new(before.into(), "");
-            let word = snap.word(12).ok_or("word")?;
-            let plan = session
-                .token
-                .plan(&mut engine, &pair, &word, true)
-                .ok_or("tap")?;
-            assert_eq!(plan.text, expected);
-            session.token.switched(pair.target.id as usize);
-            std::mem::swap(&mut pair.active, &mut pair.target);
+            session.typing.observe(&mut engine, Action::Manual);
+            assert!(session.typing.verify_word(&engine, before, 0, true));
+            assert_eq!(session.typing.submit().ok_or("tap")?.text, expected);
+            assert!(session.typing.confirm(&mut engine, target));
         }
         session.reject(Action::Arm, Reason::FocusChanged);
-        let snap = Snapshot::new("port".into(), "");
-        assert!(
-            session
-                .token
-                .plan(&mut engine, &pair, &snap.word(12).ok_or("word")?, true)
-                .is_none()
-        );
+        assert!(session.typing.pair().is_none());
         Ok(())
     }
 
@@ -461,10 +486,12 @@ mod tests {
                 None,
                 None,
             )?;
-            let plan = Correction {
+            let plan = Replacement {
                 target: Layout::Secondary,
                 delete: 4,
                 text: "прив".into(),
+                inverse_text: "ghsd".into(),
+                trailing: 0,
             };
             assert_eq!(select(hwnd, 4, 4), Ok(()));
             let result = replace(
@@ -490,10 +517,12 @@ mod tests {
             let len = GetWindowTextW(hwnd, &mut buf);
             assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "ghsdbn");
             assert_eq!(selection(hwnd), Ok((6, 6)));
-            let plan = Correction {
+            let plan = Replacement {
                 target: Layout::Secondary,
                 delete: 6,
                 text: "привіт".into(),
+                inverse_text: "ghsdbn".into(),
+                trailing: 0,
             };
             assert_eq!(replace(hwnd, 6, 0, &plan, |_| Ok(()), || true), Ok(()));
             let len = GetWindowTextW(hwnd, &mut buf);
@@ -538,10 +567,12 @@ mod tests {
                 None,
                 None,
             )?;
-            let plan = Correction {
+            let plan = Replacement {
                 target: Layout::Secondary,
                 delete: 4,
                 text: "зщке".into(),
+                inverse_text: "port".into(),
+                trailing: 0,
             };
             assert!(select(hwnd, 11, 11).is_ok());
             assert_eq!(

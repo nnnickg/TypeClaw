@@ -117,7 +117,9 @@ fn run_case(
             if word.text != expected || word.trailing != trailing {
                 return Err(Reason::StaleRequest);
             }
-            let plan = Correction {
+            let plan = Replacement {
+                inverse_text: expected.into(),
+                trailing,
                 text: replacement.into(),
                 delete: 4,
                 target: Layout::Secondary,

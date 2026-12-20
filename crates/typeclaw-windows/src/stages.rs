@@ -1,6 +1,7 @@
+use typeclaw_core::typing::Action;
 // One opt-in file per scratch session. The worker emits outcomes only,
 // coalescing ordinary typing within each field. No event or UIA strings.
-use crate::{diagnostics::Reason, host::Request, word::Action};
+use crate::{diagnostics::Reason, host::Request};
 use std::{
     fs::File,
     io::{self, Write},

@@ -6,8 +6,11 @@ Both hosts use the [Rust timing rules](../crates/typeclaw-core/src/edit.rs).
 A manual request or ordinary typing waits 15 ms. Automatic requests wait
 80 ms when keys are less than 60 ms apart. If another letter arrives before
 selection, both hosts rescore the complete token on the original source.
-The Mac resumes the pending token. Windows retains the ordered physical strokes
-and checks them against the current field.
+Both hosts drive the same [Rust typing session](../crates/typeclaw-core/src/typing.rs).
+It binds a field identity to an exact source pair and tracks the pending
+replacement, edits and caret offset. A manual toggle after an edit uses the
+verified full word. Only a confirmed edit and source switch authorize a
+reverse toggle. Changing field or source invalidates the plan.
 
 An edit requires the same focused field, source, caret and word. Request
 selection once, confirm it, write once per operation, verify the result and
@@ -16,9 +19,8 @@ provider permits bounded reads of the exact previous state. Unexpected text,
 focus changes or stale input stop the transaction. Never repeat a write.
 
 macOS uses Accessibility and Unicode events. Windows uses UI Automation,
-native Edit messages, Word ranges or individually verified Unicode characters.
-The [Windows adapter](windows.md#limits-and-privacy) cannot guarantee an
-atomic replacement across multiple character messages.
+native Edit messages or Word ranges. The generic [Windows adapter](windows.md#limits-and-privacy)
+requires a writable value whose entire field matches the verified word.
 
 ## macOS event flow
 

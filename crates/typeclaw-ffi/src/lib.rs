@@ -11,7 +11,8 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use typeclaw_core::data::LanguageBundle;
-use typeclaw_core::sources::{MAP_LEN, Pair, Source, Sources, Stroke};
+use typeclaw_core::sources::{MAP_LEN, Source, Sources, Stroke};
+use typeclaw_core::typing::{Action, Replacement, Typing};
 use typeclaw_core::{
     Engine, EngineConfig, InputEvent, Layout, LetterEvent, ObservationAction, PhysicalKey,
 };
@@ -39,6 +40,9 @@ pub const TC_EVENT_LETTER: u8 = 0;
 pub const TC_EVENT_BACKSPACE: u8 = 1;
 pub const TC_EVENT_END_TOKEN: u8 = 2;
 pub const TC_EVENT_LITERAL: u8 = 3;
+pub const TC_EVENT_DELETE: u8 = 4;
+pub const TC_EVENT_LEFT: u8 = 5;
+pub const TC_EVENT_RIGHT: u8 = 6;
 
 pub const TC_MOD_CAPS: u8 = 0x10;
 pub const TC_MOD_SHIFT: u8 = 0x01;
@@ -126,17 +130,10 @@ pub struct TcHostInputPolicy {
 
 pub struct TcEngine {
     sources: Sources,
-    pair: Option<(u64, Pair)>,
+    typing: Typing,
     native: bool,
     engine: Engine,
-    pending_replacement: Option<PendingReplacement>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PendingReplacement {
-    delete_count: usize,
-    text: String,
-    inverse_text: String,
+    legacy_pending: Option<Replacement>,
 }
 
 pub struct TcHostConfig {
@@ -318,9 +315,8 @@ pub unsafe extern "C" fn typeclaw_sources_clear(engine: *mut TcEngine) {
         if let Some(e) = unsafe { engine.as_mut() } {
             e.native = true;
             e.sources.installed.clear();
-            e.pair = None;
-            e.engine.reset_token();
-            e.clear_pending_replacement();
+            e.typing.bind(&mut e.engine, 0, None);
+            e.legacy_pending = None;
         }
     });
 }
@@ -365,20 +361,8 @@ pub unsafe extern "C" fn typeclaw_sources_bind(
         let Some(e) = (unsafe { engine.as_mut() }) else {
             return 0;
         };
-        let pair = e
-            .sources
-            .resolve(context, active, [english, secondary])
-            .map(|p| (context, p));
-        if pair != e.pair {
-            e.clear_pending_replacement();
-            e.engine.reset_token();
-            e.pair = pair;
-        }
-        let Some((_, pair)) = &e.pair else { return 0 };
-        if e.engine.current_layout() != pair.active.layout {
-            e.engine.reset_layout(pair.active.layout);
-        }
-        pair.target.id
+        let pair = e.sources.resolve(context, active, [english, secondary]);
+        e.typing.bind(&mut e.engine, context, pair)
     })
 }
 
@@ -392,12 +376,7 @@ pub unsafe extern "C" fn typeclaw_engine_resume_uncommitted_token(engine: *mut T
         let Some(e) = (unsafe { engine.as_mut() }) else {
             return 0;
         };
-        let Some((_, pair)) = &e.pair else { return 0 };
-        if !e.engine.resume_uncommitted_token(pair.active.layout) {
-            return 0;
-        }
-        e.clear_pending_replacement();
-        1
+        u8::from(e.typing.resume(&mut e.engine))
     })
 }
 
@@ -417,40 +396,84 @@ pub unsafe extern "C" fn typeclaw_engine_convert_edited_char(
         if e.engine.host_context().bypasses_engine() {
             return 0;
         }
-        let Some((_, pair)) = &e.pair else { return 0 };
+        let Some(pair) = e.typing.pair() else {
+            return 0;
+        };
         char::from_u32(value)
             .and_then(|ch| pair.convert_edited_char(ch))
             .map_or(0, u32::from)
     })
 }
 
+/// Whether the host must read both sides of the caret for this manual edit.
+///
+/// # Safety
+/// The engine must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_needs_word(engine: *const TcEngine) -> u8 {
+    u8::from(unsafe { engine.as_ref() }.is_some_and(|e| e.typing.needs_word()))
+}
+
+/// Validate or reconstruct the pending manual replacement against a whole word.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed. Text must be NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_verify_manual_word(
+    engine: *mut TcEngine,
+    text: *const c_char,
+    trailing: usize,
+) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        if text.is_null() {
+            return 0;
+        }
+        let Ok(word) = unsafe { CStr::from_ptr(text) }.to_str() else {
+            return 0;
+        };
+        u8::from(e.typing.verify_word(&e.engine, word, trailing, true))
+    })
+}
+
+/// Accept a delivered replacement only after the OS confirms the requested source.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_confirm_source(engine: *mut TcEngine, source: u64) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        u8::from(e.typing.confirm(&mut e.engine, source))
+    })
+}
+
+/// Invalidate a confirmed manual toggle on shortcut or focus cancellation.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_forget_toggle(engine: *mut TcEngine) {
+    if let Some(e) = unsafe { engine.as_mut() } {
+        e.typing.forget_toggle();
+    }
+}
+
 impl TcEngine {
-    fn capture_replacement(&self, layout: Layout) -> Option<PendingReplacement> {
-        let delete_count = self.engine.token_len();
-        if delete_count == 0 {
-            return None;
+    fn pending(&self) -> Option<&Replacement> {
+        if self.native {
+            self.typing.pending()
+        } else {
+            self.legacy_pending.as_ref()
         }
-
-        let candidates = self.engine.token_candidates();
-        let text = candidates.get(layout).to_owned();
-        if text.is_empty() {
-            return None;
-        }
-        let inverse_text = candidates.get(opposite_layout(layout)).to_owned();
-
-        Some(PendingReplacement {
-            delete_count,
-            text,
-            inverse_text,
-        })
     }
-
-    fn set_pending_replacement(&mut self, layout: Layout) {
-        self.pending_replacement = self.capture_replacement(layout);
-    }
-
-    fn clear_pending_replacement(&mut self) {
-        self.pending_replacement = None;
+    fn reset(&mut self) {
+        self.legacy_pending = None;
+        self.typing.reset(&mut self.engine);
     }
 }
 
@@ -520,10 +543,10 @@ fn new_engine(bundle: Arc<LanguageBundle>, config: TcEngineConfig) -> *mut TcEng
     };
     Box::into_raw(Box::new(TcEngine {
         sources: Sources::default(),
-        pair: None,
+        typing: Typing::default(),
         native: false,
         engine,
-        pending_replacement: None,
+        legacy_pending: None,
     }))
 }
 
@@ -1232,8 +1255,7 @@ pub unsafe extern "C" fn typeclaw_engine_free(engine: *mut TcEngine) {
 pub unsafe extern "C" fn typeclaw_engine_reset_token(engine: *mut TcEngine) {
     ffi_guard_void(|| {
         if let Some(engine) = unsafe { engine.as_mut() } {
-            engine.clear_pending_replacement();
-            engine.engine.reset_token();
+            engine.reset();
         }
     });
 }
@@ -1257,7 +1279,7 @@ pub unsafe extern "C" fn typeclaw_engine_reset_layout(engine: *mut TcEngine, lay
         let Some(layout) = layout_from_u8(layout) else {
             return;
         };
-        engine.clear_pending_replacement();
+        engine.reset();
         engine.engine.reset_layout(layout);
     });
 }
@@ -1279,10 +1301,11 @@ pub unsafe extern "C" fn typeclaw_engine_reset_layout(engine: *mut TcEngine, lay
 pub unsafe extern "C" fn typeclaw_engine_set_host_context(engine: *mut TcEngine, flags: u32) {
     ffi_guard_void(|| {
         if let Some(engine) = unsafe { engine.as_mut() } {
-            engine.clear_pending_replacement();
-            engine
-                .engine
-                .set_host_context(host_context_from_flags(flags));
+            let context = host_context_from_flags(flags);
+            if engine.engine.host_context() != context || context.bypasses_engine() {
+                engine.reset();
+            }
+            engine.engine.set_host_context(context);
         }
     });
 }
@@ -1312,15 +1335,16 @@ pub unsafe extern "C" fn typeclaw_engine_force_switch_layout(
         };
         out.write(ObservationAction::None);
 
-        let target = opposite_layout(engine.engine.current_layout());
-        engine.set_pending_replacement(target);
-        let action = {
-            let output = engine.engine.force_switch_layout();
-            output.action.clone()
-        };
-        if !matches!(&action, ObservationAction::SwitchFutureLayout(_)) {
-            engine.clear_pending_replacement();
+        if engine.native {
+            out.write(engine.typing.observe(&mut engine.engine, Action::Manual));
+            return;
         }
+        let target = opposite_layout(engine.engine.current_layout());
+        let plan = Replacement::capture(&engine.engine, target);
+        let action = engine.engine.force_switch_layout().action.clone();
+        engine.legacy_pending = (plan.delete != 0
+            && matches!(action, ObservationAction::SwitchFutureLayout(_)))
+        .then_some(plan);
         out.write(action);
     });
 }
@@ -1366,8 +1390,8 @@ pub unsafe extern "C" fn typeclaw_engine_pending_replacement_delete_count(
 ) -> usize {
     ffi_guard(0, || {
         unsafe { engine.as_ref() }
-            .and_then(|engine| engine.pending_replacement.as_ref())
-            .map(|replacement| replacement.delete_count)
+            .and_then(TcEngine::pending)
+            .map(|replacement| replacement.delete)
             .unwrap_or(0)
     })
 }
@@ -1384,7 +1408,7 @@ pub unsafe extern "C" fn typeclaw_engine_pending_replacement_utf8_len(
 ) -> usize {
     ffi_guard(0, || {
         unsafe { engine.as_ref() }
-            .and_then(|engine| engine.pending_replacement.as_ref())
+            .and_then(TcEngine::pending)
             .map(|replacement| replacement.text.len())
             .unwrap_or(0)
     })
@@ -1406,7 +1430,7 @@ pub unsafe extern "C" fn typeclaw_engine_pending_replacement_inverse_utf8_len(
 ) -> usize {
     ffi_guard(0, || {
         unsafe { engine.as_ref() }
-            .and_then(|engine| engine.pending_replacement.as_ref())
+            .and_then(TcEngine::pending)
             .map(|replacement| replacement.inverse_text.len())
             .unwrap_or(0)
     })
@@ -1448,9 +1472,7 @@ pub unsafe extern "C" fn typeclaw_engine_copy_pending_replacement_inverse_utf8(
     out_utf8_capacity: usize,
 ) -> usize {
     ffi_guard(0, || {
-        let Some(replacement) =
-            (unsafe { engine.as_ref() }).and_then(|engine| engine.pending_replacement.as_ref())
-        else {
+        let Some(replacement) = (unsafe { engine.as_ref() }).and_then(TcEngine::pending) else {
             copy_utf8_to_c_buffer(&[], out_utf8, out_utf8_capacity);
             return 0;
         };
@@ -1484,7 +1506,12 @@ pub unsafe extern "C" fn typeclaw_engine_take_pending_replacement_utf8(
             return 0;
         };
 
-        let Some(replacement) = engine.pending_replacement.take() else {
+        let legacy = engine.legacy_pending.take();
+        let Some(replacement) = (if engine.native {
+            engine.typing.submit()
+        } else {
+            legacy.as_ref()
+        }) else {
             copy_utf8_to_c_buffer(&[], out_utf8, out_utf8_capacity);
             return 0;
         };
@@ -1518,40 +1545,37 @@ pub unsafe extern "C" fn typeclaw_engine_observe(
             return;
         };
         out.write(ObservationAction::None);
-        match decode_event(event) {
-            Some(input) => {
-                let action = {
-                    let output = match (engine.native, &engine.pair, input) {
-                        (true, None, _) => engine.engine.observe(InputEvent::HostBypass),
-                        (true, Some((_, pair)), InputEvent::Letter(letter)) => {
-                            engine.engine.observe_stroke(
-                                pair,
-                                Stroke {
-                                    key: letter.physical_key,
-                                    shift: letter.shift,
-                                    caps: event.modifiers & TC_MOD_CAPS != 0,
-                                },
-                            )
-                        }
-                        (_, _, event) => engine.engine.observe(event),
-                    };
-                    let action = output.action.clone();
-                    out.write(action.clone());
-                    action
-                };
-                match action {
-                    ObservationAction::SwitchFutureLayout(layout) => {
-                        engine.set_pending_replacement(layout);
-                    }
-                    ObservationAction::None | ObservationAction::ResetToken => {
-                        engine.clear_pending_replacement();
-                    }
+        if engine.native {
+            let action = if event.modifiers & (TC_MOD_CONTROL | TC_MOD_OPTION | TC_MOD_COMMAND) != 0
+            {
+                Action::Bypass
+            } else {
+                match event.tag {
+                    TC_EVENT_DELETE => Action::Delete,
+                    TC_EVENT_LEFT => Action::Left,
+                    TC_EVENT_RIGHT => Action::Right,
+                    _ => match decode_event(event) {
+                        Some(InputEvent::Letter(letter)) => Action::Letter(Stroke {
+                            key: letter.physical_key,
+                            shift: letter.shift,
+                            caps: event.modifiers & TC_MOD_CAPS != 0,
+                        }),
+                        Some(InputEvent::Backspace) => Action::Backspace,
+                        Some(InputEvent::EndToken) => Action::Boundary,
+                        _ => Action::Bypass,
+                    },
                 }
+            };
+            out.write(engine.typing.observe(&mut engine.engine, action));
+            return;
+        }
+        engine.legacy_pending = None;
+        if let Some(input) = decode_event(event) {
+            let action = engine.engine.observe(input).action.clone();
+            if let ObservationAction::SwitchFutureLayout(layout) = action {
+                engine.legacy_pending = Some(Replacement::capture(&engine.engine, layout));
             }
-            None => {
-                engine.clear_pending_replacement();
-                out.write(ObservationAction::None);
-            }
+            out.write(action);
         }
     });
 }

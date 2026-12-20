@@ -3,8 +3,6 @@
 #[cfg(any(windows, test))]
 mod alt;
 #[cfg(any(windows, test))]
-mod correction;
-#[cfg(any(windows, test))]
 mod diagnostics;
 #[cfg(windows)]
 mod editor;
@@ -20,8 +18,6 @@ mod selection;
 mod stages;
 #[cfg(any(windows, test))]
 mod timing;
-#[cfg(any(windows, test))]
-mod word;
 
 #[cfg(windows)]
 fn main() {

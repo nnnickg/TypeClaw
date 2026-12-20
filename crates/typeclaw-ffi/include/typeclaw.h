@@ -14,6 +14,12 @@
 
 #define TC_EVENT_LITERAL 3
 
+#define TC_EVENT_DELETE 4
+
+#define TC_EVENT_LEFT 5
+
+#define TC_EVENT_RIGHT 6
+
 #define TC_MOD_CAPS 16
 
 #define TC_MOD_SHIFT 1
@@ -165,6 +171,38 @@ uint8_t typeclaw_engine_resume_uncommitted_token(TcEngine *engine);
  * The engine must be live and exclusively borrowed.
  */
 uint32_t typeclaw_engine_convert_edited_char(TcEngine *engine, uint32_t value);
+
+/**
+ * Whether the host must read both sides of the caret for this manual edit.
+ *
+ * # Safety
+ * The engine must be live.
+ */
+uint8_t typeclaw_engine_needs_word(const TcEngine *engine);
+
+/**
+ * Validate or reconstruct the pending manual replacement against a whole word.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed. Text must be NUL-terminated UTF-8.
+ */
+uint8_t typeclaw_engine_verify_manual_word(TcEngine *engine, const char *text, size_t trailing);
+
+/**
+ * Accept a delivered replacement only after the OS confirms the requested source.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_engine_confirm_source(TcEngine *engine, uint64_t source);
+
+/**
+ * Invalidate a confirmed manual toggle on shortcut or focus cancellation.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+void typeclaw_engine_forget_toggle(TcEngine *engine);
 
 /**
  * Allocates a new engine using the language bundle embedded into the library.

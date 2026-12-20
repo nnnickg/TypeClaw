@@ -144,8 +144,6 @@ private final class TypeClawAgent: NSObject {
     private var accessibilityDegradedUntil: TimeInterval = 0
     private var accessibilityTrustLogged = false
     private var previousKeyTime: TimeInterval = 0
-    private var editedWord = false
-    private var allowEmptySwitch = true
     private var pendingOptionManualSwitch = false
     private var manualSwitchCancelled = false
     /// True while the engine has already flipped its inferred layout for a
@@ -159,7 +157,6 @@ private final class TypeClawAgent: NSObject {
     private var inputSourceSelectionGeneration: UInt64 = 0
     private var pendingInputSourceSelectionWorkItem: DispatchWorkItem?
     private var replacementGeneration: UInt64 = 0
-    private var manualReplacementToggle: ManualReplacementToggle?
     private var inputMonitoringProbeTimer: Timer?
     private var inputMonitoringAccessRevoked = false
     private var inputMonitoringRevocationNotified = false
@@ -361,7 +358,7 @@ private final class TypeClawAgent: NSObject {
             engineSwitchAwaitingSelection = false
             cancelPendingInputSourceSelection(reason: "continuedTyping")
         }
-        cancelPendingReplacement(reason: "keyDown")
+        cancelPendingReplacement(reason: "keyDown", clearsManualToggle: false)
         cancelPendingManualSwitch()
 
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
@@ -370,7 +367,6 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled {
-            editedWord = false
             engine.resetToken()
             return
         }
@@ -379,9 +375,7 @@ private final class TypeClawAgent: NSObject {
             return
         }
 
-        allowEmptySwitch = false
         if shouldBypassHost(flags) {
-            editedWord = false
             observeHostBypass(engine: engine, modifiers: modifiers)
             return
         }
@@ -389,8 +383,6 @@ private final class TypeClawAgent: NSObject {
         do {
             switch Int(keyCode) {
             case kVK_Return, kVK_Tab, kVK_Escape, kVK_Space:
-                editedWord = false
-                allowEmptySwitch = true
                 let action = try measured("ffi.endToken", thresholdMs: slowCallThresholdMs) {
                     try engine.endToken()
                 }
@@ -400,13 +392,16 @@ private final class TypeClawAgent: NSObject {
                 }
                 return
             case kVK_ForwardDelete:
-                editedWord = true
-                allowEmptySwitch = true
-                engine.resetToken()
+                try engine.observeForwardDelete()
+                return
+            case kVK_LeftArrow, kVK_RightArrow:
+                if flags.contains(.maskShift) {
+                    handlePotentialFocusChange(reason: "selection", immediate: true)
+                } else {
+                    try engine.observeArrow(left: Int(keyCode) == kVK_LeftArrow)
+                }
                 return
             case kVK_Delete:
-                editedWord = true
-                allowEmptySwitch = true
                 let action = try measured("ffi.observeBackspace", thresholdMs: slowCallThresholdMs) {
                     try engine.observeBackspace()
                 }
@@ -430,7 +425,6 @@ private final class TypeClawAgent: NSObject {
                 return
             }
 
-            editedWord = false
             let action = try measured("ffi.endToken", thresholdMs: slowCallThresholdMs) {
                 try engine.endToken()
             }
@@ -464,7 +458,7 @@ private final class TypeClawAgent: NSObject {
         guard syncLayoutWithCurrentInputSource() else { return }
         let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
         guard isOptionKey else {
-            manualReplacementToggle = nil
+            engine.forgetToggle()
             cancelPendingManualSwitch()
             return
         }
@@ -479,7 +473,7 @@ private final class TypeClawAgent: NSObject {
             // manual switch arm. Without this, a Shift-down followed by an
             // Option-tap would commit a layout flip on Option release.
             if !nonOptionModifiers.isEmpty {
-                manualReplacementToggle = nil
+                engine.forgetToggle()
                 resetPendingManualSwitch()
                 return
             }
@@ -497,7 +491,7 @@ private final class TypeClawAgent: NSObject {
         let shouldSwitch = !manualSwitchCancelled && nonOptionModifiers.isEmpty
         resetPendingManualSwitch()
         guard shouldSwitch else {
-            manualReplacementToggle = nil
+            engine.forgetToggle()
             return
         }
 
@@ -521,43 +515,6 @@ private final class TypeClawAgent: NSObject {
         }
     }
 
-    private struct ReplacementPlan {
-        let deleteCount: Int
-        let text: String
-        let inverseText: String?
-        let focus: ReplacementFocus
-    }
-
-    private struct ManualReplacementToggle {
-        let focus: ReplacementFocus
-        let englishText: String
-        let secondaryText: String
-        let currentLayout: TypeClawLayout
-
-        func replacementPlan(to targetLayout: TypeClawLayout) -> ReplacementPlan? {
-            let currentText = text(for: currentLayout)
-            let targetText = text(for: targetLayout)
-            guard !currentText.isEmpty, !targetText.isEmpty else {
-                return nil
-            }
-            return ReplacementPlan(
-                deleteCount: currentText.count,
-                text: targetText,
-                inverseText: currentText,
-                focus: focus
-            )
-        }
-
-        private func text(for layout: TypeClawLayout) -> String {
-            switch layout {
-            case .english:
-                return englishText
-            case .secondary:
-                return secondaryText
-            }
-        }
-    }
-
     private func applyObservation(
         _ action: TypeClawObservationAction,
         engine: TypeClawEngine,
@@ -575,32 +532,23 @@ private final class TypeClawAgent: NSObject {
         switch action {
         case .none, .resetToken:
             return
-        case let .switchFutureLayout(layout):
-            var replacementPlan = measured(
-                "\(source).replacementPlan",
-                thresholdMs: slowCallThresholdMs
-            ) {
-                self.replacementPlan(
-                    from: engine.takePendingReplacement()
-                )
-            }
-            if source == "manual", replacementPlan == nil {
-                replacementPlan = manualToggleReplacementPlan(to: layout)
+        case .switchFutureLayout:
+            guard let focus = currentReplacementFocus else {
+                engine.resetToken()
+                return
             }
             engineSwitchAwaitingSelection = true
             scheduleInputSourceSelection(
-                layout,
+                focus: focus,
                 source: source,
-                replacementPlan: replacementPlan,
                 replacementGeneration: replacementGeneration
             )
         }
     }
 
     private func scheduleInputSourceSelection(
-        _ layout: TypeClawLayout,
+        focus: ReplacementFocus,
         source: String,
-        replacementPlan: ReplacementPlan?,
         replacementGeneration capturedReplacementGeneration: UInt64
     ) {
         pendingInputSourceSelectionWorkItem?.cancel()
@@ -615,9 +563,8 @@ private final class TypeClawAgent: NSObject {
 
             self.pendingInputSourceSelectionWorkItem = nil
             self.completeInputSourceSelection(
-                layout,
+                focus: focus,
                 source: source,
-                replacementPlan: replacementPlan,
                 replacementGeneration: capturedReplacementGeneration
             )
         }
@@ -630,48 +577,39 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func completeInputSourceSelection(
-        _ layout: TypeClawLayout,
+        focus: ReplacementFocus,
         source: String,
-        replacementPlan: ReplacementPlan?,
         replacementGeneration capturedReplacementGeneration: UInt64
     ) {
         guard capturedReplacementGeneration == replacementGeneration else {
             abandonPendingLayoutSwitch(reason: "selectionGenerationStale")
             return
         }
-        guard let focus = currentReplacementFocus, replacementFocusIsStillValid(focus),
+        guard replacementFocusIsStillValid(focus),
               let field = sourceSwitcher.field else {
             abandonPendingLayoutSwitch(reason: "replacementFocusInvalid")
             return
         }
-        var candidate = replacementPlan
         var trailing = 0
-        if source == "manual", editedWord {
-            // A previous switch or navigation can leave only a suffix in the engine.
-            guard let word = EditorCaret.editedWord(field, limit: Int(hostConfig.engine.max_token_len)) else {
-                abandonPendingLayoutSwitch(reason: "editedWordUnavailable")
+        if source == "manual", engine.needsWord {
+            guard let word = EditorCaret.editedWord(field, limit: Int(hostConfig.engine.max_token_len)),
+                  engine.verifyManualWord(word.text, trailing: word.trailing) else {
+                abandonPendingLayoutSwitch(reason: "unverifiedWord")
                 return
             }
             trailing = word.trailing
-            if !word.text.isEmpty, candidate?.inverseText?.utf16.elementsEqual(word.text.utf16) != true {
-                guard let converted = engine.convertEditedWord(word.text) else {
-                    abandonPendingLayoutSwitch(reason: "ambiguousEditedWord")
-                    return
-                }
-                candidate = ReplacementPlan(deleteCount: word.text.utf16.count, text: converted,
-                                            inverseText: word.text, focus: focus)
-            }
         }
-        guard let plan = candidate else {
-            guard source == "manual", allowEmptySwitch, EditorCaret(field, expecting: "") != nil else {
+        let empty = source == "manual" && !engine.hasReplacement &&
+            engine.verifyManualWord("", trailing: 0)
+        guard let plan = engine.takePendingReplacement() else {
+            guard empty, EditorCaret(field, expecting: "") != nil else {
                 abandonPendingLayoutSwitch(reason: "noValidatedToken")
                 return
             }
-            editedWord = false
             selectFutureLayout()
             return
         }
-        guard focus == plan.focus, let original = plan.inverseText, !original.isEmpty,
+        guard let original = plan.inverseText, !original.isEmpty,
               original.utf16.count == plan.deleteCount, plan.deleteCount == plan.text.utf16.count,
               let caret = EditorCaret(field, expecting: original, trailing: trailing) else {
             abandonPendingLayoutSwitch(reason: "caretMismatch")
@@ -691,9 +629,7 @@ private final class TypeClawAgent: NSObject {
             },
             didPost: { [weak self] in
                 guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
-                if self.selectFutureLayout() {
-                    self.updateManualReplacementToggle(from: plan, targetLayout: layout)
-                }
+                self.selectFutureLayout()
             }
         )
     }
@@ -709,61 +645,6 @@ private final class TypeClawAgent: NSObject {
         }
         inputSourceStateReady = true
         return true
-    }
-
-    private func replacementPlan(from replacement: TypeClawReplacement?) -> ReplacementPlan? {
-        guard let focus = currentReplacementFocus else {
-            return nil
-        }
-        guard let replacement else {
-            return nil
-        }
-        return ReplacementPlan(
-            deleteCount: replacement.deleteCount,
-            text: replacement.text,
-            inverseText: replacement.inverseText,
-            focus: focus
-        )
-    }
-
-    private func manualToggleReplacementPlan(to targetLayout: TypeClawLayout) -> ReplacementPlan? {
-        guard let manualReplacementToggle else {
-            return nil
-        }
-        guard replacementFocusIsStillValid(manualReplacementToggle.focus) else {
-            self.manualReplacementToggle = nil
-            return nil
-        }
-        return manualReplacementToggle.replacementPlan(to: targetLayout)
-    }
-
-    private func updateManualReplacementToggle(
-        from replacementPlan: ReplacementPlan,
-        targetLayout: TypeClawLayout
-    ) {
-        guard let inverseText = replacementPlan.inverseText,
-              !inverseText.isEmpty
-        else {
-            manualReplacementToggle = nil
-            return
-        }
-
-        let englishText: String
-        let secondaryText: String
-        switch targetLayout {
-        case .english:
-            englishText = replacementPlan.text
-            secondaryText = inverseText
-        case .secondary:
-            englishText = inverseText
-            secondaryText = replacementPlan.text
-        }
-        manualReplacementToggle = ManualReplacementToggle(
-            focus: replacementPlan.focus,
-            englishText: englishText,
-            secondaryText: secondaryText,
-            currentLayout: targetLayout
-        )
     }
 
     private func replacementFocusIsStillValid(_ focus: ReplacementFocus) -> Bool {
@@ -799,8 +680,6 @@ private final class TypeClawAgent: NSObject {
         cancelPendingInputSourceSelection(reason: "contextChanged")
         cancelPendingReplacement(reason: "contextChanged")
         engine.resetToken()
-        allowEmptySwitch = true
-        editedWord = false
         inputSourceStateReady = element.map(sourceSwitcher.bind) ?? false
         return inputSourceStateReady
     }
@@ -826,8 +705,6 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func handlePotentialFocusChange(reason: String, immediate: Bool = false) {
-        editedWord = false
-        allowEmptySwitch = true
         resetPendingManualSwitch()
         engine.resetToken()
         cancelPendingReplacement(reason: reason)
@@ -1528,7 +1405,6 @@ private final class TypeClawAgent: NSObject {
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
         inputSourceStateReady = false
-        editedWord = false
         cancelPendingReplacement(reason: "hostStateReset")
         cancelPendingInputSourceSelection(reason: "hostStateReset")
         accessibilitySlowRefreshCount = 0
@@ -1540,7 +1416,6 @@ private final class TypeClawAgent: NSObject {
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
         inputSourceStateReady = false
-        editedWord = false
         cancelPendingReplacement(reason: reason)
         cancelPendingInputSourceSelection(reason: reason)
         measured("ffi.setHostContext.invalidate", thresholdMs: slowCallThresholdMs) {
@@ -1553,7 +1428,7 @@ private final class TypeClawAgent: NSObject {
     private func cancelPendingReplacement(reason: String, clearsManualToggle: Bool = true) {
         replacementGeneration &+= 1
         if clearsManualToggle {
-            manualReplacementToggle = nil
+            engine.forgetToggle()
         }
         textReplacer.cancelPending(reason: reason)
         abandonPendingLayoutSwitch(reason: reason)
@@ -1579,8 +1454,6 @@ private final class TypeClawAgent: NSObject {
         switch Int(keyCode) {
         case kVK_UpArrow,
              kVK_DownArrow,
-             kVK_LeftArrow,
-             kVK_RightArrow,
              kVK_Home,
              kVK_End,
              kVK_PageUp,
@@ -1705,7 +1578,8 @@ private final class InputSourceSwitcher {
 
     func selectForFuture() -> Bool {
         guard canSelect(), let source = sources[target], let field,
-              TISSelectInputSource(source) == noErr, current == target else { return false }
+              TISSelectInputSource(source) == noErr, current == target,
+              engine.confirmSource(target) else { return false }
         return bind(field)
     }
 }

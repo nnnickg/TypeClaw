@@ -1,5 +1,5 @@
 use super::*;
-use crate::word::{Snapshot, Word};
+use typeclaw_core::edit::{Snapshot, Word};
 use windows::Win32::UI::Accessibility::{
     TextPatternRangeEndpoint_End as END, TextPatternRangeEndpoint_Start as START,
 };
