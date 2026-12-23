@@ -125,7 +125,7 @@ fn replace(
     trailing: u32,
     plan: &Replacement,
     mut current: impl FnMut(bool) -> Result<(), Reason>,
-    can_restore: impl FnOnce() -> bool,
+    mut unchanged_input: impl FnMut() -> bool,
 ) -> Result<(), Reason> {
     let end = caret.checked_add(trailing).ok_or(Reason::EditFailed(0))?;
     let start = u32::try_from(plan.delete)
@@ -148,12 +148,16 @@ fn replace(
     if let Err(reason) = current(true) {
         // Only undo our own selection before dispatch. Never roll back a
         // delivered or timed-out write, or move a selection made by the user.
-        if can_restore() && selection(hwnd) == Ok((start, end)) {
+        if unchanged_input()
+            && editable(hwnd).is_some()
+            && selection(hwnd) == Ok((start, end))
+            && unchanged_input()
+        {
             select(hwnd, caret, caret)?;
         }
         return Err(reason);
     }
-    if selection(hwnd)? != (start, end) {
+    if selection(hwnd)? != (start, end) || !unchanged_input() {
         return Err(Reason::StaleRequest);
     }
     // One undoable edit, addressed to the verified control. No VK_PACKET queue.
@@ -683,6 +687,33 @@ mod tests {
                 || true,
             );
             assert_eq!(selection(hwnd), Ok((1, 3)));
+            // A click can reselect the identical range during the final read.
+            assert_eq!(select(hwnd, 6, 6), Ok(()));
+            let mut checks = 0;
+            let result = replace(
+                hwnd,
+                6,
+                0,
+                &plan,
+                |selected| {
+                    if selected {
+                        Err(Reason::StaleRequest)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    checks += 1;
+                    if checks == 2 {
+                        assert_eq!(select(hwnd, 0, 6), Ok(()));
+                        return false;
+                    }
+                    true
+                },
+            );
+            assert_eq!(result, Err(Reason::StaleRequest));
+            assert_eq!(checks, 2);
+            assert_eq!(selection(hwnd), Ok((0, 6)));
             DestroyWindow(hwnd)?;
         }
         Ok(())
@@ -736,6 +767,13 @@ mod tests {
                     || false
                 ),
                 Err(Reason::FocusChanged)
+            );
+            assert_eq!(selection(hwnd), Ok((7, 11)));
+            assert!(select(hwnd, 11, 11).is_ok());
+            // The final EM_GETSEL can return our range after input changed.
+            assert_eq!(
+                replace(hwnd, 11, 0, &plan, |_| Ok(()), || false),
+                Err(Reason::StaleRequest)
             );
             assert_eq!(selection(hwnd), Ok((7, 11)));
             assert!(select(hwnd, 11, 11).is_ok());

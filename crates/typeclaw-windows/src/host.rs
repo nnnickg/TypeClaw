@@ -151,11 +151,19 @@ impl Request {
         GENERATION.load(Ordering::Acquire) != self.generation && self.same_context().is_ok()
     }
 
-    pub fn current(&self) -> Result<HWND, Reason> {
+    // A key waiting in the hook may cancel a write while we still own the
+    // selection. Once the key is admitted, cleanup is stale too.
+    pub fn unchanged_input(&self) -> Result<HWND, Reason> {
         let hwnd = self.same_context()?;
-        if GENERATION.load(Ordering::Acquire) != self.generation
-            || crate::selection::EDIT.cancelled()
-        {
+        if GENERATION.load(Ordering::Acquire) != self.generation {
+            return Err(Reason::StaleRequest);
+        }
+        Ok(hwnd)
+    }
+
+    pub fn current(&self) -> Result<HWND, Reason> {
+        let hwnd = self.unchanged_input()?;
+        if crate::selection::EDIT.cancelled() {
             return Err(Reason::StaleRequest);
         }
         Ok(hwnd)

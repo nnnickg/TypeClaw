@@ -7,22 +7,29 @@ import Foundation
 enum FocusLookup {
     typealias Failure = LayoutTrace.FocusFailure
 
+    // Only a failed focus lookup can use the independent system read.
+    // A failed security, ownership or field check must remain a rejection.
+    static func canConsultSystem(_ status: Int32) -> Bool {
+        status == AXError.noValue.rawValue || status == AXError.cannotComplete.rawValue
+    }
+
     static func resolve<Element>(
         app: Result<Element, Failure>, pid: pid_t, recovering: Bool = false,
         rereadApp: () -> Result<Element, Failure>, system: () -> Result<Element, Failure>,
         owner: (Element) -> pid_t?, same: (Element, Element) -> Bool,
         foreground: () -> Bool, validate: (Element) -> Failure?,
-        report: (pid_t?, Failure?) -> Void
+        report: (Int32, pid_t?, Failure?) -> Void
     ) -> Result<Element, Failure> {
-        let useSystem: Bool
+        let appError: Int32?
         switch app {
-        case .success where recovering: useSystem = false
-        case .failure(.lookup(AXError.noValue.rawValue)): useSystem = true
+        case .success where recovering: appError = nil
+        case .failure(.lookup(let status)) where canConsultSystem(status): appError = status
         default: return app
         }
+        let useSystem = appError != nil
         var candidatePID: pid_t?
         func reject(_ failure: Failure) -> Result<Element, Failure> {
-            if useSystem { report(candidatePID, failure) }
+            if let appError { report(appError, candidatePID, failure) }
             return .failure(failure)
         }
 
@@ -42,7 +49,7 @@ enum FocusLookup {
             guard same(candidate, current), owner(current) == pid else { return reject(.focusChanged) }
         }
         guard foreground() else { return reject(.frontmostChanged) }
-        if useSystem { report(candidatePID, nil) }
+        if let appError { report(appError, candidatePID, nil) }
         return .success(candidate)
     }
 

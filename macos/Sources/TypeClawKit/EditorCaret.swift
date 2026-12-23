@@ -49,7 +49,7 @@ public struct EditorCaret {
 
     public static func focusResult(
         pid: pid_t, recovering: Bool = false, foreground: () -> Bool, policyMatches: (AXUIElement) -> Bool,
-        report: (pid_t?, LayoutTrace.FocusFailure?) -> Void
+        report: (Int32, pid_t?, LayoutTrace.FocusFailure?) -> Void
     ) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
         // Recovery checks security as part of full editor validation.
         let primary = recovering ? readFocus(pid: pid) : focusResult(pid: pid)
@@ -70,7 +70,7 @@ public struct EditorCaret {
     /// validate ownership, foreground identity, focus, security and selection.
     public static func policyFocus(app: AXUIElement, pid: pid_t) -> AXUIElement? {
         let primary = FocusLookup.read(app)
-        guard case .failure(.lookup(let status)) = primary, status == AXError.noValue.rawValue else {
+        guard case .failure(.lookup(let status)) = primary, FocusLookup.canConsultSystem(status) else {
             return try? primary.get()
         }
         guard pid > 0, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
@@ -150,18 +150,26 @@ public struct EditorCaret {
         return units[lower..<upper]
     }
 
-    func requestSelection() -> Bool {
+    func requestSelection(ifCurrent: () -> Bool) -> Bool {
         let length = original.utf16.count
-        return length > 0 && matches(original, location: position) && setSelection(end - length, length)
+        return length > 0 && matches(original, location: position)
+            && setSelection(end - length, length, ifCurrent: ifCurrent)
     }
 
-    func cancelSelection(ifValid: () -> Bool) {
-        // Only collapse our own unchanged range. A user selection, a new
-        // field, or an unconfirmed read never authorizes a caret change.
-        guard ifValid(), selectionState() == .confirmed, ifValid(),
-              let selected = Self.selection(element),
-              selected.location == word.location, selected.length == word.length else { return }
-        _ = setSelection(position, 0)
+    func cancelSelection(ifValid: () -> Bool, ifCurrent: () -> Bool) {
+        guard ifValid(), ifCurrent(), selectionState() == .confirmed, ifCurrent(), ifValid() else { return }
+        Self.collapseOwnedSelection(word, selection: { Self.selection(element) }, ifCurrent: ifCurrent) {
+            _ = setSelection(position, 0, ifCurrent: ifCurrent)
+        }
+    }
+
+    // Even the exact same range can belong to a new click during the last AX read.
+    static func collapseOwnedSelection(_ word: CFRange, selection: () -> CFRange?,
+                                       ifCurrent: () -> Bool, collapse: () -> Void) {
+        guard ifCurrent(), let selected = selection(),
+              selected.location == word.location, selected.length == word.length,
+              ifCurrent() else { return }
+        collapse()
     }
 
     // A successful setter only acknowledges the request. Chromium may
@@ -237,17 +245,17 @@ public struct EditorCaret {
 
     var needsRestoration: Bool { position != end }
 
-    func restore(_ text: String) -> Bool {
-        matches(text, location: end) && setSelection(position, 0)
+    func restore(_ text: String, ifCurrent: () -> Bool) -> Bool {
+        matches(text, location: end) && setSelection(position, 0, ifCurrent: ifCurrent)
     }
 
     func restoredState(_ text: String) -> EditReadback {
         readback(from: inserted, text, to: caret, text)
     }
 
-    private func setSelection(_ location: Int, _ length: Int) -> Bool {
+    private func setSelection(_ location: Int, _ length: Int, ifCurrent: () -> Bool) -> Bool {
         var range = CFRange(location: location, length: length)
-        guard let value = AXValueCreate(.cfRange, &range),
+        guard let value = AXValueCreate(.cfRange, &range), ifCurrent(),
               AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success
         else { return false }
         return true

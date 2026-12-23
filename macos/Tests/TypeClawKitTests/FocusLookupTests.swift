@@ -6,6 +6,7 @@ final class FocusLookupTests: XCTestCase {
     typealias Failure = LayoutTrace.FocusFailure
     typealias Reading = Result<Int, Failure>
     private let missing = Reading.failure(.lookup(AXError.noValue.rawValue))
+    private let busy = Reading.failure(.lookup(AXError.cannotComplete.rawValue))
 
     private func resolve(
         _ primary: Reading, recovering: Bool = false, reread: Reading? = nil,
@@ -35,10 +36,13 @@ final class FocusLookupTests: XCTestCase {
                 XCTAssertEqual(owner, 42)
                 return invalid
             },
-            report: { _, _ in comparisons += 1 }
+            report: { status, _, _ in
+                XCTAssertEqual(primary, .failure(.lookup(status)))
+                comparisons += 1
+            }
         )
         XCTAssertNil(reads.next())
-        XCTAssertEqual(comparisons, primary == missing ? 1 : 0)
+        XCTAssertEqual(comparisons, primary == missing || primary == busy ? 1 : 0)
         return result
     }
 
@@ -94,14 +98,29 @@ final class FocusLookupTests: XCTestCase {
         }
     }
 
-    func testOnlyAppNoValueCanConsultSystemFocus() {
+    func testOnlyTransientAppLookupFailuresCanConsultSystemFocus() {
         XCTAssertEqual(resolve(.success(7)), .success(7))
-        for failure in [Failure.lookup(AXError.cannotComplete.rawValue), .untrusted, .invalidElement,
+        for failure in [Failure.lookup(AXError.apiDisabled.rawValue), .untrusted, .invalidElement,
                         .secureField, .secureInput, .subrole(AXError.noValue.rawValue)] {
             XCTAssertEqual(resolve(.failure(failure)), .failure(failure))
         }
         XCTAssertEqual(resolve(missing, system: [missing]), missing)
         XCTAssertEqual(resolve(missing, system: [.success(7), missing]), missing)
+    }
+
+    func testBusyAppCanRecoverOnlyTheSameVerifiedEditor() {
+        let stable: [Reading] = [.success(7), .success(7)]
+        XCTAssertEqual(resolve(busy, system: stable), .success(7))
+        XCTAssertEqual(resolve(busy, recovering: true, system: stable), .success(7))
+        XCTAssertEqual(resolve(busy, system: [busy]), busy)
+        XCTAssertEqual(resolve(busy, system: [.success(7), missing]), missing)
+        XCTAssertEqual(resolve(busy, system: [.success(7), .success(8)]), .failure(.focusChanged))
+        XCTAssertEqual(resolve(busy, system: stable, foreground: [true, false]), .failure(.frontmostChanged))
+        XCTAssertEqual(resolve(busy, system: [.success(7)], owner: 12), .failure(.wrongOwner))
+        for failure in [Failure.policyPending, .notFocused, .noEditableRange, .secureInput,
+                        .secureField, .subrole(AXError.cannotComplete.rawValue)] {
+            XCTAssertEqual(resolve(busy, system: [.success(7)], invalid: failure), .failure(failure))
+        }
     }
 
     func testRequiresStableForegroundOwnerAndIdentity() {
@@ -126,14 +145,16 @@ final class FocusLookupTests: XCTestCase {
         let trace = LayoutTrace { lines.append($0) }
         for _ in 0..<3 {
             trace.beginLookup(frontmost: 42, bundle: "org.example.Editor", queryPID: 42)
-            trace.compareSystem(owner: nil, failure: .lookup(AXError.noValue.rawValue))
+            trace.compareSystem(appStatus: AXError.noValue.rawValue, owner: nil, failure: .lookup(AXError.noValue.rawValue))
         }
-        trace.compareSystem(owner: 42, failure: nil)
+        trace.compareSystem(appStatus: AXError.noValue.rawValue, owner: 42, failure: nil)
+        trace.compareSystem(appStatus: AXError.cannotComplete.rawValue, owner: 42, failure: nil)
         trace.beginLookup(frontmost: 43, bundle: nil, queryPID: 42)
         XCTAssertEqual(lines, [
             "frontmost_pid=42 frontmost_bundle=org.example.Editor query_pid=42",
             "app_ax=no_value app_status=-25212 system_pid=0 system_ax=lookup_failed ax_status=-25212",
             "app_ax=no_value app_status=-25212 system_pid=42 system_ax=verified",
+            "app_ax=cannot_complete app_status=-25204 system_pid=42 system_ax=verified",
             "frontmost_pid=43 frontmost_bundle=unknown query_pid=42",
         ])
     }

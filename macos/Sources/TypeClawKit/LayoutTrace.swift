@@ -64,7 +64,7 @@ public final class LayoutTrace {
     }
 
     private var query: (pid_t?, String?, pid_t?)?
-    private var comparison: (pid_t?, FocusFailure?)?
+    private var comparison: (Int32, pid_t?, FocusFailure?)?
 
     public func beginLookup(frontmost: pid_t?, bundle: String?, queryPID: pid_t?) {
         if let query, query == (frontmost, bundle, queryPID) { return }
@@ -73,11 +73,12 @@ public final class LayoutTrace {
         emit("frontmost_pid=\(frontmost ?? 0) frontmost_bundle=\(bundle ?? "unknown") query_pid=\(queryPID ?? 0)")
     }
 
-    public func compareSystem(owner: pid_t?, failure: FocusFailure?) {
-        if let comparison, comparison == (owner, failure) { return }
-        comparison = (owner, failure)
+    public func compareSystem(appStatus: Int32, owner: pid_t?, failure: FocusFailure?) {
+        if let comparison, comparison == (appStatus, owner, failure) { return }
+        comparison = (appStatus, owner, failure)
+        let reason = appStatus == AXError.noValue.rawValue ? "no_value" : "cannot_complete"
         let code = failure?.code ?? "verified"
-        emit("app_ax=no_value app_status=\(AXError.noValue.rawValue) system_pid=\(owner ?? 0) system_ax=\(code)")
+        emit("app_ax=\(reason) app_status=\(appStatus) system_pid=\(owner ?? 0) system_ax=\(code)")
     }
 
     private var last: [Path: State] = [:]

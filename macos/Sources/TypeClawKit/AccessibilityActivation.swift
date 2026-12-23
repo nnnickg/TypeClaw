@@ -10,14 +10,10 @@ public final class AccessibilityActivation {
 
     public init() {}
 
-    public func recordLookup<Element>(_ result: Result<Element, LayoutTrace.FocusFailure>) {
-        // The event tap and activation probe can observe different stages of
-        // the same startup. Neither a timeout nor a late tree grants trust.
-        switch result {
-        case .failure(.lookup(AXError.noValue.rawValue)), .failure(.lookup(AXError.cannotComplete.rawValue)):
-            requiresVerifiedFocus = true
-        default: break
-        }
+    public func recordFallback() {
+        // Even a successful system read means the app's tree was unreliable.
+        // Keep validating subsequent app reads until the next activation.
+        requiresVerifiedFocus = true
     }
 
     public func stopProbing() { worker.invalidate() }
@@ -80,7 +76,10 @@ public final class AccessibilityActivation {
             switch focus(system) {
             case .success(let owner): return owner == pid ? .refresh : .next(step)
             case .failure(.lookup(AXError.noValue.rawValue)): continue
-            case .failure(.lookup(AXError.cannotComplete.rawValue)): return .next(step)
+            case .failure(.lookup(AXError.cannotComplete.rawValue)):
+                // A slow application is not evidence that AX needs enabling.
+                if !system, case .success(let owner) = focus(true), owner == pid { return .refresh }
+                return .next(step)
             case .failure: return .stop
             }
         }

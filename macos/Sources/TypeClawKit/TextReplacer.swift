@@ -6,7 +6,7 @@ import TypeClawFFI
 private let typeClawSyntheticEventMarker: Int64 = 0x5459464c4f57
 
 protocol TypeClawTextEventPosting: AnyObject {
-    func postUnicode(_ text: String) -> Bool
+    func postUnicode(_ text: String, ifCurrent: () -> Bool) -> Bool
 }
 
 enum EditReadback {
@@ -33,12 +33,12 @@ private final class EditFlow {
 }
 
 protocol VerifiedEditRange {
-    func requestSelection() -> Bool
-    func cancelSelection(ifValid: () -> Bool)
+    func requestSelection(ifCurrent: () -> Bool) -> Bool
+    func cancelSelection(ifValid: () -> Bool, ifCurrent: () -> Bool)
     func selectionState() -> EditReadback
     func insertionState(_ text: String) -> EditReadback
     var needsRestoration: Bool { get }
-    func restore(_ text: String) -> Bool
+    func restore(_ text: String, ifCurrent: () -> Bool) -> Bool
     func restoredState(_ text: String) -> EditReadback
 }
 
@@ -59,7 +59,7 @@ public final class TypeClawTextReplacer {
     private let poster: TypeClawTextEventPosting
     private let scheduler: Scheduler
     private var pendingWorkItem: DispatchWorkItem?
-    private var undoSelection: (() -> Void)?
+    private var undoSelection: ((() -> Bool) -> Void)?
     private var generation: UInt64 = 0
 
     public convenience init() {
@@ -75,7 +75,12 @@ public final class TypeClawTextReplacer {
     }
 
     public func cancelPending(reason _: String) {
-        guard pendingWorkItem != nil || undoSelection != nil else { return }
+        // A synchronous provider can reenter us before it returns its first
+        // selection result, when there is no scheduled work to cancel yet.
+        guard pendingWorkItem != nil || undoSelection != nil else {
+            generation &+= 1
+            return
+        }
         invalidate("stale_request")
     }
 
@@ -83,11 +88,12 @@ public final class TypeClawTextReplacer {
         reason: String,
         caret: EditorCaret,
         with text: String,
+        isCurrent: @escaping () -> Bool,
         isStillValid: @escaping () -> Bool,
         didAbandon: @escaping () -> Void,
         didPost: @escaping () -> Void
     ) {
-        replace(reason: reason, range: caret, with: text, isStillValid: isStillValid,
+        replace(reason: reason, range: caret, with: text, isCurrent: isCurrent, isStillValid: isStillValid,
                 didAbandon: didAbandon, didPost: didPost)
     }
 
@@ -95,6 +101,7 @@ public final class TypeClawTextReplacer {
         reason: String,
         range: VerifiedEditRange,
         with text: String,
+        isCurrent: @escaping () -> Bool = { true },
         isStillValid: @escaping () -> Bool,
         didAbandon: @escaping () -> Void = {},
         didPost: @escaping () -> Void = {}
@@ -108,9 +115,13 @@ public final class TypeClawTextReplacer {
             return
         }
 
+        func current() -> Bool {
+            generation == scheduledGeneration && isCurrent()
+        }
+
         func advance() {
             while generation == scheduledGeneration {
-                guard isStillValid(), generation == scheduledGeneration else {
+                guard current(), isStillValid(), current() else {
                     if generation == scheduledGeneration {
                         abandon(reason: "stale_request", didAbandon: didAbandon)
                     }
@@ -120,13 +131,16 @@ public final class TypeClawTextReplacer {
                 let observed: EditReadback
                 switch typeclaw_edit_take(flow.raw) {
                 case UInt8(TC_EDIT_SELECT):
-                    guard range.requestSelection() else {
+                    guard range.requestSelection(ifCurrent: current) else {
                         guard generation == scheduledGeneration else { return }
                         abandon(reason: "selection_failed", didAbandon: didAbandon)
                         return
                     }
                     guard generation == scheduledGeneration else { return }
-                    undoSelection = { range.cancelSelection(ifValid: isStillValid) }
+                    undoSelection = { stillCancelling in
+                        guard isCurrent() else { return }
+                        range.cancelSelection(ifValid: isStillValid, ifCurrent: { stillCancelling() && isCurrent() })
+                    }
                     continue
                 case UInt8(TC_EDIT_CHECK_SELECTION):
                     observed = range.selectionState()
@@ -134,7 +148,7 @@ public final class TypeClawTextReplacer {
                     // Once posted, even a delayed readback must not move the caret.
                     let undo = undoSelection
                     undoSelection = nil
-                    guard measured("replacement.postUnicode", { poster.postUnicode(text) }) else {
+                    guard measured("replacement.postUnicode", { poster.postUnicode(text, ifCurrent: current) }) else {
                         guard generation == scheduledGeneration else { return }
                         undoSelection = undo
                         abandon(reason: "edit_failed", didAbandon: didAbandon)
@@ -144,7 +158,7 @@ public final class TypeClawTextReplacer {
                 case UInt8(TC_EDIT_CHECK_WRITE):
                     observed = range.insertionState(text)
                 case UInt8(TC_EDIT_RESTORE):
-                    guard range.restore(text) else {
+                    guard range.restore(text, ifCurrent: current) else {
                         guard generation == scheduledGeneration else { return }
                         abandon(reason: "restore_failed", didAbandon: didAbandon)
                         return
@@ -186,8 +200,9 @@ public final class TypeClawTextReplacer {
     }
 
     private func abandon(reason: String, didAbandon: () -> Void) {
+        let cancellation = generation &+ 1
         invalidate(reason)
-        didAbandon()
+        if generation == cancellation { didAbandon() }
     }
 
     private func invalidate(_ reason: String) {
@@ -199,7 +214,8 @@ public final class TypeClawTextReplacer {
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         generation &+= 1
-        undo?()
+        let cancellation = generation
+        undo? { generation == cancellation }
     }
 
     private func measured<T>(_ name: String, _ body: () -> T) -> T {
@@ -225,7 +241,7 @@ final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
 
     init() {}
 
-    func postUnicode(_ text: String) -> Bool {
+    func postUnicode(_ text: String, ifCurrent: () -> Bool) -> Bool {
         let units = Array(text.utf16)
         guard !units.isEmpty,
               let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
@@ -251,6 +267,7 @@ final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
                 unicodeString: baseAddress
             )
         }
+        guard ifCurrent() else { return false }
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
         return true

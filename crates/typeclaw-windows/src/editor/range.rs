@@ -523,11 +523,16 @@ impl Position {
         }
     }
 
-    pub fn restore_original(&self, field: &Field) -> Result<(), Reason> {
+    pub fn restore_original(
+        &self,
+        field: &Field,
+        check: impl FnOnce() -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
         field.writable(&self.point)?;
         if !collapsed(&self.point)? {
             return Err(Reason::StaleRequest);
         }
+        check()?;
         unsafe { self.point.Select().map_err(|_| Reason::EditFailed(0)) }
     }
 

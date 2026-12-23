@@ -249,6 +249,91 @@ final class TextReplacerTests: XCTestCase {
         }
     }
 
+    func testNewInputAtTheLastMutationCheckPreventsStaleWritesAndCleanup() {
+        for stage in ["select", "post", "restore"] {
+            let input = InputDelivery()
+            let initial = input.revision
+            let editor = EventPoster()
+            editor.needsRestoration = true
+            let sent = expectation(description: stage)
+            editor.beforeMutation = { operation in
+                if operation == stage {
+                    input.submit(TapInput(type: .keyDown, keyCode: 0, flags: [])) { _ in sent.fulfill() }
+                }
+            }
+            immediateReplacer(poster: editor).replace(
+                reason: "test", range: editor, with: "test",
+                isCurrent: { input.revision == initial }, isStillValid: { true },
+                didPost: { XCTFail("switched after stale \(stage)") })
+            wait(for: [sent], timeout: 1)
+            XCTAssertEqual(editor.selections, stage == "select" ? 0 : 1)
+            XCTAssertEqual(editor.postedText.count, stage == "restore" ? 1 : 0)
+            XCTAssertEqual(editor.restores, 0)
+            XCTAssertEqual(editor.cancellations, 0)
+        }
+    }
+
+    func testReentrantCancellationBeforeFirstSelection() {
+        let editor = EventPoster()
+        let replacer = immediateReplacer(poster: editor)
+        editor.beforeMutation = { [weak replacer] _ in replacer?.cancelPending(reason: "focus") }
+        replacer.replace(reason: "test", range: editor, with: "test", isStillValid: { true })
+        XCTAssertEqual(editor.selections, 0)
+        XCTAssertTrue(editor.postedText.isEmpty)
+    }
+
+    func testNewTransactionDuringCleanupOwnsItsSelection() {
+        let editor = EventPoster()
+        editor.selectionReads = [.pending, .pending]
+        let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, _ in })
+        replacer.replace(reason: "old", range: editor, with: "test", isStillValid: { true })
+        editor.duringCleanup = { [weak editor] in
+            guard let editor else { return }
+            editor.duringCleanup = nil
+            replacer.replace(reason: "fresh", range: editor, with: "test", isStillValid: { true })
+        }
+        replacer.cancelPending(reason: "timeout")
+        XCTAssertEqual(editor.selections, 2)
+        XCTAssertEqual(editor.cancellations, 0)
+        replacer.cancelPending(reason: "timeout")
+        XCTAssertEqual(editor.cancellations, 1)
+    }
+
+    func testStaleCancellationCannotCollapseEvenTheSameReselectedRange() {
+        for sameRange in [false, true] {
+            let delivery = InputDelivery()
+            let initial = delivery.revision
+            let editor = EventPoster()
+            editor.selectionReads = [.pending]
+            var retry: DispatchWorkItem?
+            let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in retry = item })
+            replacer.replace(reason: "test", range: editor, with: "test",
+                             isCurrent: { delivery.revision == initial }, isStillValid: { true },
+                             didPost: { XCTFail("stale switch") })
+            XCTAssertEqual(editor.selections, 1)
+            let click = expectation(description: "click delivered on main")
+            var readStarted = false
+            editor.duringCleanup = { [weak editor] in
+                readStarted = true
+                let sent = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                    delivery.submit(TapInput(type: .leftMouseDown, keyCode: 0, flags: [])) { _ in
+                        click.fulfill()
+                    }
+                    sent.signal()
+                }
+                XCTAssertEqual(sent.wait(timeout: .now() + 1), .success)
+                editor?.ownsRange = sameRange
+            }
+            replacer.cancelPending(reason: "timeout")
+            retry?.perform()
+            XCTAssertTrue(readStarted)
+            wait(for: [click], timeout: 2)
+            XCTAssertEqual(editor.cancellations, 0)
+            XCTAssertTrue(editor.postedText.isEmpty)
+        }
+    }
+
     func testSharedEditContract() throws {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -292,6 +377,8 @@ private final class EventPoster: TypeClawTextEventPosting, VerifiedEditRange {
     var selections = 0
     var cancellations = 0
     var ownsRange = true
+    var duringCleanup: (() -> Void)?
+    var beforeMutation: ((String) -> Void)?
     var restores = 0
     var selectionReads: [EditReadback] = [.confirmed]
     var insertionReads: [EditReadback] = [.confirmed]
@@ -302,21 +389,32 @@ private final class EventPoster: TypeClawTextEventPosting, VerifiedEditRange {
     func selectionState() -> EditReadback { selectionReads.removeFirst() }
     func insertionState(_ text: String) -> EditReadback { insertionReads.removeFirst() }
     func restoredState(_ text: String) -> EditReadback { restorationReads.removeFirst() }
-    func restore(_ text: String) -> Bool {
+    func restore(_ text: String, ifCurrent: () -> Bool) -> Bool {
+        beforeMutation?("restore")
+        guard ifCurrent() else { return false }
         restores += 1
         return true
     }
 
-    func requestSelection() -> Bool {
+    func requestSelection(ifCurrent: () -> Bool) -> Bool {
+        beforeMutation?("select")
+        guard ifCurrent() else { return false }
         selections += 1
         return selectionResult
     }
 
-    func cancelSelection(ifValid: () -> Bool) {
-        if ifValid() && ownsRange { cancellations += 1 }
+    func cancelSelection(ifValid: () -> Bool, ifCurrent: () -> Bool) {
+        guard ifValid() else { return }
+        let prior = CFRange(location: 0, length: 4)
+        EditorCaret.collapseOwnedSelection(prior, selection: {
+            duringCleanup?()
+            return ownsRange ? prior : CFRange(location: 1, length: 2)
+        }, ifCurrent: ifCurrent) { cancellations += 1 }
     }
 
-    func postUnicode(_ text: String) -> Bool {
+    func postUnicode(_ text: String, ifCurrent: () -> Bool) -> Bool {
+        beforeMutation?("post")
+        guard ifCurrent() else { return false }
         postedText.append(text)
         return unicodeResult
     }

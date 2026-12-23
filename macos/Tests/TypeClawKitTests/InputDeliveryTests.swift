@@ -1,0 +1,101 @@
+import Carbon
+import XCTest
+@testable import TypeClawKit
+
+final class InputDeliveryTests: XCTestCase {
+    private let key = TapInput(type: .keyDown, keyCode: 0, flags: [])
+
+    func testFocusBoundaryDiscardsUndeliveredInputAndAllowsFreshEvents() {
+        let input = InputDelivery()
+        let old = input.revision
+        input.submit(key) { _ in XCTFail("crossed focus boundary") }
+        XCTAssertNil(input.revision)
+        input.invalidate()
+        XCTAssertNotEqual(old, input.revision)
+        let done = expectation(description: "fresh input")
+        input.submit(key) { event in
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertNotNil(event)
+            XCTAssertNotNil(input.revision)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+    }
+
+    func testOnlyTailOfBurstCanEditAndShiftDoesNotCancelIt() {
+        let input = InputDelivery()
+        let done = expectation(description: "ordered main-thread events")
+        var seen = [UInt16]()
+        for code: UInt16 in 1...5 {
+            input.submit(TapInput(type: .keyDown, keyCode: code, flags: [])) { event in
+                seen.append(event!.keyCode)
+                XCTAssertEqual(input.revision != nil, code == 5)
+            }
+        }
+        input.submit(TapInput(type: .flagsChanged, keyCode: UInt16(kVK_Shift), flags: .maskShift)) { _ in
+            XCTAssertNotNil(input.revision)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(seen, [1, 2, 3, 4, 5])
+    }
+
+    func testOverflowCancelsOldBurstOnceThenAcceptsNewInput() {
+        let input = InputDelivery()
+        let done = expectation(description: "reset")
+        let old = input.revision
+        for _ in 0..<100 {
+            input.submit(key) { event in
+                XCTAssertNil(event)
+                XCTAssertNotEqual(input.revision, old)
+                done.fulfill()
+            }
+        }
+        wait(for: [done], timeout: 2)
+        let fresh = expectation(description: "next input")
+        input.submit(key) { event in
+            XCTAssertNotNil(event)
+            fresh.fulfill()
+        }
+        wait(for: [fresh], timeout: 2)
+    }
+
+    func testStalledMainThreadCannotReplayExpiredInput() {
+        let input = InputDelivery()
+        let reset = expectation(description: "one expiry boundary")
+        for _ in 0..<3 {
+            input.submit(key) { event in
+                XCTAssertNil(event)
+                reset.fulfill()
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.26)
+        wait(for: [reset], timeout: 1)
+        XCTAssertNotNil(input.revision)
+    }
+
+    func testNewInputWhileProviderIsBlockedCannotAuthorizeOldResult() {
+        let input = InputDelivery()
+        let worker = AccessibilityRefresh(qos: .userInitiated)
+        let revision = input.revision
+        let started = expectation(description: "worker started")
+        let release = DispatchSemaphore(value: 0)
+        let delivered = expectation(description: "keyboard still responsive")
+        let returned = expectation(description: "provider returned")
+        worker.request(after: 0, read: {
+            XCTAssertFalse(Thread.isMainThread)
+            started.fulfill()
+            return release.wait(timeout: .now() + 2) == .success
+        }, apply: { completed in
+            XCTAssertTrue(completed)
+            XCTAssertNotEqual(input.revision, revision)
+            returned.fulfill()
+        })
+        wait(for: [started], timeout: 1)
+        input.submit(key) { _ in
+            delivered.fulfill()
+            release.signal()
+        }
+        wait(for: [delivered, returned], timeout: 3, enforceOrder: true)
+    }
+}

@@ -33,6 +33,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
+          # CFBundleVersion includes the commit count of the tagged revision.
+          fetch-depth: 0
 
       - name: Configure Paths
         run: |
@@ -80,7 +82,8 @@ jobs:
           APP_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$RELEASE_BUILD_DIR/TypeClaw.app/Contents/Info.plist")"
           BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$RELEASE_BUILD_DIR/TypeClaw.app/Contents/Info.plist")"
           test "$APP_VERSION" = "${RELEASE_TAG#v}"
-          test "$BUNDLE_VERSION" != "1"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$BUNDLE_VERSION" = "$(./scripts/typeclaw-bundle-version.sh)"
           echo "$APP_VERSION"
           echo "$BUNDLE_VERSION"
           shasum -a 256 "$RELEASE_ZIP" | tee "$RELEASE_ZIP.sha256"

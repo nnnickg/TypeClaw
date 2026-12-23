@@ -2,14 +2,16 @@ import Foundation
 
 // Main-thread state. Only the snapshot read runs on the serial AX queue.
 public final class AccessibilityRefresh {
-    private let queue = DispatchQueue(label: "io.github.nnnickg.typeclaw.host-refresh", qos: .utility)
+    private let queue: DispatchQueue
     private var pending: DispatchWorkItem?
     public private(set) var generation: UInt64 = 0
     public var isPending: Bool { pending != nil }
     private var missedLetters = 0
     private var source: UInt64 = 0
 
-    public init() {}
+    public init(qos: DispatchQoS = .utility) {
+        queue = DispatchQueue(label: "io.github.nnnickg.typeclaw.host-refresh", qos: qos)
+    }
 
     public static func needsActivation(
         frontmost: pid_t, observed: pid_t?, hasContext: Bool, refreshing: Bool

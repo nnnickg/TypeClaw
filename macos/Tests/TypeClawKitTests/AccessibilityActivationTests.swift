@@ -38,22 +38,25 @@ final class AccessibilityActivationTests: XCTestCase {
         XCTAssertEqual(probe(check, [.success(42)]), .refresh)
         XCTAssertEqual(probe(check, [missing, .success(42)]), .refresh)
         XCTAssertEqual(probe(check, [missing, .success(9)]), .next(check))
-        XCTAssertEqual(probe(check, [.failure(.lookup(AXError.cannotComplete.rawValue))]), .next(check))
+        let busy = Reading.failure(.lookup(AXError.cannotComplete.rawValue))
+        XCTAssertEqual(probe(check, [busy, .success(42)]), .refresh)
+        XCTAssertEqual(probe(check, [busy, .success(9)]), .next(check))
+        XCTAssertEqual(probe(check, [busy, missing]), .next(check))
+        XCTAssertEqual(probe(check, [busy, busy]), .next(check))
+        XCTAssertEqual(probe(check, [missing, busy]), .next(check))
         XCTAssertEqual(probe(check, [missing, .failure(.invalidElement)]), .stop)
         XCTAssertEqual(probe(check, [missing, missing], framework: false), .stop)
         XCTAssertEqual(probe(.enhanced(manualEnabled: true), [missing, missing], framework: false), .next(.poll))
     }
 
-    func testLiveLookupFailureRequiresVerificationForTheRestOfTheActivation() {
+    func testSystemFallbackRequiresVerificationForTheRestOfTheActivation() {
         let activation = Activation()
-        for status in [AXError.cannotComplete, AXError.noValue] {
-            XCTAssertFalse(activation.requiresVerifiedFocus)
-            activation.recordLookup(Reading.failure(.lookup(status.rawValue)))
-            activation.recordLookup(Reading.success(42))
-            activation.stopProbing()
-            XCTAssertTrue(activation.requiresVerifiedFocus)
-            activation.reset()
-        }
+        XCTAssertFalse(activation.requiresVerifiedFocus)
+        activation.recordFallback()
+        activation.stopProbing()
+        XCTAssertTrue(activation.requiresVerifiedFocus)
+        activation.reset()
+        XCTAssertFalse(activation.requiresVerifiedFocus)
     }
 
     func testLateFocusWithoutObserverRefreshesOnceOnMainThread() {

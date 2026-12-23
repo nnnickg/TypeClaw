@@ -160,11 +160,7 @@ impl Edit<'_> {
                     }
                     Ok(())
                 },
-                || {
-                    self.request.same_context() == Ok(self.field.hwnd)
-                        && editable(self.field.hwnd).is_some()
-                        && self.request.same_context() == Ok(self.field.hwnd)
-                },
+                || self.request.unchanged_input() == Ok(self.field.hwnd),
             )?;
         } else {
             let window = self.field.office.as_ref().ok_or(Reason::NoRange)?;
@@ -571,9 +567,10 @@ impl Edit<'_> {
         selection: &IUIAutomationTextRange,
         text: &str,
     ) -> Result<(), Reason> {
-        // A new letter invalidates a write, not ownership of an unchanged
-        // selection. Focus, boundary, source and user selection still win.
-        let identity = || self.field.validate_identity(self.request);
+        let identity = || {
+            self.request.unchanged_input()?;
+            self.field.validate_identity(self.request)
+        };
         crate::readback::wait(
             Reason::NoRange,
             || {
@@ -582,10 +579,11 @@ impl Edit<'_> {
             },
             std::thread::sleep,
         )?;
-        identity()?;
-        confirm_selection(self.field, selection, text)?;
-        self.request.same_context()?;
-        before.restore_original(self.field)?;
+        before.restore_original(self.field, || {
+            identity()?;
+            confirm_selection(self.field, selection, text)?;
+            self.request.unchanged_input().map(|_| ())
+        })?;
         crate::readback::wait(
             Reason::NoRange,
             || {
