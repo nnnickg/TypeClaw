@@ -6,6 +6,8 @@ public final class AccessibilityRefresh {
     private var pending: DispatchWorkItem?
     public private(set) var generation: UInt64 = 0
     public var isPending: Bool { pending != nil }
+    private var missedLetters = 0
+    private var source: UInt64 = 0
 
     public init() {}
 
@@ -19,6 +21,25 @@ public final class AccessibilityRefresh {
         pending?.cancel()
         pending = nil
         generation &+= 1
+        discardPrefix()
+    }
+
+    // The pending field may be protected. Keep no text or key identities.
+    public func missedLetter(source: UInt64) {
+        guard isPending, source != 0 else { discardPrefix(); return }
+        if self.source != source { discardPrefix() }
+        self.source = source
+        missedLetters += 1
+    }
+
+    public func discardPrefix() {
+        source = 0
+        missedLetters = 0
+    }
+
+    public func takePrefix(source: @autoclosure () -> UInt64) -> Int {
+        defer { discardPrefix() }
+        return missedLetters > 0 && self.source == source() ? missedLetters : 0
     }
 
     public func request<Snapshot>(

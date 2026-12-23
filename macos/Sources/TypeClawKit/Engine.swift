@@ -102,6 +102,11 @@ public final class TypeClawEngine {
     public var pendingDeleteCount: Int { Int(typeclaw_engine_pending_replacement_delete_count(raw)) }
     public var queuedAutomatic: Bool { typeclaw_engine_queued_automatic(raw) != 0 }
 
+    @discardableResult
+    public func recoverPrefix(_ units: [UInt16], caret: Int, missed: Int) -> Bool {
+        typeclaw_engine_recover_prefix(raw, units, units.count, caret, missed) != 0
+    }
+
     public func correctionDelay(intervalUs: UInt64) -> Int {
         Int(typeclaw_engine_delay_ms(raw, intervalUs))
     }

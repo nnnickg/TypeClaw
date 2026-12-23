@@ -142,6 +142,54 @@ impl Typing {
         }
     }
 
+    /// Seed only a complete, unambiguous prefix after the host verifies a
+    /// newly focused field. Never emit an edit or change the active source.
+    pub fn recover_prefix(
+        &mut self,
+        engine: &mut Engine,
+        sample: &Snapshot,
+        missed: usize,
+    ) -> bool {
+        let policy = engine.host_context();
+        if policy.bypasses_engine()
+            || policy.automatic_switching_disabled
+            || missed == 0
+            || missed > engine.config().max_token_len
+            || engine.token_len() != 0
+            || !matches!(self.plan, Plan::None)
+            || self.edited
+            || self.trailing != 0
+        {
+            return false;
+        }
+        let Some(pair) = self.pair() else {
+            return false;
+        };
+        let Some(word) = sample.word(missed) else {
+            return false;
+        };
+        if word.trailing != 0
+            || word.text.encode_utf16().count() != missed
+            || engine.current_layout() != pair.active.layout
+        {
+            return false;
+        }
+        for (i, ch) in word.text.chars().enumerate() {
+            let Some(stroke) = pair.edited_stroke(ch) else {
+                engine.reset_layout(pair.active.layout);
+                return false;
+            };
+            engine.observe_stroke(pair, stroke);
+            if engine.token_len() != i + 1 {
+                engine.reset_layout(pair.active.layout);
+                return false;
+            }
+            // A prefix can already score highly. Wait for a verified new key.
+            engine.resume_uncommitted_token(pair.active.layout);
+        }
+        true
+    }
+
     // Include a boundary character beyond the longest token and any
     // already typed delimiter. Both editor reads use this same radius.
     pub fn sample_radius(&self, engine: &Engine) -> usize {

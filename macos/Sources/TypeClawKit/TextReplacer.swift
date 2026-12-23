@@ -34,6 +34,7 @@ private final class EditFlow {
 
 protocol VerifiedEditRange {
     func requestSelection() -> Bool
+    func cancelSelection(ifValid: () -> Bool)
     func selectionState() -> EditReadback
     func insertionState(_ text: String) -> EditReadback
     var needsRestoration: Bool { get }
@@ -58,6 +59,7 @@ public final class TypeClawTextReplacer {
     private let poster: TypeClawTextEventPosting
     private let scheduler: Scheduler
     private var pendingWorkItem: DispatchWorkItem?
+    private var undoSelection: (() -> Void)?
     private var generation: UInt64 = 0
 
     public convenience init() {
@@ -73,7 +75,7 @@ public final class TypeClawTextReplacer {
     }
 
     public func cancelPending(reason _: String) {
-        guard pendingWorkItem != nil else { return }
+        guard pendingWorkItem != nil || undoSelection != nil else { return }
         invalidate("stale_request")
     }
 
@@ -123,12 +125,18 @@ public final class TypeClawTextReplacer {
                         abandon(reason: "selection_failed", didAbandon: didAbandon)
                         return
                     }
+                    guard generation == scheduledGeneration else { return }
+                    undoSelection = { range.cancelSelection(ifValid: isStillValid) }
                     continue
                 case UInt8(TC_EDIT_CHECK_SELECTION):
                     observed = range.selectionState()
                 case UInt8(TC_EDIT_WRITE):
+                    // Once posted, even a delayed readback must not move the caret.
+                    let undo = undoSelection
+                    undoSelection = nil
                     guard measured("replacement.postUnicode", { poster.postUnicode(text) }) else {
                         guard generation == scheduledGeneration else { return }
+                        undoSelection = undo
                         abandon(reason: "edit_failed", didAbandon: didAbandon)
                         return
                     }
@@ -172,7 +180,9 @@ public final class TypeClawTextReplacer {
             pendingWorkItem = item
             scheduler(delay, item)
         }
-        enqueue(0)
+        // The agent already deferred and verified this request off the key
+        // callback. Do not yield between consuming its token and selecting.
+        advance()
     }
 
     private func abandon(reason: String, didAbandon: () -> Void) {
@@ -184,9 +194,12 @@ public final class TypeClawTextReplacer {
         if traceEnabled {
             logger.debug("transaction=\(reason, privacy: .public)")
         }
+        let undo = undoSelection
+        undoSelection = nil
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         generation &+= 1
+        undo?()
     }
 
     private func measured<T>(_ name: String, _ body: () -> T) -> T {

@@ -2,6 +2,26 @@ import XCTest
 @testable import TypeClawKit
 
 final class AccessibilityRefreshTests: XCTestCase {
+    func testMissedLettersBelongToOneRefreshAndOneSource() {
+        let refresh = AccessibilityRefresh()
+        refresh.missedLetter(source: 1)
+        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+        defer { refresh.invalidate() }
+        refresh.missedLetter(source: 1)
+        XCTAssertEqual(refresh.takePrefix(source: 2), 0)
+        refresh.missedLetter(source: 1)
+        refresh.missedLetter(source: 1)
+        XCTAssertEqual(refresh.takePrefix(source: 1), 2)
+        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        refresh.missedLetter(source: 1)
+        refresh.discardPrefix()
+        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        refresh.missedLetter(source: 1)
+        refresh.invalidate()
+        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+    }
+
     func testMissedActivationOrLostContextRecoversWithoutAnotherAppSwitch() {
         for pending in [false, true] {
             XCTAssertTrue(AccessibilityRefresh.needsActivation(

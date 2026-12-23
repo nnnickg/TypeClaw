@@ -347,7 +347,7 @@ private final class TypeClawAgent: NSObject {
     fileprivate func handleAccessibilityNotification(_ observer: AXObserver, _ notificationName: String) {
         guard let current = accessibilityObserver, observer === current else { return }
         invalidateHostContext(reason: notificationName)
-        requestAccessibilityRefresh(reason: notificationName, force: false)
+        requestAccessibilityRefresh(reason: notificationName, force: true)
     }
 
     private func processKey(_ event: CGEvent) {
@@ -374,6 +374,13 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled {
+            if currentReplacementFocus == nil, !hostContext.secureInput,
+               accessibilityRefresh.isPending, !shouldBypassHost(flags),
+               TypeClawMacKeyCode.physicalKeyIndex(for: keyCode) != nil {
+                accessibilityRefresh.missedLetter(source: sourceSwitcher.current)
+            } else {
+                accessibilityRefresh.discardPrefix()
+            }
             traceBlocked(.automatic, hostContext)
             engine.resetToken()
             return
@@ -464,6 +471,7 @@ private final class TypeClawAgent: NSObject {
         let isShiftLikeKey =
             keyCode == kVK_Shift || keyCode == kVK_RightShift || keyCode == kVK_CapsLock
         if !isShiftLikeKey {
+            accessibilityRefresh.discardPrefix()
             if (keyCode == kVK_Option || keyCode == kVK_RightOption), event.flags.contains(.maskAlternate),
                let pending = pendingSelection, pending.focus == currentReplacementFocus,
                inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
@@ -474,12 +482,12 @@ private final class TypeClawAgent: NSObject {
         }
 
         let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
-        guard syncLayoutWithCurrentInputSource(path: isOptionKey ? .manual : .context) else { return }
         guard isOptionKey else {
             engine.forgetToggle()
             cancelPendingManualSwitch()
             return
         }
+        guard syncLayoutWithCurrentInputSource(path: .manual) else { return }
 
         let optionDown = event.flags.contains(.maskAlternate)
         let nonOptionModifiers: CGEventFlags = event.flags
@@ -569,7 +577,8 @@ private final class TypeClawAgent: NSObject {
     private func scheduleInputSourceSelection(
         focus: ReplacementFocus,
         source: String,
-        replacementGeneration capturedReplacementGeneration: UInt64
+        replacementGeneration capturedReplacementGeneration: UInt64,
+        retry: (sample: EditorSample, delay: Int)? = nil
     ) {
         pendingSelection?.work.cancel()
         inputSourceSelectionGeneration &+= 1
@@ -582,17 +591,19 @@ private final class TypeClawAgent: NSObject {
             }
 
             self.pendingSelection = nil
+            guard self.engineSwitchAwaitingSelection else { return }
             self.completeInputSourceSelection(
                 focus: focus,
                 source: source,
-                replacementGeneration: capturedReplacementGeneration
+                replacementGeneration: capturedReplacementGeneration,
+                previous: retry?.sample
             )
         }
         pendingSelection = (workItem, focus)
         // Avoid selecting a prefix during a burst. Leave normal typing and
         // manual taps on the original short delay.
         let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
-        let delay = engine.correctionDelay(intervalUs: UInt64(gap * 1_000_000))
+        let delay = retry?.delay ?? engine.correctionDelay(intervalUs: UInt64(gap * 1_000_000))
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: workItem)
     }
 
@@ -600,7 +611,7 @@ private final class TypeClawAgent: NSObject {
         focus: ReplacementFocus,
         source: String,
         replacementGeneration capturedReplacementGeneration: UInt64,
-        previous: EditorSample? = nil
+        previous: EditorSample?
     ) {
         guard capturedReplacementGeneration == replacementGeneration else { return }
         guard replacementFocusIsStillValid(focus), let field = sourceSwitcher.field,
@@ -611,11 +622,12 @@ private final class TypeClawAgent: NSObject {
         }
         let check = engine.prepareEdit(sample.units, caret: sample.caret, retry: previous != nil)
         if check.retry_ms > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) { [weak self] in
-                guard let self, self.engineSwitchAwaitingSelection else { return }
-                self.completeInputSourceSelection(focus: focus, source: source,
-                    replacementGeneration: capturedReplacementGeneration, previous: sample)
-            }
+            // A delayed caret is still pre-selection. Let the next key cancel
+            // this read and extend the token just like the initial wait.
+            scheduleInputSourceSelection(
+                focus: focus, source: source, replacementGeneration: capturedReplacementGeneration,
+                retry: (sample, Int(check.retry_ms))
+            )
             return
         }
         guard check.ready != 0 else {
@@ -783,6 +795,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     fileprivate func handleInputSourceChangedNotification(reload: Bool) {
+        accessibilityRefresh.discardPrefix()
         if reload { sourceSwitcher.reload() }
         syncLayoutWithCurrentInputSource()
     }
@@ -1134,14 +1147,22 @@ private final class TypeClawAgent: NSObject {
             hostPolicyLogKey = logKey
         }
 
+        let missed = accessibilityRefresh.takePrefix(source: sourceSwitcher.current)
         cachedHostContextSnapshot = resolved.snapshot
         policyElement = resolved.element
         currentReplacementFocus = ReplacementFocus(resolved)
         if !resolved.snapshot.automaticProcessingDisabled {
             // Enabling accessibility can replace the initially bound element
             // before focus notifications have been registered.
-            if syncLayoutWithCurrentInputSource(verifyField: true), policyElement != nil {
+            if syncLayoutWithCurrentInputSource(verifyField: true), let field = policyElement {
                 accessibilityActivation.stopProbing()
+                if missed > 0, !resolved.policy.automaticProcessingDisabled,
+                   sourceSwitcher.unchanged(field),
+                   let sample = EditorCaret.capturePrefix(field, pid: resolved.pid, radius: engine.sampleRadius),
+                   case .success(let current) = focusedEditor(), CFEqual(current, field),
+                   sourceSwitcher.unchanged(field) {
+                    engine.recoverPrefix(sample.units, caret: sample.caret, missed: missed)
+                }
             }
         }
     }
@@ -1449,11 +1470,13 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func cancelPendingReplacement(reason: String, clearsManualToggle: Bool = true) {
+        // Give an uncommitted selection one chance to prove ownership before
+        // expiring the generation used by its live validation closure.
+        textReplacer.cancelPending(reason: reason)
         replacementGeneration &+= 1
         if clearsManualToggle {
             engine.forgetToggle()
         }
-        textReplacer.cancelPending(reason: reason)
         abandonPendingLayoutSwitch(reason: reason)
     }
 

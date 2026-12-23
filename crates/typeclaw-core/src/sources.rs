@@ -68,7 +68,12 @@ impl Pair {
     /// An editor snapshot has no modifier history. Accept a character only
     /// when every possible native stroke agrees on its destination.
     pub fn convert_edited_char(&self, ch: char) -> Option<char> {
+        self.edited_stroke(ch).and_then(|s| self.target.output(s))
+    }
+
+    pub(crate) fn edited_stroke(&self, ch: char) -> Option<Stroke> {
         let mut converted = None;
+        let mut matched = None;
         for (index, &value) in self.active.map.iter().enumerate() {
             if value != ch as u32 {
                 continue;
@@ -88,8 +93,9 @@ impl Pair {
                 return None;
             }
             converted = Some(output);
+            matched = Some(stroke);
         }
-        converted
+        matched
     }
 
     pub(crate) fn render(&self, stroke: Stroke) -> Option<(char, char)> {

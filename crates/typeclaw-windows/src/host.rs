@@ -147,6 +147,10 @@ impl Request {
         Ok(candidate)
     }
 
+    pub fn superseded_in_context(&self) -> bool {
+        GENERATION.load(Ordering::Acquire) != self.generation && self.same_context().is_ok()
+    }
+
     pub fn current(&self) -> Result<HWND, Reason> {
         let hwnd = self.same_context()?;
         if GENERATION.load(Ordering::Acquire) != self.generation

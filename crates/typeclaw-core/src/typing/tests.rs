@@ -198,6 +198,56 @@ fn press(typing: &mut Typing, engine: &mut Engine, keys: &[PhysicalKey]) {
 }
 
 #[test]
+fn recovered_prefix_needs_new_input_in_the_same_field() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair.clone()));
+    let sample = Snapshot::new("before ghsd".into(), "");
+    assert!(typing.recover_prefix(&mut engine, &sample, 4));
+    assert!(typing.pending().is_none());
+    assert!(!typing.recover_prefix(&mut engine, &sample, 4));
+    press(&mut typing, &mut engine, &[B, N]);
+    assert!(typing.verify_word(&engine, "ghsdbn", 0, false));
+    assert!(typing.queued_automatic());
+    assert!(!typing.recover_prefix(&mut engine, &sample, 4));
+    assert_eq!(typing.submit().unwrap().text, "привіт");
+    assert!(!typing.queued_automatic());
+    typing.reset(&mut engine);
+    assert!(typing.recover_prefix(&mut engine, &sample, 4));
+    typing.bind(&mut engine, 2, Some(pair));
+    assert_eq!(engine.token_len(), 0);
+}
+
+#[test]
+fn prefix_rejects_partial_words_and_restricted_contexts_without_leaking_state() {
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    for (left, right, missed) in [
+        ("", "", 0),
+        ("xgh", "", 2),
+        ("gh", "s", 3),
+        ("g😀", "", 3),
+        ("g1", "", 2),
+        ("gh", "", 3),
+    ] {
+        assert!(!typing.recover_prefix(&mut engine, &Snapshot::new(left.into(), right), missed));
+        assert_eq!(engine.token_len(), 0);
+        assert!(typing.pending().is_none());
+    }
+    for secure_input in [false, true] {
+        engine.set_host_context(crate::HostContext {
+            secure_input,
+            automatic_switching_disabled: !secure_input,
+            ..Default::default()
+        });
+        assert!(!typing.recover_prefix(&mut engine, &Snapshot::new("gh".into(), ""), 2));
+        assert_eq!(engine.token_len(), 0);
+    }
+}
+
+#[test]
 fn edit_after_automatic_switch_and_coalesced_burst() {
     use PhysicalKey::*;
     let (mut engine, pair) = fixture().unwrap();

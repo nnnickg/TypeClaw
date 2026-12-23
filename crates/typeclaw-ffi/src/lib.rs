@@ -371,6 +371,39 @@ pub unsafe extern "C" fn typeclaw_sources_bind(
     })
 }
 
+/// Seed a verified partial word without authorizing an edit.
+/// # Safety
+/// The engine must be live and exclusively borrowed. The sample must contain
+/// count readable UTF-16 units from the currently bound field.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_recover_prefix(
+    engine: *mut TcEngine,
+    sample: *const u16,
+    count: usize,
+    caret: usize,
+    missed: usize,
+) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        let radius = e.typing.sample_radius(&e.engine);
+        if !e.native
+            || sample.is_null()
+            || caret > count
+            || caret > radius
+            || count - caret > radius
+        {
+            return 0;
+        }
+        let units = unsafe { std::slice::from_raw_parts(sample, count) };
+        let Some(snapshot) = Snapshot::from_utf16(units, caret) else {
+            return 0;
+        };
+        u8::from(e.typing.recover_prefix(&mut e.engine, &snapshot, missed))
+    })
+}
+
 /// # Safety
 /// The engine must be live.
 #[unsafe(no_mangle)]

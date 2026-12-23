@@ -147,6 +147,55 @@ final class KeyboardSourceTests: XCTestCase {
         }
     }
 
+    func testVerifiedPrefixNeedsNewInputAndCannotFollowFocus() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        for missed in 1...4 {
+            XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+            let sample = Array(("before " + "ghsd".prefix(missed)).utf16)
+            XCTAssertTrue(engine.recoverPrefix(sample, caret: sample.count, missed: missed))
+            XCTAssertFalse(engine.queuedAutomatic)
+            XCTAssertEqual(try engine.currentLayout, .english)
+            for key in [UInt8(6), 7, 18, 3, 1, 13].dropFirst(missed) {
+                _ = try engine.observe(physicalKey: key)
+            }
+            XCTAssertTrue(engine.queuedAutomatic)
+            XCTAssertEqual(engine.prepareEdit(Array("before ghsdbn".utf16), caret: 13).ready, 1)
+            XCTAssertEqual(engine.takePendingReplacement()?.text, "привіт")
+            engine.resetToken()
+            XCTAssertTrue(engine.recoverPrefix(sample, caret: sample.count, missed: missed))
+            XCTAssertEqual(engine.bindSource(context: 2, active: 1), 2)
+            XCTAssertEqual(engine.tokenLength, 0)
+        }
+    }
+
+    func testTypingDuringDelayedCaretReadExtendsOnlyTheSameField() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        for nextField: UInt64 in [1, 2] {
+            XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+            engine.resetToken()
+            for key: UInt8 in [6, 7, 18, 3] { _ = try engine.observe(physicalKey: key) }
+            XCTAssertGreaterThan(engine.prepareEdit(Array("ghs".utf16), caret: 3).retry_ms, 0)
+            XCTAssertTrue(engine.queuedAutomatic)
+            XCTAssertEqual(engine.bindSource(context: nextField, active: 1), 2)
+            for key: UInt8 in [1, 13] { _ = try engine.observe(physicalKey: key) }
+            let check = engine.prepareEdit(Array("ghsdbn".utf16), caret: 6)
+            if nextField == 1 {
+                XCTAssertEqual(check.ready, 1)
+                XCTAssertEqual(engine.takePendingReplacement()?.text, "привіт")
+            } else {
+                XCTAssertEqual(check.ready, 0)
+                XCTAssertEqual(engine.tokenLength, 2)
+                XCTAssertFalse(engine.queuedAutomatic)
+            }
+        }
+    }
+
     func testAutomaticSpaceAndDelayedCaretUseTheConfirmedSourceForTheNextKey() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()

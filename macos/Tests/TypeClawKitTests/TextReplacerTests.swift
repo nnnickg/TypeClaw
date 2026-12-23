@@ -49,6 +49,7 @@ final class TextReplacerTests: XCTestCase {
 
         XCTAssertEqual(poster.selections, 1)
         XCTAssertTrue(poster.postedText.isEmpty)
+        XCTAssertEqual(poster.cancellations, 0)
         XCTAssertFalse(didPost)
         XCTAssertTrue(didAbandon)
     }
@@ -69,6 +70,7 @@ final class TextReplacerTests: XCTestCase {
             didPost: { didPost = true }
         )
 
+        XCTAssertEqual(poster.cancellations, 1)
         XCTAssertFalse(didPost)
         XCTAssertTrue(didAbandon)
     }
@@ -91,7 +93,7 @@ final class TextReplacerTests: XCTestCase {
         XCTAssertTrue(didAbandon)
     }
 
-    func testCancellationInvalidatesScheduledTransaction() {
+    func testInvalidRequestNeverSelectsOrSchedulesWork() {
         let poster = EventPoster()
         var scheduled: DispatchWorkItem?
         let replacer = TypeClawTextReplacer(
@@ -103,10 +105,9 @@ final class TextReplacerTests: XCTestCase {
             reason: "test",
             range: poster,
             with: "тест",
-            isStillValid: { true }
+            isStillValid: { false }
         )
-        replacer.cancelPending(reason: "newInput")
-        scheduled?.perform()
+        XCTAssertNil(scheduled)
 
         XCTAssertTrue(poster.selections == 0)
         XCTAssertTrue(poster.postedText.isEmpty)
@@ -206,7 +207,7 @@ final class TextReplacerTests: XCTestCase {
         let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
         replacer.replace(reason: "test", range: editor, with: "зщке", isStillValid: { true },
                          didPost: { switches += 1 })
-        queue.removeFirst().perform()
+        XCTAssertTrue(queue.isEmpty)
         replacer.cancelPending(reason: "newInput")
         XCTAssertEqual(editor.postedText, ["зщке"])
         XCTAssertEqual(switches, 1)
@@ -222,10 +223,29 @@ final class TextReplacerTests: XCTestCase {
             let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
             replacer.replace(reason: "test", range: editor, with: "зщке", isStillValid: { true },
                              didPost: { XCTFail("stale switch") })
-            queue.removeFirst().perform()
+            XCTAssertEqual(queue.count, 1)
+            replacer.cancelPending(reason: "newInput")
             replacer.cancelPending(reason: "newInput")
             while !queue.isEmpty { queue.removeFirst().perform() }
             XCTAssertEqual(editor.postedText.count, pendingSelection ? 0 : 1)
+            XCTAssertEqual(editor.cancellations, pendingSelection ? 1 : 0)
+        }
+    }
+
+    func testCancellationDoesNotTouchAnotherFieldOrUserSelection() {
+        for sameField in [false, true] {
+            let editor = EventPoster()
+            editor.selectionReads = [.pending]
+            var valid = true
+            var queue: [DispatchWorkItem] = []
+            let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
+            replacer.replace(reason: "test", range: editor, with: "test", isStillValid: { valid })
+            valid = sameField
+            editor.ownsRange = !sameField
+            replacer.cancelPending(reason: "newInput")
+            queue.forEach { $0.perform() }
+            XCTAssertEqual(editor.cancellations, 0)
+            XCTAssertTrue(editor.postedText.isEmpty)
         }
     }
 
@@ -270,6 +290,8 @@ private final class EventPoster: TypeClawTextEventPosting, VerifiedEditRange {
     var selectionResult = true
     var unicodeResult = true
     var selections = 0
+    var cancellations = 0
+    var ownsRange = true
     var restores = 0
     var selectionReads: [EditReadback] = [.confirmed]
     var insertionReads: [EditReadback] = [.confirmed]
@@ -288,6 +310,10 @@ private final class EventPoster: TypeClawTextEventPosting, VerifiedEditRange {
     func requestSelection() -> Bool {
         selections += 1
         return selectionResult
+    }
+
+    func cancelSelection(ifValid: () -> Bool) {
+        if ifValid() && ownsRange { cancellations += 1 }
     }
 
     func postUnicode(_ text: String) -> Bool {

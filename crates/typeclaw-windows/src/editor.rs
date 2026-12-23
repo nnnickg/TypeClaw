@@ -200,6 +200,18 @@ impl Session {
         self.last_key = None;
     }
 
+    fn failed_edit(
+        &mut self,
+        engine: &mut Engine,
+        reason: Reason,
+        superseded: impl FnOnce() -> bool,
+    ) {
+        if reason == Reason::StaleRequest && self.typing.queued_automatic() && superseded() {
+            return;
+        }
+        self.typing.reset(engine);
+    }
+
     pub fn handle(
         &mut self,
         request: &Request,
@@ -322,13 +334,20 @@ impl Session {
             }
         };
         let result = (|| {
+            // A key arriving during UIA reads can still extend the pending
+            // token. Once submitted, any failure must discard it.
+            trace.stage = Stage::Revalidate;
+            let pending = self
+                .typing
+                .pending()
+                .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+            let verified = edit.revalidate(&before, &word, pending, trace)?;
             let plan = self
                 .typing
                 .submit()
                 .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
             let edited = plan.delete != 0;
-            trace.stage = Stage::Revalidate;
-            let _selection = edit.apply(&before, &word, plan, trace)?;
+            let _selection = edit.apply(verified, &word, plan, trace)?;
             let batch = trace.stage == Stage::BatchCaret;
             trace.replaced = edited;
             trace.stage = Stage::BeforeLayout;
@@ -407,16 +426,14 @@ impl Session {
             request.remember(target, None);
             Ok(edited)
         })();
-        if result.is_err() {
-            self.typing.reset(engine);
-        }
-        if result.is_err() && matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
-            edit.request.remember(request.hkl, None);
-        }
-        if result.is_err()
-            && let Some(t) = crate::timing::METRICS.get()
-        {
-            t.failed.elapsed(request.created);
+        if let Err(reason) = result {
+            if matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
+                edit.request.remember(request.hkl, None);
+            }
+            self.failed_edit(engine, reason, || request.superseded_in_context());
+            if let Some(t) = crate::timing::METRICS.get() {
+                t.failed.elapsed(request.created);
+            }
         }
         result
     }
@@ -425,37 +442,77 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use typeclaw_core::Layout;
+    use typeclaw_core::{
+        EngineConfig, Layout,
+        PhysicalKey::*,
+        data::LanguageBundle,
+        sources::{MAP_LEN, Pair, Source, Stroke, WIDTH},
+    };
     use windows::core::w;
+
+    fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+        let bundle = LanguageBundle::embedded()?;
+        let source = |id, layout| {
+            let mut m = [0; MAP_LEN];
+            for (i, ch) in m.iter_mut().enumerate() {
+                if let Some(key) = typeclaw_core::PhysicalKey::from_index((i % WIDTH) as u8) {
+                    let kb = &bundle.pack(layout).keyboard;
+                    let caps = i / WIDTH >= 2 && kb.render(key, false).is_alphabetic();
+                    *ch = kb.render(key, ((i / WIDTH) & 1 == 1) ^ caps) as u32;
+                }
+            }
+            Source::probe(id, m, &bundle)
+        };
+        let pair = Pair {
+            active: source(1, Layout::English).ok_or("English")?,
+            target: source(2, Layout::Secondary).ok_or("secondary")?,
+        };
+        Ok((Engine::new(EngineConfig::default(), bundle)?, pair))
+    }
+
+    #[test]
+    fn only_an_interrupted_automatic_read_can_resume() -> Result<(), Box<dyn std::error::Error>> {
+        for (submitted, superseded, reason, resume) in [
+            (false, true, Reason::StaleRequest, true),
+            (true, true, Reason::StaleRequest, false),
+            (false, false, Reason::StaleRequest, false),
+            (false, true, Reason::NoRange, false),
+        ] {
+            let (mut engine, pair) = fixture()?;
+            let mut session = Session::default();
+            session.typing.bind(&mut engine, 7, Some(pair));
+            let letter = |key| {
+                Action::Letter(Stroke {
+                    key,
+                    shift: false,
+                    caps: false,
+                })
+            };
+            for key in [G, H, S, D] {
+                session.typing.observe(&mut engine, letter(key));
+            }
+            let sample = typeclaw_core::edit::Snapshot::new("ghsd".into(), "");
+            assert!(session.typing.prepare(&engine, &sample, false).is_ok());
+            if submitted {
+                session.typing.submit().ok_or("submit")?;
+            }
+            session.failed_edit(&mut engine, reason, || superseded);
+            assert_eq!(session.typing.queued_automatic(), resume);
+            for key in [B, N] {
+                session.typing.observe(&mut engine, letter(key));
+            }
+            let complete = typeclaw_core::edit::Snapshot::new("ghsdbn".into(), "");
+            assert_eq!(
+                session.typing.prepare(&engine, &complete, false).is_ok(),
+                resume
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn repeated_taps_survive_missed_caret_reads_but_not_focus_loss()
     -> Result<(), Box<dyn std::error::Error>> {
-        use typeclaw_core::{
-            EngineConfig,
-            PhysicalKey::*,
-            data::LanguageBundle,
-            sources::{MAP_LEN, Pair, Source, Stroke, WIDTH},
-        };
-        fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
-            let bundle = LanguageBundle::embedded()?;
-            let source = |id, layout| {
-                let mut m = [0; MAP_LEN];
-                for (i, ch) in m.iter_mut().enumerate() {
-                    if let Some(key) = typeclaw_core::PhysicalKey::from_index((i % WIDTH) as u8) {
-                        let kb = &bundle.pack(layout).keyboard;
-                        let caps = i / WIDTH >= 2 && kb.render(key, false).is_alphabetic();
-                        *ch = kb.render(key, ((i / WIDTH) & 1 == 1) ^ caps) as u32;
-                    }
-                }
-                Source::probe(id, m, &bundle)
-            };
-            let pair = Pair {
-                active: source(1, Layout::English).ok_or("English")?,
-                target: source(2, Layout::Secondary).ok_or("secondary")?,
-            };
-            Ok((Engine::new(EngineConfig::default(), bundle)?, pair))
-        }
         let (mut engine, pair) = fixture()?;
         let mut session = Session::default();
         session.typing.bind(&mut engine, 7, Some(pair));

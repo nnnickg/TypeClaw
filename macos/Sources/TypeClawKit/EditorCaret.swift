@@ -89,6 +89,11 @@ public struct EditorCaret {
         return range
     }
 
+    public static func capturePrefix(_ element: AXUIElement, pid: pid_t, radius: Int) -> EditorSample? {
+        guard FocusLookup.owner(element) == pid, FocusLookup.validateEditor(element) == nil else { return nil }
+        return capture(element, radius: radius)
+    }
+
     public static func capture(_ element: AXUIElement, radius: Int) -> EditorSample? {
         var total: CFTypeRef?
         guard let range = selection(element), range.length == 0,
@@ -148,6 +153,15 @@ public struct EditorCaret {
     func requestSelection() -> Bool {
         let length = original.utf16.count
         return length > 0 && matches(original, location: position) && setSelection(end - length, length)
+    }
+
+    func cancelSelection(ifValid: () -> Bool) {
+        // Only collapse our own unchanged range. A user selection, a new
+        // field, or an unconfirmed read never authorizes a caret change.
+        guard ifValid(), selectionState() == .confirmed, ifValid(),
+              let selected = Self.selection(element),
+              selected.location == word.location, selected.length == word.length else { return }
+        _ = setSelection(position, 0)
     }
 
     // A successful setter only acknowledges the request. Chromium may

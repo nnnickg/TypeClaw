@@ -189,6 +189,18 @@ uint64_t typeclaw_sources_bind(TcEngine *engine,
                                uint64_t secondary);
 
 /**
+ * Seed a verified partial word without authorizing an edit.
+ * # Safety
+ * The engine must be live and exclusively borrowed. The sample must contain
+ * count readable UTF-16 units from the currently bound field.
+ */
+uint8_t typeclaw_engine_recover_prefix(TcEngine *engine,
+                                       const uint16_t *sample,
+                                       size_t count,
+                                       size_t caret,
+                                       size_t missed);
+
+/**
  * # Safety
  * The engine must be live.
  */

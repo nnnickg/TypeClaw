@@ -49,13 +49,13 @@ impl Edit<'_> {
         )
     }
 
-    pub fn apply(
-        &mut self,
+    pub fn revalidate(
+        &self,
         before: &Position,
         word: &Word,
         plan: &Replacement,
         trace: &mut Progress,
-    ) -> Result<Option<Selection<'static>>, Reason> {
+    ) -> Result<Option<(Position, IUIAutomationTextRange)>, Reason> {
         let fresh = self.capture()?;
         if !fresh.matches(before) {
             return Err(Reason::StaleRequest);
@@ -79,6 +79,24 @@ impl Edit<'_> {
         let selection = fresh.word_range(word, self.field)?;
         self.current()?;
         fresh.check_caret(self.field)?;
+        self.request.current()?;
+        Ok(Some((fresh, selection)))
+    }
+
+    pub fn apply(
+        &mut self,
+        verified: Option<(Position, IUIAutomationTextRange)>,
+        word: &Word,
+        plan: &Replacement,
+        trace: &mut Progress,
+    ) -> Result<Option<Selection<'static>>, Reason> {
+        let Some((fresh, selection)) = verified else {
+            return if plan.delete == 0 {
+                Ok(None)
+            } else {
+                Err(Reason::NoRange)
+            };
+        };
         let mut flow = Flow::new(!self.field.native && self.field.office.is_some());
         let result = self
             .perform(&fresh, &selection, word, plan, trace, &mut flow)

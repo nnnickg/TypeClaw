@@ -254,7 +254,8 @@ fn run_case(
                 delete: 4,
                 target: Layout::Secondary,
             };
-            let applied = edit.apply(&before, &word, &plan, &mut trace);
+            let verified = edit.revalidate(&before, &word, &plan, &mut trace)?;
+            let applied = edit.apply(verified, &word, &plan, &mut trace);
             if extra
                 && !crate::batch::enabled()
                 && matches!(applied, Err(Reason::RangeEditUnavailable))
