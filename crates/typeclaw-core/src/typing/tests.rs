@@ -359,6 +359,70 @@ fn deleted_or_retyped_word_needs_an_explicit_manual_request() {
 }
 
 #[test]
+fn deleting_back_to_a_word_in_the_other_map_keeps_the_destination() {
+    for (first, second, current, other) in [("port", "зщке", 2, 1), ("зщке", "port", 1, 2)]
+    {
+        for deletion in [Action::Backspace, Action::Delete] {
+            let (mut engine, mut pair) = fixture().unwrap();
+            if pair.active.id == current {
+                std::mem::swap(&mut pair.active, &mut pair.target);
+            }
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 3, Some(pair));
+            let prefix = "some longer text in the same field ".repeat(4);
+            for (index, (before, after, id)) in [
+                (first, second, current),
+                (first, second, current),
+                (second, first, other),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if index == 1 {
+                    for _ in 0..5 {
+                        typing.observe(&mut engine, deletion);
+                    }
+                }
+                typing.observe(&mut engine, Action::Arm);
+                typing.observe(&mut engine, Action::Manual);
+                let sample = Snapshot::new(format!("{prefix}{before}"), "");
+                typing.prepare_detailed(&engine, &sample, false).unwrap();
+                let plan = typing.submit().unwrap();
+                assert_eq!(plan.inverse_text, before);
+                assert_eq!(plan.text, after);
+                assert_eq!(typing.destination(), Some(id));
+                assert_eq!(typing.check_source(&mut engine, id, 0), Ok(()));
+                assert_eq!(typing.pair().unwrap().active.id, id);
+            }
+        }
+    }
+}
+
+#[test]
+fn opposite_map_requires_a_deletion_and_a_wholly_unambiguous_word() {
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 3, Some(pair));
+    for (deleted, text) in [
+        (false, "зщке"),
+        (true, "зщкe"),
+        (true, "зщке2"),
+        (true, "зщке,"),
+    ] {
+        typing.reset(&mut engine);
+        if deleted {
+            typing.observe(&mut engine, Action::Backspace);
+        }
+        typing.observe(&mut engine, Action::Manual);
+        let sample = Snapshot::new(text.into(), "");
+        assert_eq!(
+            typing.prepare_detailed(&engine, &sample, false),
+            Err(PlanError::Ambiguous)
+        );
+    }
+}
+
+#[test]
 fn backspace_after_round_trip_uses_the_fresh_word() {
     use PhysicalKey::*;
     // An editor may consume Backspace to dismiss a completion without deleting a letter.

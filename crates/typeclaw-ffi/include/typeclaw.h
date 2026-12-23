@@ -230,6 +230,13 @@ TcEditCheck typeclaw_engine_prepare_edit(TcEngine *engine,
                                          uint8_t retry);
 
 /**
+ * Exact source for the prepared edit, or zero without a pending or submitted edit.
+ * # Safety
+ * The engine must be live.
+ */
+uint64_t typeclaw_engine_edit_destination(const TcEngine *engine);
+
+/**
  * # Safety
  * The engine must be live and exclusively borrowed. Pass the observed OS source.
  */

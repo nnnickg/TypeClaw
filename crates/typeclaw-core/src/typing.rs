@@ -466,6 +466,12 @@ impl Typing {
             });
         }
         let pair = self.pair().ok_or(PlanError::NoToken)?;
+        let reversed = if self.edited && plan.delete == 0 && !self.context_changed {
+            pair.reversed_for_word(text)
+        } else {
+            None
+        };
+        let pair = reversed.as_ref().unwrap_or(pair);
         let converted = text
             .chars()
             .map(|ch| pair.convert_edited_char(ch))
@@ -483,6 +489,18 @@ impl Typing {
         });
         self.trailing = trailing;
         Ok(())
+    }
+
+    /// A verified edit can already be in its destination input source.
+    pub fn destination(&self) -> Option<u64> {
+        let (Plan::Pending(plan) | Plan::Submitted(plan)) = &self.plan else {
+            return None;
+        };
+        let pair = self.pair()?;
+        [&pair.active, &pair.target]
+            .into_iter()
+            .find(|source| source.layout == plan.target)
+            .map(|source| source.id)
     }
 
     pub fn submit(&mut self) -> Option<&Replacement> {
@@ -509,6 +527,7 @@ impl Typing {
         elapsed_ms: u64,
     ) -> Result<(), Check> {
         if matches!(self.plan, Plan::Submitted(_))
+            && self.destination() != Some(active)
             && self.pair().is_some_and(|p| p.active.id == active)
             && elapsed_ms < 250
         {
@@ -524,17 +543,19 @@ impl Typing {
         if !matches!(self.plan, Plan::Submitted(_)) {
             return false;
         }
+        if self.destination() != Some(active) {
+            self.reset(engine);
+            return false;
+        }
         let Plan::Submitted(plan) = std::mem::take(&mut self.plan) else {
             return false;
         };
         let Some((_, pair)) = &mut self.binding else {
             return false;
         };
-        if pair.target.id != active || pair.target.layout != plan.target {
-            self.reset(engine);
-            return false;
+        if pair.active.id != active {
+            std::mem::swap(&mut pair.active, &mut pair.target);
         }
-        std::mem::swap(&mut pair.active, &mut pair.target);
         engine.reset_layout(plan.target);
         self.edited = false;
         self.trailing = plan.trailing;

@@ -1685,8 +1685,10 @@ private final class InputSourceSwitcher {
     }
 
     func requestSelection(ifCurrent: () -> Bool) -> Bool {
-        guard canSelect(), let source = sources[target], ifCurrent() else { return false }
-        return TISSelectInputSource(source) == noErr
+        let destination = engine.editDestination
+        guard destination == active || destination == target,
+              canSelect(), let source = sources[destination], ifCurrent() else { return false }
+        return destination == active || TISSelectInputSource(source) == noErr
     }
 }
 

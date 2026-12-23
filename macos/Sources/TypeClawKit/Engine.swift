@@ -140,6 +140,8 @@ public final class TypeClawEngine {
         _ = try observe(event: TcEvent(tag: tag, physical: 0, modifiers: 0, codepoint: 0))
     }
 
+    public var editDestination: UInt64 { typeclaw_engine_edit_destination(raw) }
+
     public func takePendingReplacement() -> TypeClawReplacement? {
         let deleteCount = pendingDeleteCount
         let length = Int(typeclaw_engine_pending_replacement_utf8_len(raw))

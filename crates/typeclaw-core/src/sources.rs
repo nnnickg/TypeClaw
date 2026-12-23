@@ -65,6 +65,18 @@ pub struct Pair {
 }
 
 impl Pair {
+    // Deleting across a word boundary can expose text typed before the
+    // last switch. Only infer the other map when every letter rules out
+    // the active one. The caller still verifies every destination stroke.
+    pub(crate) fn reversed_for_word(&self, text: &str) -> Option<Self> {
+        text.chars()
+            .all(|ch| ch.is_alphabetic() && !self.active.map.contains(&(ch as u32)))
+            .then(|| Self {
+                active: self.target.clone(),
+                target: self.active.clone(),
+            })
+    }
+
     /// An editor snapshot has no modifier history. Accept a character only
     /// when every possible native stroke agrees on its destination.
     pub fn convert_edited_char(&self, ch: char) -> Option<char> {

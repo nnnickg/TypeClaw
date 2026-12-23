@@ -493,6 +493,16 @@ pub unsafe extern "C" fn typeclaw_engine_prepare_edit(
     })
 }
 
+/// Exact source for the prepared edit, or zero without a pending or submitted edit.
+/// # Safety
+/// The engine must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_edit_destination(engine: *const TcEngine) -> u64 {
+    unsafe { engine.as_ref() }
+        .and_then(|e| e.typing.destination())
+        .unwrap_or(0)
+}
+
 /// # Safety
 /// The engine must be live and exclusively borrowed. Pass the observed OS source.
 #[unsafe(no_mangle)]

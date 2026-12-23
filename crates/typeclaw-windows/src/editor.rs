@@ -270,8 +270,7 @@ impl Session {
             return Err(Reason::UnsupportedHkl(request.hkl));
         }
         let pair = layouts.sources.resolve(id, request.hkl as u64, [0, 0]);
-        let target = self.typing.bind(engine, id, pair) as usize;
-        if target == 0 {
+        if self.typing.bind(engine, id, pair) == 0 {
             return Err(Reason::NoCorrectionPlan(request.hkl));
         }
         let manual = request.action == Action::Manual;
@@ -346,6 +345,10 @@ impl Session {
                 .pending()
                 .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
             let verified = edit.revalidate(&before, &word, pending, trace)?;
+            let target = self
+                .typing
+                .destination()
+                .ok_or(Reason::NoCorrectionPlan(request.hkl))? as usize;
             let plan = self
                 .typing
                 .submit()
@@ -379,15 +382,17 @@ impl Session {
             }
             // The OS may change HKL before the worker sees confirmation.
             // Only the menu hint spans that gap. Edit authorization never does.
-            request.remember(request.hkl, Some(target));
-            unsafe {
-                PostMessageW(
-                    Some(hwnd),
-                    WM_INPUTLANGCHANGEREQUEST,
-                    WPARAM(0),
-                    LPARAM(target as isize),
-                )
-                .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
+            if target != request.hkl {
+                request.remember(request.hkl, Some(target));
+                unsafe {
+                    PostMessageW(
+                        Some(hwnd),
+                        WM_INPUTLANGCHANGEREQUEST,
+                        WPARAM(0),
+                        LPARAM(target as isize),
+                    )
+                    .map_err(|e| Reason::LayoutRequestFailed(target, e.code().0 as u32))?;
+                }
             }
             trace.stage = Stage::LayoutConfirm;
             let sent = std::time::Instant::now();

@@ -101,6 +101,28 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertNil(try edited("зщк"))
     }
 
+    func testDeleteAcrossWordsRetainsAlreadyActiveSourceThenReverses() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("US"))
+        engine.addSource(id: 7, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 10, active: 7), 2)
+        for key: UInt8 in [15, 14, 17, 19] { _ = try engine.observe(physicalKey: key) }
+        for (index, step) in [("port port", "зщке", UInt64(2)), ("port", "зщке", 2), ("зщке", "port", 7)].enumerated() {
+            if index == 1 {
+                for _ in 0..<5 { _ = try engine.observeBackspace() }
+            }
+            _ = try engine.forceSwitchLayout()
+            let sample = Array(("before " + step.0).utf16)
+            XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
+            XCTAssertEqual(engine.takePendingReplacement()?.text, step.1)
+            XCTAssertEqual(engine.editDestination, step.2)
+            XCTAssertEqual(engine.checkSource(step.2, elapsedMs: 0).ready, 1)
+            XCTAssertEqual(engine.bindSource(context: 10, active: step.2), step.2 == 2 ? 7 : 2)
+        }
+    }
+
     func testRepeatedManualSwitchesKeepCaretAndSource() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()
