@@ -453,18 +453,17 @@ impl Typing {
         let mut word = sample.word(limit).ok_or(PlanError::Snapshot)?;
         if self.trigger.manual() {
             let pair = self.pair().ok_or(PlanError::NoToken)?;
-            let tracked = self.trigger == Trigger::Manual && plan.inverse_text == word.text;
             let original = word.text;
-            let trailing = word.trailing;
             word = sample
                 .focused_word(word, engine, pair)
                 .ok_or(PlanError::Ambiguous)?;
-            if tracked && word.text != original {
-                // Validate the entire tracked run before reducing its range.
-                if plan.trailing != trailing {
+            if self.trigger == Trigger::Manual
+                && word.text != original
+                && plan.delete > word.text.encode_utf16().count()
+            {
+                if !word.covered_by(&plan.inverse_text, plan.trailing) {
                     return Err(PlanError::CaretMismatch);
                 }
-                self.check_word(engine, original, trailing, true, true)?;
                 self.reconstruct(engine, word.text, word.trailing, true, false)?;
                 return Ok(word);
             }

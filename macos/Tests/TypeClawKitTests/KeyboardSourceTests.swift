@@ -39,7 +39,9 @@ final class KeyboardSourceTests: XCTestCase {
         for (left, right, expected, replacement) in [
             ("ghsdbn,ghsd", "bn", "ghsdbn", "привіт"),
             ("ghsd", "bn,ghsdbn", "ghsdbn", "привіт"),
-            ("ghsd", "bn…", "ghsdbn…", "привіт…"),
+            ("ghsd", "bn…", "ghsdbn", "привіт"),
+            ("#[derive(Debu", "g, PartialEq, Eq)]", "Debug", "Вуігп"),
+            ("#[derive(Debug, Part", "ialEq, Eq)]", "PartialEq", "ЗфкешфдУй"),
         ] {
             engine.resetToken()
             _ = try engine.forceSwitchLayout()

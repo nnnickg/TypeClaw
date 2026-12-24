@@ -800,27 +800,41 @@ mod tests {
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");
 
-            SetWindowTextW(hwnd, w!("ghsdbn,ghsdbn"))?;
-            assert!(select(hwnd, 11, 11).is_ok());
             let (mut engine, pair) = fixture().map_err(|_| E_FAIL)?;
-            let mut typing = Typing::default();
-            typing.bind(&mut engine, 1, Some(pair));
-            typing.observe(&mut engine, Action::Arm);
-            typing.observe(&mut engine, Action::Manual);
-            let sample = typeclaw_core::edit::Snapshot::from_utf16(
-                &read().encode_utf16().collect::<Vec<_>>(),
-                11,
-            )
-            .ok_or(E_FAIL)?;
-            let word = typing
-                .prepare(&engine, &sample, false)
-                .map_err(|_| E_FAIL)?;
-            let plan = typing.submit().ok_or(E_FAIL)?;
-            assert_eq!((word.text, plan.trailing), ("ghsdbn", 2));
-            assert!(replace(hwnd, 11, plan.trailing as u32, plan, |_| Ok(()), || true).is_ok());
-            assert_eq!(read(), "ghsdbn,привіт");
-            SendMessageW(hwnd, EM_UNDO, None, None);
-            assert_eq!(read(), "ghsdbn,ghsdbn");
+            for (initial, caret, original, trailing, result) in [
+                (w!("ghsdbn,ghsdbn"), 11, "ghsdbn", 2, "ghsdbn,привіт"),
+                (
+                    w!("#[derive(Debug, PartialEq, Eq)]"),
+                    20,
+                    "PartialEq",
+                    5,
+                    "#[derive(Debug, ЗфкешфдУй, Eq)]",
+                ),
+            ] {
+                SetWindowTextW(hwnd, initial)?;
+                let before = read();
+                assert!(select(hwnd, caret, caret).is_ok());
+                let mut typing = Typing::default();
+                typing.bind(&mut engine, 1, Some(pair.clone()));
+                typing.observe(&mut engine, Action::Arm);
+                typing.observe(&mut engine, Action::Manual);
+                let sample = typeclaw_core::edit::Snapshot::from_utf16(
+                    &before.encode_utf16().collect::<Vec<_>>(),
+                    caret as usize,
+                )
+                .ok_or(E_FAIL)?;
+                let word = typing
+                    .prepare(&engine, &sample, false)
+                    .map_err(|_| E_FAIL)?;
+                let plan = typing.submit().ok_or(E_FAIL)?;
+                assert_eq!((word.text, plan.trailing), (original, trailing));
+                assert!(
+                    replace(hwnd, caret, plan.trailing as u32, plan, |_| Ok(()), || true).is_ok()
+                );
+                assert_eq!(read(), result);
+                SendMessageW(hwnd, EM_UNDO, None, None);
+                assert_eq!(read(), before);
+            }
             DestroyWindow(hwnd)?;
         }
         Ok(())

@@ -29,6 +29,23 @@ pub struct Word<'a> {
     pub trailing: usize,
 }
 
+impl Word<'_> {
+    // All mapped strokes occupy one UTF-16 unit. Align the entire observed
+    // token at the caret before narrowing a manual edit to this word.
+    pub(crate) fn covered_by(&self, token: &str, trailing: usize) -> bool {
+        let Some(extra) = trailing.checked_sub(self.trailing) else {
+            return false;
+        };
+        let Some((offset, ch)) = token.char_indices().rev().nth(extra) else {
+            return false;
+        };
+        let (head, tail) = token.split_at(offset + ch.len_utf8());
+        head.strip_suffix(self.text)
+            .is_some_and(|before| self.prefix.ends_with(before))
+            && self.suffix.starts_with(tail)
+    }
+}
+
 // Both samples include one extra character to distinguish a complete word
 // from the tail of a token longer than the configured maximum.
 #[derive(Debug, PartialEq, Eq)]

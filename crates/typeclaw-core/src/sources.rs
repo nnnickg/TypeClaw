@@ -44,6 +44,12 @@ impl Source {
         })
     }
 
+    fn maps_to_letter(&self, ch: char, target: &Self) -> bool {
+        self.map.iter().enumerate().any(|(i, &value)| {
+            value == ch as u32 && target.output_at(i).is_some_and(char::is_alphabetic)
+        })
+    }
+
     pub fn output(&self, stroke: Stroke) -> Option<char> {
         let index = stroke.key.index() + WIDTH * (stroke.shift as usize + 2 * stroke.caps as usize);
         self.output_at(index)
@@ -93,9 +99,12 @@ impl Pair {
     }
 
     pub(crate) fn maps_to_letter(&self, ch: char) -> bool {
-        self.active.map.iter().enumerate().any(|(i, &value)| {
-            value == ch as u32 && self.target.output_at(i).is_some_and(char::is_alphabetic)
-        })
+        self.active.maps_to_letter(ch, &self.target)
+    }
+
+    // An existing word may have been entered on either source.
+    pub(crate) fn letter_key(&self, ch: char) -> bool {
+        self.maps_to_letter(ch) || self.target.maps_to_letter(ch, &self.active)
     }
 
     // Only Caps Lock can be inferred, and only if the two renderings

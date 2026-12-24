@@ -989,10 +989,18 @@ fn manual_symbols_and_case_survive_navigation_deletion_and_reversal() {
                     format!("before {}", &input[..last]),
                     &format!("{} after", &input[last..]),
                 );
-                typing.prepare(&engine, &sample, false).unwrap();
+                let word = typing.prepare(&engine, &sample, false).unwrap();
                 let plan = typing.submit().unwrap();
-                assert_eq!(plan.text, output);
-                assert_eq!(plan.trailing, 1);
+                let split = output.char_indices().next_back().unwrap().0;
+                let result = Snapshot::new(
+                    format!("before {}", &output[..split]),
+                    &format!("{} after", &output[split..]),
+                );
+                assert!(result.confirms_restored(&word, &plan.text));
+                assert_eq!(
+                    plan.trailing,
+                    usize::from(input[last..].starts_with(char::is_alphabetic))
+                );
                 assert!(typing.confirm(&mut engine, target));
             }
         }
@@ -1005,7 +1013,7 @@ fn symbol_recovery_requires_an_unambiguous_map_and_a_complete_word() {
     let mut typing = Typing::default();
     typing.bind(&mut engine, 1, Some(pair));
     for bad in [
-        ",", ".", "lJ,ht", "pOrt,", "p2rt,", "abc@def.", "port@", "port/", "a💡.",
+        ",", ".", "lJ,ht", "p2rt,", "abc@def.", "port@", "port/", "a💡.",
     ] {
         typing.reset(&mut engine);
         typing.observe(&mut engine, Action::Manual);
@@ -1141,9 +1149,9 @@ fn uppercase_word_uses_the_same_case_for_punctuation_letters_on_click_or_tap() {
     .unwrap();
     let mut typing = Typing::default();
     typing.bind(&mut engine, 1, Some(pair));
-    for mode in ["shift", "caps", "snapshot"] {
+    for mode in ["shift", "caps", "snapshot", "wrapped"] {
         typing.reset(&mut engine);
-        if mode != "snapshot" {
+        if matches!(mode, "shift" | "caps") {
             for (position, alpha) in [(27, false), (10, true), (1, true), (31, false)] {
                 typing.observe(
                     &mut engine,
@@ -1152,9 +1160,13 @@ fn uppercase_word_uses_the_same_case_for_punctuation_letters_on_click_or_tap() {
             }
         }
         typing.observe(&mut engine, Action::Manual);
-        typing
-            .prepare(&engine, &Snapshot::new("[KB,".into(), ""), false)
-            .unwrap();
+        let sample = if mode == "wrapped" {
+            Snapshot::new("([K".into(), "B,)")
+        } else {
+            Snapshot::new("[KB,".into(), "")
+        };
+        let word = typing.prepare(&engine, &sample, false).unwrap();
+        assert_eq!(word.text, "[KB,", "{mode}");
         assert_eq!(typing.submit().unwrap().text, "ХЛІБ", "{mode}");
     }
 }
@@ -1284,4 +1296,143 @@ fn a_separator_cannot_override_the_caret_or_an_unsafe_context() {
         typing.prepare_detailed(&engine, &Snapshot::new("ghsdbn,ghsdbn".into(), ""), false),
         Err(PlanError::Snapshot)
     );
+}
+
+#[test]
+fn manual_word_is_independent_of_navigation_and_surrounding_syntax() {
+    let (mut engine, pair) = fixture().unwrap();
+    for (prefix, word, suffix) in [
+        ("#[", "derive", "(Debug, PartialEq, Eq)]"),
+        ("#[derive(", "Debug", ", PartialEq, Eq)]"),
+        ("#[derive(Debug, ", "PartialEq", ", Eq)]"),
+        ("#[derive(Debug, PartialEq, ", "Eq", ")]"),
+        ("«", "PartialEq", "»"),
+        ("{", "PartialEq", "}"),
+        ("[", "PartialEq", "]"),
+        ("a(", "PartialEq", ")b"),
+        ("「", "PartialEq", "」"),
+    ] {
+        let mapped: String = word
+            .chars()
+            .map(|c| pair.convert_edited_char(c).unwrap())
+            .collect();
+        for caret in 1..=word.len() {
+            let sample = |s: &str| {
+                let offset = s.char_indices().nth(caret).map_or(s.len(), |(i, _)| i);
+                Snapshot::new(
+                    format!("{prefix}{}", &s[..offset]),
+                    &format!("{}{suffix}", &s[offset..]),
+                )
+            };
+            for action in [
+                Action::Boundary,
+                Action::Left,
+                Action::Right,
+                Action::Backspace,
+                Action::Delete,
+            ] {
+                let mut typing = Typing::default();
+                typing.bind(&mut engine, 1, Some(pair.clone()));
+                typing.observe(&mut engine, action);
+                for (from, to, target) in [(word, mapped.as_str(), 2), (mapped.as_str(), word, 1)] {
+                    typing.observe(&mut engine, Action::Manual);
+                    let before = sample(from);
+                    let range = typing.prepare_detailed(&engine, &before, false).unwrap();
+                    let plan = typing.submit().unwrap();
+                    assert_eq!(range.text, from);
+                    assert_eq!(plan.text, to);
+                    assert_eq!(plan.trailing, word.len() - caret);
+                    assert!(sample(to).confirms_restored(&range, &plan.text));
+                    assert!(typing.confirm(&mut engine, target));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_case_never_needs_a_caps_guess_for_literal_punctuation() {
+    let (mut engine, pair) = fixture().unwrap();
+    for (stem, mapped) in [("PartialEq", "ЗфкешфдУй"), ("pOrt", "зЩке")] {
+        for suffix in [",", ".", ",...", "…", "!"] {
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 1, Some(pair.clone()));
+            typing.observe(&mut engine, Action::Manual);
+            let sample = Snapshot::new(format!("{stem}{suffix}"), "");
+            typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!(typing.submit().unwrap().text, format!("{mapped}{suffix}"));
+        }
+    }
+}
+
+#[test]
+fn tracked_input_agrees_with_a_fresh_tap_inside_delimiters() {
+    let (mut engine, pair) = fixture().unwrap();
+    for (typed, left, right, expected) in [
+        ("[derive", "#[derive", "(Debug,", "derive"),
+        ("Debug", "#[derive(Debug", ", PartialEq,", "Debug"),
+        ("PartialEq,", "PartialEq", ", Eq)]", "PartialEq"),
+        ("Eq", "PartialEq, Eq", ")]", "Eq"),
+        ("port", "(port", ")", "port"),
+        ("port", "port", "(", "port"),
+    ] {
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair.clone()));
+        for ch in typed.chars() {
+            let k = engine.letter_event_from_char(ch).unwrap();
+            typing.observe(
+                &mut engine,
+                Action::Letter(Stroke {
+                    key: k.physical_key,
+                    shift: k.shift,
+                    caps: false,
+                }),
+            );
+        }
+        if typed.ends_with(',') {
+            typing.observe(&mut engine, Action::Left);
+        }
+        typing.observe(&mut engine, Action::Manual);
+        let sample = Snapshot::new(left.into(), right);
+        let word = typing
+            .prepare_detailed(&engine, &sample, false)
+            .unwrap_or_else(|err| panic!("{typed}: {err:?}"));
+        assert_eq!(word.text, expected);
+        assert_eq!(typing.submit().unwrap().inverse_text, expected);
+    }
+}
+
+#[test]
+fn narrowing_requires_an_exact_token_and_caret_and_a_manual_tap() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    let sample = Snapshot::new("(ghsd".into(), ")");
+    assert!(typing.queued_automatic());
+    assert!(typing.prepare(&engine, &sample, false).is_err());
+
+    typing.reset(&mut engine);
+    press(&mut typing, &mut engine, &[LBracket, D, E, R, I, V, E]);
+    typing.observe(&mut engine, Action::Manual);
+    for (left, right) in [("#(derive", ")"), ("#[deriv", "e("), ("#[derive", "d(")] {
+        let stale = Snapshot::new(left.into(), right);
+        assert!(typing.prepare(&engine, &stale, false).is_err());
+    }
+}
+
+#[test]
+fn a_symbol_alone_still_requires_its_observed_stroke() {
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    let sample = Snapshot::new("[".into(), "");
+    typing.observe(&mut engine, Action::Manual);
+    assert!(typing.prepare(&engine, &sample, false).is_err());
+    typing.reset(&mut engine);
+    press(&mut typing, &mut engine, &[PhysicalKey::LBracket]);
+    typing.observe(&mut engine, Action::Manual);
+    typing.prepare(&engine, &sample, false).unwrap();
+    assert_eq!(typing.submit().unwrap().text, "х");
 }

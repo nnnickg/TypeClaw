@@ -21,12 +21,19 @@ A literal ending can include Unicode punctuation such as an ellipsis.
 An all-caps word supplies the case for a punctuation key only when the native
 map agrees on the same letter. A tap again reverses the confirmed edit.
 
-For a manual tap between words without spaces, a plausible full mapping takes
-priority. Otherwise the engine uses Unicode word boundaries and requires
-complete dictionary readings on both sides, each meeting the configured
-minimum word length. Only the word containing the caret is replaced.
-Uncertain splits, conflicting keyboard mappings and changed editor snapshots
-cancel the edit. Automatic correction never expands a partial match.
+For a manual tap, the verified text and caret determine the edit range.
+Clicking, navigating and deleting cancel pending work. A new tap uses the
+same rules in each case. Brackets, parentheses and paired quotation marks
+can separate words without spaces. A symbol that maps to a letter stays
+in a plausible whole word. For mixed case with unknown Caps Lock state,
+both readings must produce the same replacement.
+
+Literal punctuation to the right of the caret stays outside the edit.
+For ambiguous separators between words, the engine requires a Unicode word
+boundary and complete dictionary readings on both sides, each meeting the
+configured minimum word length. Uncertain splits, conflicting mappings and
+changed editor snapshots cancel the edit. Automatic correction never expands
+a partial match.
 
 The most recent exact source in the focused control wins. If it disappears,
 only a source with the same four output rows across the 48 probed positions is

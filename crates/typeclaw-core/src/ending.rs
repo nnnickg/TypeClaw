@@ -1,6 +1,7 @@
 //! A final symbol can be a letter on the other keyboard or literal punctuation.
 //! Keep the physical candidates intact: the next key may make it an interior letter.
 use crate::{Engine, Layout, LayoutScore, ScoreAnalysis, has_dictionary_evidence, sources::Pair};
+use std::ops::Range;
 use unicode_general_category::{GeneralCategory, get_general_category};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -104,6 +105,28 @@ pub(crate) fn is_symbol(ch: char) -> bool {
     ch.is_ascii_punctuation() || (!ch.is_ascii() && prose(ch))
 }
 
+fn delimiter(ch: char) -> bool {
+    use GeneralCategory::{
+        ClosePunctuation, FinalPunctuation, InitialPunctuation, OpenPunctuation,
+    };
+    matches!(
+        get_general_category(ch),
+        OpenPunctuation | ClosePunctuation | InitialPunctuation | FinalPunctuation
+    )
+}
+
+// A trailing closing mark behind the caret must travel with the edit.
+// Otherwise the caret can stay inside the word and the mark stays untouched.
+fn enclosed(text: &str, caret: usize, separates: impl Fn(char) -> bool) -> Range<usize> {
+    let (left, right) = text.split_at(caret);
+    let head = left.trim_end_matches(prose);
+    let start = head
+        .rsplit_once(&separates)
+        .map_or(0, |(_, tail)| head.len() - tail.len());
+    let end = caret + right.find(separates).unwrap_or(right.len());
+    start..end
+}
+
 // Keep address, path and operator characters out of prose even though
 // Unicode groups some of them with sentence punctuation.
 fn prose(ch: char) -> bool {
@@ -154,6 +177,17 @@ pub(crate) fn word_caps(text: &str) -> Option<bool> {
 impl Engine {
     pub(crate) fn edited_word(&self, pair: &Pair, text: &str) -> Option<String> {
         let caps = word_caps(text);
+        if caps.is_none() && text.contains(is_symbol) {
+            // A snapshot has no Caps Lock history. Only the final spelling
+            // must agree: a literal comma has no case on either reading.
+            let plain = self.map_word(pair, text, Some(false))?;
+            let locked = self.map_word(pair, text, Some(true))?;
+            return (plain == locked).then_some(plain);
+        }
+        self.map_word(pair, text, caps)
+    }
+
+    fn map_word(&self, pair: &Pair, text: &str, caps: Option<bool>) -> Option<String> {
         let mut mapped = String::with_capacity(text.len());
         let mut end = text.len();
         for (offset, ch) in text.char_indices() {
@@ -225,12 +259,44 @@ impl Engine {
         })
     }
 
-    pub(crate) fn word_range(
-        &self,
-        pair: &Pair,
-        text: &str,
-        caret: usize,
-    ) -> Option<std::ops::Range<usize>> {
+    pub(crate) fn word_range(&self, pair: &Pair, text: &str, caret: usize) -> Option<Range<usize>> {
+        // Only mixed runs need splitting. A symbol alone requires the
+        // original physical stroke, which the caller verifies separately.
+        if text.chars().all(char::is_alphabetic) || !text.contains(char::is_alphabetic) {
+            return Some(0..text.len());
+        }
+        // Remove structural boundaries first. Only punctuation that can
+        // represent a letter needs dictionary evidence to stay in the word.
+        let mut scope = enclosed(text, caret, |ch| delimiter(ch) && !pair.letter_key(ch));
+        let inner = &text[scope.clone()];
+        if inner.contains(delimiter) && self.evidence(pair, inner) == Evidence::Missing {
+            let range = enclosed(inner, caret - scope.start, delimiter);
+            scope = scope.start + range.start..scope.start + range.end;
+        }
+        if scope.is_empty() || (scope.start == caret && caret != 0) {
+            return None;
+        }
+        let range = self.prose_range(pair, &text[scope.clone()], caret - scope.start)?;
+        let start = scope.start + range.start;
+        let mut end = scope.start + range.end;
+
+        // Keep unchanged punctuation outside the edit whenever the caret
+        // permits it. It remains part of the surrounding-text verification.
+        let word = &text[start..end];
+        if caret < end && word.ends_with(prose) {
+            let reversed = pair.reversed_for_word(word, true);
+            let mapped = self.edited_word(reversed.as_ref().unwrap_or(pair), word)?;
+            for (ch, other) in word.chars().rev().zip(mapped.chars().rev()) {
+                if end <= caret || !prose(ch) || ch != other {
+                    break;
+                }
+                end -= ch.len_utf8();
+            }
+        }
+        Some(start..end)
+    }
+
+    fn prose_range(&self, pair: &Pair, text: &str, caret: usize) -> Option<Range<usize>> {
         let stem = text.trim_end_matches(is_symbol);
         if !stem.trim_start_matches(is_symbol).contains(prose)
             || self.evidence(pair, text) != Evidence::Missing
