@@ -9,8 +9,14 @@ public struct EditorSample {
     public let position: Int
     public let units: [UInt16]
     public let caret: Int
-    fileprivate let count: Int
-    fileprivate let radius: Int
+    let count: Int
+    let radius: Int
+
+    public func addsOneUnit(to previous: EditorSample) -> Bool {
+        guard follows(previous), count == previous.count + 1, caret > 0 else { return false }
+        return units[..<(caret - 1)].elementsEqual(previous.units[..<previous.caret].suffix(caret - 1))
+            && units[caret...].elementsEqual(previous.units[previous.caret...])
+    }
 
     public func follows(_ previous: EditorSample) -> Bool {
         CFEqual(element, previous.element) && position == previous.position + 1

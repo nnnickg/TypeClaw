@@ -169,6 +169,84 @@ final class KeyboardSourceTests: XCTestCase {
         }
     }
 
+    func testSameFieldNotificationRevalidatesThePrefixBeforeMoreTyping() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        let field = AXUIElementCreateApplication(getpid())
+        let refresh = AccessibilityRefresh()
+        defer { refresh.invalidate() }
+        for missed in 0...1 {
+            engine.resetToken()
+            _ = try engine.observe(physicalKey: 6)
+            let known = try XCTUnwrap(engine.activePrefix)
+            engine.resetToken()
+            refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+            refresh.rememberPrefix(known, field: field, source: 1)
+            if missed == 1 { refresh.missedLetter(source: 1) }
+            let prefix = try XCTUnwrap(refresh.takePrefix(source: 1, field: field))
+            XCTAssertNil(refresh.takePrefix(source: 1, field: field))
+            let sample = Array(("before " + "gh".prefix(missed + 1)).utf16)
+            XCTAssertEqual(prefix.awaitingLetter(units: Array("before g".utf16), caret: 8), missed == 1)
+            XCTAssertFalse(prefix.awaitingLetter(units: Array("before x".utf16), caret: 8))
+            if missed == 1 {
+                XCTAssertFalse(prefix.recover(in: engine, units: Array("before g".utf16), caret: 8))
+            }
+            XCTAssertFalse(prefix.recover(in: engine, units: Array("before xh".utf16), caret: sample.count))
+            XCTAssertFalse(prefix.recover(in: engine, units: sample, caret: sample.count - 1))
+            XCTAssertEqual(engine.tokenLength, 0)
+            XCTAssertTrue(prefix.recover(in: engine, units: sample, caret: sample.count))
+            XCTAssertFalse(engine.queuedAutomatic)
+            for key in [UInt8(7), 18, 3, 1, 13].dropFirst(missed) {
+                _ = try engine.observe(physicalKey: key)
+            }
+            XCTAssertTrue(engine.queuedAutomatic)
+            XCTAssertNil(engine.activePrefix)
+            XCTAssertEqual(engine.prepareEdit(Array("before ghsdbn".utf16), caret: 13).ready, 1)
+            XCTAssertEqual(engine.takePendingReplacement()?.text, "привіт")
+            XCTAssertNil(engine.activePrefix)
+        }
+    }
+
+    func testDelayedPrefixRequiresOneInsertionAtThePreviousCaret() {
+        let field = AXUIElementCreateApplication(getpid())
+        func sample(_ left: String, _ right: String = "", other: Bool = false) -> EditorSample {
+            let units = Array((left + right).utf16)
+            return EditorSample(element: other ? AXUIElementCreateSystemWide() : field,
+                                position: left.utf16.count, units: units, caret: left.utf16.count,
+                                count: units.count, radius: 64)
+        }
+        let prior = sample("before g", " after")
+        XCTAssertTrue(sample("before gh", " after").addsOneUnit(to: prior))
+        for stale in [prior, sample("before g ", "after"), sample("before ghs", " after"),
+                      sample("before gh", " other"), sample("before xh", " after"),
+                      sample("before gh", " after", other: true)] {
+            XCTAssertFalse(stale.addsOneUnit(to: prior))
+        }
+    }
+
+    func testInterruptedWordCannotCrossAFieldSourceOrCancellation() {
+        let refresh = AccessibilityRefresh()
+        let field = AXUIElementCreateApplication(getpid())
+        defer { refresh.invalidate() }
+        func interrupt() {
+            refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+            refresh.rememberPrefix(Array("gh".utf16), field: field, source: 1)
+        }
+        interrupt()
+        XCTAssertNil(refresh.takePrefix(source: 1, field: AXUIElementCreateSystemWide()))
+        interrupt()
+        XCTAssertNil(refresh.takePrefix(source: 2, field: field))
+        interrupt()
+        refresh.discardPrefix()
+        XCTAssertNil(refresh.takePrefix(source: 1, field: field))
+        interrupt()
+        refresh.invalidate()
+        XCTAssertNil(refresh.takePrefix(source: 1, field: field))
+    }
+
     func testOptionDuringFocusRefreshNeedsAFreshTapInTheVerifiedField() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()
@@ -184,7 +262,8 @@ final class KeyboardSourceTests: XCTestCase {
         }
         let sample = Array("before port".utf16)
         XCTAssertEqual(engine.bindSource(context: 2, active: 1), 2)
-        XCTAssertTrue(engine.recoverPrefix(sample, caret: sample.count, missed: refresh.takePrefix(source: 1)))
+        let prefix = try XCTUnwrap(refresh.takePrefix(source: 1))
+        XCTAssertTrue(prefix.recover(in: engine, units: sample, caret: sample.count))
         XCTAssertNil(engine.takePendingReplacement())
         _ = try engine.forceSwitchLayout()
         engine.resetToken() // The editor did not provide a range on the first read.

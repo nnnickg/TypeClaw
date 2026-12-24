@@ -198,6 +198,36 @@ fn press(typing: &mut Typing, engine: &mut Engine, keys: &[PhysicalKey]) {
 }
 
 #[test]
+fn focus_refresh_only_exports_unedited_input_from_the_active_map() {
+    use PhysicalKey::*;
+    let (mut engine, mut pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    assert_eq!(typing.active_prefix(&engine), None);
+    for expected in ["gh", "пр"] {
+        typing.bind(&mut engine, 1, Some(pair.clone()));
+        press(&mut typing, &mut engine, &[G, H]);
+        assert_eq!(typing.active_prefix(&engine), Some(expected));
+        typing.observe(&mut engine, Action::Left);
+        assert_eq!(typing.active_prefix(&engine), None);
+        typing.observe(&mut engine, Action::Backspace);
+        typing.observe(&mut engine, letter(H));
+        assert_eq!(typing.active_prefix(&engine), None);
+        std::mem::swap(&mut pair.active, &mut pair.target);
+    }
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert!(typing.queued_automatic());
+    assert_eq!(typing.active_prefix(&engine), None);
+    typing.reset(&mut engine);
+    press(&mut typing, &mut engine, &[G, H]);
+    engine.set_host_context(crate::HostContext {
+        secure_input: true,
+        ..Default::default()
+    });
+    assert_eq!(typing.active_prefix(&engine), None);
+}
+
+#[test]
 fn recovered_prefix_needs_new_input_in_the_same_field() {
     use PhysicalKey::*;
     let (mut engine, pair) = fixture().unwrap();

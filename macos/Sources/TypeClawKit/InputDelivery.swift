@@ -45,11 +45,16 @@ public final class InputDelivery {
         lock.withLock { received == delivered && !overflow ? received : nil }
     }
 
-    public func invalidate() {
+    // Check and invalidate under one lock so an intervening key cannot
+    // make an interrupted prefix look complete.
+    @discardableResult
+    public func invalidate() -> Bool {
         lock.withLock {
+            let drained = received == delivered && !overflow
             context &+= 1
             received &+= 1
             delivered = received
+            return drained
         }
     }
 

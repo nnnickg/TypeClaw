@@ -12,32 +12,32 @@ final class AccessibilityRefreshTests: XCTestCase {
             refresh.missedLetter(source: 1)
             refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: code, flags: .maskAlternate))
             refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: code, flags: []))
-            XCTAssertEqual(refresh.takePrefix(source: 1), 1)
-            XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+            XCTAssertEqual(refresh.takePrefix(source: 1)?.count, 1)
+            XCTAssertNil(refresh.takePrefix(source: 1))
             refresh.missedLetter(source: 1)
             refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: code, flags: [.maskAlternate, .maskCommand]))
-            XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+            XCTAssertNil(refresh.takePrefix(source: 1))
         }
     }
 
     func testMissedLettersBelongToOneRefreshAndOneSource() {
         let refresh = AccessibilityRefresh()
         refresh.missedLetter(source: 1)
-        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        XCTAssertNil(refresh.takePrefix(source: 1))
         refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
         defer { refresh.invalidate() }
         refresh.missedLetter(source: 1)
-        XCTAssertEqual(refresh.takePrefix(source: 2), 0)
+        XCTAssertNil(refresh.takePrefix(source: 2))
         refresh.missedLetter(source: 1)
         refresh.missedLetter(source: 1)
-        XCTAssertEqual(refresh.takePrefix(source: 1), 2)
-        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        XCTAssertEqual(refresh.takePrefix(source: 1)?.count, 2)
+        XCTAssertNil(refresh.takePrefix(source: 1))
         refresh.missedLetter(source: 1)
         refresh.discardPrefix()
-        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        XCTAssertNil(refresh.takePrefix(source: 1))
         refresh.missedLetter(source: 1)
         refresh.invalidate()
-        XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        XCTAssertNil(refresh.takePrefix(source: 1))
     }
 
     func testMissedActivationOrLostContextRecoversWithoutAnotherAppSwitch() {

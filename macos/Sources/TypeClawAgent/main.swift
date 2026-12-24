@@ -371,9 +371,24 @@ private final class TypeClawAgent: NSObject {
 
     fileprivate func handleAccessibilityNotification(_ observer: AXObserver, _ notificationName: String) {
         guard let current = accessibilityObserver, observer === current else { return }
-        input.invalidate()
+        // A provider may announce the current field again mid-word. Cancel
+        // the edit unconditionally and revalidate only the unfinished prefix.
+        let field = sourceSwitcher.field
+        let drained = input.invalidate()
+        let source = sourceSwitcher.active
+        let prefix: [UInt16]?
+        if notificationName == kAXFocusedUIElementChangedNotification, drained,
+           inputSourceStateReady, !engineSwitchAwaitingSelection, !IsSecureEventInputEnabled(),
+           sourceSwitcher.sourceUnchanged {
+            prefix = engine.activePrefix
+        } else {
+            prefix = nil
+        }
         invalidateHostContext(reason: notificationName)
         requestAccessibilityRefresh(reason: notificationName, force: true)
+        if let field, let prefix {
+            accessibilityRefresh.rememberPrefix(prefix, field: field, source: source)
+        }
     }
 
     private func processKey(_ event: TapInput) {
@@ -1200,23 +1215,48 @@ private final class TypeClawAgent: NSObject {
             hostPolicyLogKey = logKey
         }
 
-        let missed = accessibilityRefresh.takePrefix(source: sourceSwitcher.current)
         cachedHostContextSnapshot = resolved.snapshot
         policyElement = resolved.element
         currentReplacementFocus = ReplacementFocus(resolved)
+        defer { accessibilityRefresh.discardPrefix() }
         if !resolved.snapshot.automaticProcessingDisabled {
             // Enabling accessibility can replace the initially bound element
             // before focus notifications have been registered.
             if syncLayoutWithCurrentInputSource(verifyField: true), let field = policyElement {
                 accessibilityActivation.stopProbing()
-                if missed > 0, !resolved.policy.automaticProcessingDisabled,
+                if !resolved.policy.automaticProcessingDisabled,
+                   let prefix = accessibilityRefresh.takePrefix(source: sourceSwitcher.active, field: field),
                    sourceSwitcher.unchanged(field),
                    let sample = EditorCaret.capturePrefix(field, pid: resolved.pid, radius: engine.sampleRadius),
                    case .success(let current) = focusedEditor(), CFEqual(current, field),
                    sourceSwitcher.unchanged(field) {
-                    engine.recoverPrefix(sample.units, caret: sample.caret, missed: missed)
+                    if !prefix.recover(in: engine, units: sample.units, caret: sample.caret),
+                       prefix.awaitingLetter(units: sample.units, caret: sample.caret) {
+                        checkDelayedPrefix(prefix, after: sample, pid: resolved.pid)
+                    }
                 }
             }
+        }
+    }
+
+    // The tap may have counted one letter before AX exposes it. Re-read
+    // once off main. Only a future keystroke can propose an edit.
+    private func checkDelayedPrefix(_ prefix: AccessibilityRefresh.Prefix, after prior: EditorSample, pid: pid_t) {
+        guard let revision = input.revision, let app = currentFrontmostApplication,
+              app.processIdentifier == pid else { return }
+        let generation = accessibilityRefresh.generation
+        let radius = engine.sampleRadius
+        let field = prior.element
+        editorRead.request(after: 0.020) { [input] () -> EditorSample? in
+            guard input.revision == revision, app.isActive, !IsSecureEventInputEnabled() else { return nil }
+            return EditorCaret.capturePrefix(field, pid: pid, radius: radius)
+        } apply: { [weak self] sample in
+            guard let self, let sample, sample.addsOneUnit(to: prior),
+                  generation == self.accessibilityRefresh.generation, self.input.revision == revision,
+                  self.inputSourceStateReady, self.sourceSwitcher.unchanged(field),
+                  case .success(let current) = self.focusedEditor(), CFEqual(current, field),
+                  self.sourceSwitcher.unchanged(field), self.input.revision == revision else { return }
+            prefix.recover(in: self.engine, units: sample.units, caret: sample.caret)
         }
     }
 
@@ -1605,7 +1645,7 @@ private final class InputSourceSwitcher {
     private let engine: TypeClawEngine
     private var ids: [String: UInt64] = [:]
     private var sources: [UInt64: TISInputSource] = [:]
-    private var active: UInt64 = 0
+    private(set) var active: UInt64 = 0
     private var target: UInt64 = 0
     private var contexts: [(AXUIElement, UInt64)] = []
     private var nextContext: UInt64 = 0

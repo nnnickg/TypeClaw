@@ -189,6 +189,13 @@ uint64_t typeclaw_sources_bind(TcEngine *engine,
                                uint64_t secondary);
 
 /**
+ * Copy the active, unedited prefix for one same-field focus check.
+ * # Safety
+ * The engine must be live and out writable for capacity UTF-16 units.
+ */
+size_t typeclaw_engine_copy_active_prefix(const TcEngine *engine, uint16_t *out, size_t capacity);
+
+/**
  * Seed a verified partial word without authorizing an edit.
  * # Safety
  * The engine must be live and exclusively borrowed. The sample must contain

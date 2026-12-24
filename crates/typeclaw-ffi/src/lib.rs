@@ -371,6 +371,33 @@ pub unsafe extern "C" fn typeclaw_sources_bind(
     })
 }
 
+/// Copy the active, unedited prefix for one same-field focus check.
+/// # Safety
+/// The engine must be live and out writable for capacity UTF-16 units.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_copy_active_prefix(
+    engine: *const TcEngine,
+    out: *mut u16,
+    capacity: usize,
+) -> usize {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_ref() }) else {
+            return 0;
+        };
+        if !e.native || out.is_null() || capacity != e.engine.token_len() {
+            return 0;
+        }
+        let Some(prefix) = e.typing.active_prefix(&e.engine) else {
+            return 0;
+        };
+        let output = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
+        for (slot, unit) in output.iter_mut().zip(prefix.encode_utf16()) {
+            *slot = unit;
+        }
+        capacity
+    })
+}
+
 /// Seed a verified partial word without authorizing an edit.
 /// # Safety
 /// The engine must be live and exclusively borrowed. The sample must contain

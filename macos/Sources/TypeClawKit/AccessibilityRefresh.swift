@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 // Main-thread state. Only the snapshot read runs on the serial AX queue.
@@ -6,6 +7,7 @@ public final class AccessibilityRefresh {
     private var pending: DispatchWorkItem?
     public private(set) var generation: UInt64 = 0
     public var isPending: Bool { pending != nil }
+    private var interrupted: (field: AXUIElement, units: [UInt16])?
     private var missedLetters = 0
     private var source: UInt64 = 0
 
@@ -26,7 +28,14 @@ public final class AccessibilityRefresh {
         discardPrefix()
     }
 
-    // The pending field may be protected. Keep no text or key identities.
+    // Only the previously verified field can supply text. Input arriving
+    // during the refresh contributes a count, never text or key identities.
+    public func rememberPrefix(_ units: [UInt16], field: AXUIElement, source: UInt64) {
+        guard isPending, source != 0, !units.isEmpty else { return }
+        self.source = source
+        interrupted = (field, units)
+    }
+
     public func missedLetter(source: UInt64) {
         guard isPending, source != 0 else { discardPrefix(); return }
         if self.source != source { discardPrefix() }
@@ -35,6 +44,7 @@ public final class AccessibilityRefresh {
     }
 
     public func discardPrefix() {
+        interrupted = nil
         source = 0
         missedLetters = 0
     }
@@ -47,9 +57,31 @@ public final class AccessibilityRefresh {
         }
     }
 
-    public func takePrefix(source: @autoclosure () -> UInt64) -> Int {
+    public struct Prefix {
+        fileprivate let known: [UInt16]
+        public let count: Int
+
+        public func awaitingLetter(units: [UInt16], caret: Int) -> Bool {
+            !known.isEmpty && count == known.count + 1 && caret <= units.count
+                && caret >= known.count && units[..<caret].suffix(known.count).elementsEqual(known)
+        }
+
+        @discardableResult
+        public func recover(in engine: TypeClawEngine, units: [UInt16], caret: Int) -> Bool {
+            guard caret >= count, caret <= units.count,
+                  units[(caret - count)..<caret].starts(with: known) else { return false }
+            return engine.recoverPrefix(units, caret: caret, missed: count)
+        }
+    }
+
+    public func takePrefix(source: @autoclosure () -> UInt64, field: AXUIElement? = nil) -> Prefix? {
         defer { discardPrefix() }
-        return missedLetters > 0 && self.source == source() ? missedLetters : 0
+        guard self.source != 0, self.source == source() else { return nil }
+        if let interrupted {
+            guard let field, CFEqual(field, interrupted.field) else { return nil }
+            return Prefix(known: interrupted.units, count: interrupted.units.count + missedLetters)
+        }
+        return Prefix(known: [], count: missedLetters)
     }
 
     public func request<Snapshot>(

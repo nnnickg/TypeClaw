@@ -142,6 +142,24 @@ impl Typing {
         }
     }
 
+    /// A focus notification cancels every plan. Only an ordinary, unedited
+    /// prefix can be compared with a fresh sample of the same editor.
+    pub fn active_prefix<'a>(&self, engine: &'a Engine) -> Option<&'a str> {
+        let pair = self.pair()?;
+        let policy = engine.host_context();
+        if policy.bypasses_engine()
+            || policy.automatic_switching_disabled
+            || !matches!(self.plan, Plan::None)
+            || self.needs_word()
+            || engine.token_len() == 0
+            || engine.current_layout() != pair.active.layout
+        {
+            return None;
+        }
+        let text = engine.token_candidates().get(pair.active.layout);
+        (text.encode_utf16().count() == engine.token_len()).then_some(text)
+    }
+
     /// Seed only a complete, unambiguous prefix after the host verifies a
     /// newly focused field. Never emit an edit or change the active source.
     pub fn recover_prefix(

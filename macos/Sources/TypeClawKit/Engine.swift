@@ -98,6 +98,13 @@ public final class TypeClawEngine {
         Int(typeclaw_engine_token_len(raw))
     }
 
+    public var activePrefix: [UInt16]? {
+        let count = tokenLength
+        guard count > 0 else { return nil }
+        var units = [UInt16](repeating: 0, count: count)
+        return typeclaw_engine_copy_active_prefix(raw, &units, count) == count ? units : nil
+    }
+
     public var sampleRadius: Int { typeclaw_engine_sample_radius(raw) }
     public var pendingDeleteCount: Int { Int(typeclaw_engine_pending_replacement_delete_count(raw)) }
     public var queuedAutomatic: Bool { typeclaw_engine_queued_automatic(raw) != 0 }

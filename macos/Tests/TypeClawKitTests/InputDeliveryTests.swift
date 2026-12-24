@@ -10,7 +10,7 @@ final class InputDeliveryTests: XCTestCase {
         let old = input.revision
         input.submit(key) { _ in XCTFail("crossed focus boundary") }
         XCTAssertNil(input.revision)
-        input.invalidate()
+        XCTAssertFalse(input.invalidate())
         XCTAssertNotEqual(old, input.revision)
         let done = expectation(description: "fresh input")
         input.submit(key) { event in
@@ -20,6 +20,7 @@ final class InputDeliveryTests: XCTestCase {
             done.fulfill()
         }
         wait(for: [done], timeout: 2)
+        XCTAssertTrue(input.invalidate())
     }
 
     func testOnlyTailOfBurstCanEditAndShiftDoesNotCancelIt() {
