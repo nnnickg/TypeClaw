@@ -32,6 +32,29 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(engine.checkSource(2, elapsedMs: 0).ready, 1)
     }
 
+    func testInputDuringSourceSelectionUsesTheConfirmedNativeMaps() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        for key: UInt8 in [6, 7, 18, 3] { _ = try engine.observe(physicalKey: key) }
+        XCTAssertEqual(engine.prepareEdit(Array("ghsd".utf16), caret: 4).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "прив")
+        XCTAssertEqual(engine.checkSource(1, elapsedMs: 0).retry_ms, 2)
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 2).ready, 1)
+        XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
+        XCTAssertTrue(engine.interruptAutomatic())
+        XCTAssertNil(engine.takePendingReplacement())
+        for key: UInt8 in [1, 13] { _ = try engine.observe(physicalKey: key) }
+        XCTAssertEqual(engine.prepareEdit(Array("привbт".utf16), caret: 6).ready, 1)
+        let edit = try XCTUnwrap(engine.takePendingReplacement())
+        XCTAssertEqual(edit.inverseText, "привbт")
+        XCTAssertEqual(edit.text, "привіт")
+        XCTAssertEqual(engine.editDestination, 2)
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 0).ready, 1)
+    }
+
     func testNativePunctuationUsesTheSamePositionForProbingAndInput() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()

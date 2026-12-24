@@ -167,6 +167,7 @@ private final class TypeClawAgent: NSObject {
     /// completed yet. Every path that drops that selection must re-sync the
     /// engine with the real input source or the two diverge silently.
     private var engineSwitchAwaitingSelection = false
+    private var sourceRequest: (revision: UInt64, started: TimeInterval)?
     private var currentReplacementFocus: ReplacementFocus?
     private var policyElement: AXUIElement?
     private var inputSourceStateReady = false
@@ -409,6 +410,7 @@ private final class TypeClawAgent: NSObject {
             engineSwitchAwaitingSelection = false
             cancelPendingInputSourceSelection(reason: "continuedTyping")
         }
+        if sourceRequest != nil { checkRequestedSource() }
         if engineSwitchAwaitingSelection, pendingSelection == nil {
             interruptAutomatic()
         }
@@ -768,27 +770,35 @@ private final class TypeClawAgent: NSObject {
             abandonPendingLayoutSwitch(reason: "inputSourceSelectionFailed")
             return
         }
-        func confirm() {
-            guard generation == replacementGeneration, engineSwitchAwaitingSelection,
-                  input.revision == revision else { return }
-            let elapsed = ProcessInfo.processInfo.systemUptime - started
-            let observed = sourceSwitcher.current
-            let check = engine.checkSource(observed, elapsedMs: UInt64(elapsed * 1000))
-            if check.retry_ms > 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) {
-                    confirm()
-                }
-                return
+        sourceRequest = (revision, started)
+        checkRequestedSource()
+    }
+
+    // A key can arrive inside TISSelectInputSource. Observing an already
+    // requested switch is safe. Any further edit needs a new input revision.
+    private func checkRequestedSource() {
+        guard let request = sourceRequest, engineSwitchAwaitingSelection else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - request.started
+        let observed = sourceSwitcher.current
+        let check = engine.checkSource(observed, elapsedMs: UInt64(elapsed * 1000))
+        if check.retry_ms > 0 {
+            guard input.revision == request.revision else { return }
+            let generation = replacementGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) { [weak self] in
+                guard let self, generation == self.replacementGeneration else { return }
+                self.checkRequestedSource()
             }
-            guard check.ready != 0, let field = sourceSwitcher.field, sourceSwitcher.bind(field),
-                  sourceSwitcher.current == observed, sourceSwitcher.sourceUnchanged else {
-                abandonPendingLayoutSwitch(reason: "inputSourceUnconfirmed")
-                return
-            }
-            engineSwitchAwaitingSelection = false
-            inputSourceStateReady = true
+            return
         }
-        confirm()
+        sourceRequest = nil
+        guard check.ready != 0, let field = sourceSwitcher.field, sourceSwitcher.bind(field),
+              sourceSwitcher.current == observed, sourceSwitcher.sourceUnchanged else {
+            abandonPendingLayoutSwitch(reason: "inputSourceUnconfirmed")
+            return
+        }
+        engineSwitchAwaitingSelection = false
+        inputSourceStateReady = true
+        if input.revision != request.revision { _ = engine.interruptAutomatic() }
     }
 
     private func replacementFocusIsStillValid(_ focus: ReplacementFocus) -> Bool {
@@ -867,13 +877,16 @@ private final class TypeClawAgent: NSObject {
             // A newly exposed field needs its own terminal and exclusion policy.
             // Count the triggering letter with the other missed letters. A
             // refresh must never replay a shortcut or authorize a stale edit.
-            let discovering = path == .automatic && policyElement == nil
-                && AccessibilityRefresh.canDiscover(after: failure)
+            let discovering = path == .automatic && AccessibilityRefresh.canDiscover(after: failure)
             if path != .context, failure == .policyPending || discovering {
+                // A cached editor can briefly lose its text role. Pin the
+                // unfinished prefix to that same field across the policy read.
+                let field = candidate ?? policyElement
                 invalidateHostContext(reason: "fieldPolicy")
-                requestAccessibilityRefresh(reason: "fieldPolicy", force: path == .manual, allowUnobserved: true)
-                if let candidate {
-                    accessibilityRefresh.rememberPrefix([], field: candidate, source: sourceSwitcher.current)
+                requestAccessibilityRefresh(reason: "fieldPolicy", force: path == .manual || field != nil,
+                                            allowUnobserved: true)
+                if let field {
+                    accessibilityRefresh.rememberPrefix([], field: field, source: sourceSwitcher.current)
                 }
             }
         case .success(let element):
@@ -901,6 +914,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     fileprivate func handleInputSourceChangedNotification(reload: Bool) {
+        if !reload, sourceRequest != nil, !sourceSwitcher.sourceUnchanged { checkRequestedSource() }
         if reload || !sourceSwitcher.sourceUnchanged { input.invalidate() }
         accessibilityRefresh.discardPrefix()
         if reload { sourceSwitcher.reload() }
@@ -1605,6 +1619,7 @@ private final class TypeClawAgent: NSObject {
         // expiring the generation used by its live validation closure.
         textReplacer.cancelPending(reason: reason)
         cancelPendingInputSourceSelection(reason: reason)
+        sourceRequest = nil
         replacementGeneration &+= 1
         if clearsManualToggle {
             engine.forgetToggle()

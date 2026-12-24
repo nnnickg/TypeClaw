@@ -448,12 +448,20 @@ fn layout_case(ui: &IUIAutomation, hwnd: HWND, label: &str) -> Result<(), String
             }
             let worker_started = std::time::Instant::now();
             corrected = session
-                .handle(&req, ui, &config, &mut layouts, &mut engine, |delay| {
-                    std::thread::sleep(
-                        Duration::from_millis(delay.into()).saturating_sub(req.created.elapsed()),
-                    );
-                    req.current().map(|_| ())
-                })
+                .handle(
+                    &req,
+                    ui,
+                    &config,
+                    &mut layouts,
+                    &mut engine,
+                    |req, delay| {
+                        std::thread::sleep(
+                            Duration::from_millis(delay.into())
+                                .saturating_sub(req.created.elapsed()),
+                        );
+                        req.current().map(|_| ())
+                    },
+                )
                 .map_err(|e| format!("worker {:?} {e:?}", session.trace.stage))?;
             if corrected {
                 eprintln!(

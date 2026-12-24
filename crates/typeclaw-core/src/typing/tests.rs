@@ -1565,3 +1565,185 @@ fn boundaries_cannot_replay_an_interrupted_prefix() {
         assert!(typing.destination().is_none());
     }
 }
+
+fn crossed_switch() -> (Engine, Typing) {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    typing
+        .prepare(&engine, &Snapshot::new("ghsd".into(), ""), false)
+        .unwrap();
+    assert_eq!(typing.submit().unwrap().text, "прив");
+    assert_eq!(typing.check_source(&mut engine, 2, 0), Ok(()));
+    assert!(typing.interrupt_automatic(&mut engine));
+    assert!(typing.submit().is_none());
+    (engine, typing)
+}
+
+#[test]
+fn keys_crossing_confirmation_may_straddle_the_switch_only_once() {
+    use PhysicalKey::*;
+    for (left, right, valid) in [
+        ("привbn", "", true),
+        ("привbт", "", true),
+        ("привіт", "", false),
+        ("привіn", "", false),
+        ("привbx", "", false),
+        ("привb", "n", false),
+        ("іншеbn", "", false),
+        ("ghsdbn", "", false),
+        ("привbnx", "", false),
+        ("xпривbn", "", false),
+    ] {
+        let (mut engine, mut typing) = crossed_switch();
+        for key in [B, N] {
+            typing.observe(&mut engine, letter(key));
+            assert!(typing.queued_automatic());
+        }
+        let sample = Snapshot::new(format!("before {left}"), &format!("{right} after"));
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), valid);
+        if valid {
+            assert_eq!(typing.destination(), Some(2));
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.inverse_text, left);
+            assert_eq!(plan.text, "привіт");
+            assert!(typing.confirm(&mut engine, 2));
+            typing.observe(&mut engine, Action::Manual);
+            typing
+                .prepare(&engine, &Snapshot::new("привіт".into(), ""), false)
+                .unwrap();
+            assert_eq!(typing.submit().unwrap().text, "ghsdbn");
+        }
+    }
+}
+
+#[test]
+fn crossing_keeps_space_and_discards_stale_evidence() {
+    use PhysicalKey::*;
+    let (mut engine, mut typing) = crossed_switch();
+    press(&mut typing, &mut engine, &[B, N]);
+    typing.observe(&mut engine, Action::Space);
+    typing
+        .prepare(&engine, &Snapshot::new("привbт ".into(), ""), false)
+        .unwrap();
+    let plan = typing.submit().unwrap();
+    assert_eq!(plan.inverse_text, "привbт ");
+    assert_eq!(plan.text, "привіт ");
+    assert!(typing.confirm(&mut engine, 2));
+    assert!(!typing.interrupt_automatic(&mut engine));
+    for action in [
+        Action::Bypass,
+        Action::Backspace,
+        Action::Delete,
+        Action::Left,
+        Action::Boundary,
+    ] {
+        let (mut engine, mut typing) = crossed_switch();
+        typing.observe(&mut engine, letter(B));
+        typing.observe(&mut engine, action);
+        typing.observe(&mut engine, letter(N));
+        assert!(!typing.queued_automatic());
+    }
+    let (mut engine, mut typing) = crossed_switch();
+    let pair = typing.pair().cloned();
+    typing.bind(&mut engine, 8, pair);
+    press(&mut typing, &mut engine, &[B, N]);
+    assert!(typing.pending().is_none());
+}
+
+#[test]
+fn continuation_after_space_requires_the_previous_edit_and_targets_only_the_new_word() {
+    use PhysicalKey::*;
+    for (left, ok) in [
+        ("привіт gр", true),
+        ("інший gр", false),
+        ("привіт пр", false),
+        ("привіт gх", false),
+        ("привіт  gр", false),
+    ] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 7, Some(pair));
+        press(&mut typing, &mut engine, &[G, H, S, D, B, N]);
+        typing.observe(&mut engine, Action::Space);
+        typing
+            .prepare(&engine, &Snapshot::new("ghsdbn ".into(), ""), false)
+            .unwrap();
+        assert_eq!(typing.submit().unwrap().text, "привіт ");
+        assert!(typing.confirm(&mut engine, 2));
+        assert!(typing.interrupt_automatic(&mut engine));
+        press(&mut typing, &mut engine, &[G, H]);
+        let sample = Snapshot::new(left.into(), "");
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), ok);
+        if ok {
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.inverse_text, "gр");
+            assert_eq!(plan.text, "пр");
+            assert_eq!(typing.destination(), Some(2));
+        }
+    }
+}
+
+#[test]
+fn proposal_timing_tracks_word_completion_without_rescoring() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert_eq!(typing.delay_ms(75_000), 80);
+    press(&mut typing, &mut engine, &[B, N]);
+    assert_eq!(typing.delay_ms(10_000), 15);
+    typing.observe(&mut engine, Action::Space);
+    assert_eq!(typing.delay_ms(10_000), 2);
+}
+
+#[test]
+fn crossing_back_to_the_exact_english_source_preserves_case() {
+    use PhysicalKey::*;
+    let (mut engine, mut pair) = fixture().unwrap();
+    pair.active.id = 37;
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair.reversed()));
+    press(&mut typing, &mut engine, &[H, E, L, L]);
+    typing
+        .prepare(&engine, &Snapshot::new("рудд".into(), ""), false)
+        .unwrap();
+    assert_eq!(typing.submit().unwrap().text, "hell");
+    assert!(typing.confirm(&mut engine, 37));
+    assert!(typing.interrupt_automatic(&mut engine));
+    typing.observe(
+        &mut engine,
+        Action::Letter(Stroke {
+            key: O,
+            shift: true,
+            caps: false,
+        }),
+    );
+    let sample = Snapshot::new("hellЩ".into(), "");
+    typing.prepare(&engine, &sample, false).unwrap();
+    assert_eq!(typing.destination(), Some(37));
+    assert_eq!(typing.submit().unwrap().text, "hellO");
+}
+
+#[test]
+fn crossed_input_cannot_survive_a_different_source_or_policy() {
+    for change_source in [true, false] {
+        let (mut engine, mut typing) = crossed_switch();
+        if change_source {
+            let mut pair = typing.pair().unwrap().clone();
+            pair.target.id = 37;
+            typing.bind(&mut engine, 7, Some(pair));
+        } else {
+            engine.set_host_context(crate::HostContext {
+                secure_input: true,
+                ..Default::default()
+            });
+        }
+        press(&mut typing, &mut engine, &[PhysicalKey::B, PhysicalKey::N]);
+        assert!(typing.pending().is_none());
+        assert!(typing.submit().is_none());
+    }
+}

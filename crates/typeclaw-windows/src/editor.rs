@@ -7,7 +7,7 @@ mod transaction;
 
 use crate::{
     diagnostics::Reason,
-    host::Request,
+    host::{Crossing, Request},
     layouts::Layouts,
     stages::{Focus, Progress, Route, Stage, Switch},
 };
@@ -179,6 +179,7 @@ pub struct Session {
     pub trace: Progress,
     fields: field::Contexts,
     typing: Typing,
+    crossing: Option<Crossing>,
     boundary: u64,
     last_key: Option<(u64, usize, std::time::Instant)>,
     armed: Option<(u64, u64, range::Position)>,
@@ -200,6 +201,7 @@ impl Session {
         {
             return;
         }
+        self.crossing = None;
         self.typing = Typing::default();
         self.last_key = None;
     }
@@ -226,16 +228,33 @@ impl Session {
         config: &ResolvedHostConfig,
         layouts: &mut Layouts,
         engine: &mut Engine,
-        wait: impl FnOnce(u32) -> Result<(), Reason>,
+        wait: impl FnOnce(&Request, u32) -> Result<(), Reason>,
     ) -> Result<bool, Reason> {
         self.trace = Progress {
             alt_unverified: request.alt_unverified,
             ..Progress::default()
         };
         let trace = &mut self.trace;
+        let updated;
+        let request = if let Some(crossing) = &self.crossing
+            && crossing.accepts(request)
+        {
+            updated = crossing.recheck(request);
+            &updated
+        } else {
+            self.crossing = None;
+            request
+        };
         let hwnd = request.same_context()?;
         let mut field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
         let id = trace.field;
+        if self
+            .crossing
+            .as_ref()
+            .is_some_and(|switch| switch.field != id)
+        {
+            return Err(Reason::FocusChanged);
+        }
         if field.office.is_some() {
             trace.route = Route::Office;
         }
@@ -301,7 +320,7 @@ impl Session {
             return Ok(false);
         }
         trace.stage = Stage::Coalesce;
-        wait(self.typing.delay_ms(interval_us))?;
+        wait(request, self.typing.delay_ms(interval_us))?;
         trace.stage = Stage::Caret;
         let mut before = edit.capture()?;
         if manual {
@@ -423,6 +442,9 @@ impl Session {
                 ) {
                     Ok(()) => {
                         switch.confirmed = Some(std::time::Instant::now());
+                        self.crossing = request
+                            .crossing(id, target)
+                            .filter(|_| self.typing.interrupt_automatic(engine));
                         break;
                     }
                     Err(Check::Wait(ms)) => {

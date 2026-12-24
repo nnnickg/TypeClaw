@@ -53,6 +53,26 @@ pub struct Replacement {
 }
 
 impl Replacement {
+    fn can_continue(&self) -> bool {
+        self.trailing == 0
+            && self.text != self.inverse_text
+            && self.text.chars().all(char::is_alphabetic)
+    }
+
+    // Both candidates share the verified prefix. The editor may have
+    // switched between strokes, but never back to the old map.
+    fn matches_transition(&self, text: &str) -> bool {
+        let mut switched = false;
+        text != self.text
+            && text
+                .chars()
+                .zip(self.inverse_text.chars().zip(self.text.chars()))
+                .all(|(actual, (old, new))| {
+                    switched |= actual != old;
+                    !switched || actual == new
+                })
+    }
+
     pub fn capture(engine: &Engine, target: Layout) -> Self {
         let source = match target {
             Layout::English => Layout::Secondary,
@@ -109,6 +129,20 @@ enum Plan {
     Pending(Replacement),
     Submitted(Replacement),
     Confirmed(Replacement),
+    // An automatic edit which cannot be reversed from cached text.
+    Completed(Replacement),
+}
+
+// New input can overtake either the editor readback or the OS switch.
+// Keep evidence for the next snapshot, never permission to repeat a write.
+#[derive(Default)]
+enum Continuation {
+    #[default]
+    None,
+    BeforeSwitch(String),
+    AfterSwitch {
+        previous: String,
+    },
 }
 
 #[derive(Default)]
@@ -119,7 +153,8 @@ pub struct Typing {
     edited: bool,
     trailing: usize,
     disallow_empty: bool,
-    interrupted_prefix: Option<String>,
+    continuation: Continuation,
+    automatic_delay: Option<u32>,
 }
 
 impl Typing {
@@ -142,7 +177,7 @@ impl Typing {
         } else {
             engine.reset_token();
         }
-        self.interrupted_prefix = None;
+        self.continuation = Continuation::None;
         self.edited = false;
         self.disallow_empty = false;
         self.trailing = 0;
@@ -150,8 +185,9 @@ impl Typing {
     }
 
     pub fn forget_toggle(&mut self) {
-        if matches!(self.plan, Plan::Confirmed(_)) {
+        if matches!(self.plan, Plan::Confirmed(_) | Plan::Completed(_)) {
             self.plan = Plan::None;
+            self.continuation = Continuation::None;
             self.trailing = 0;
         }
     }
@@ -164,7 +200,7 @@ impl Typing {
         if policy.bypasses_engine()
             || policy.automatic_switching_disabled
             || !matches!(self.plan, Plan::None)
-            || self.interrupted_prefix.is_some()
+            || !matches!(self.continuation, Continuation::None)
             || self.needs_word()
             || engine.token_len() == 0
             || engine.current_layout() != pair.active.layout
@@ -235,10 +271,15 @@ impl Typing {
     pub fn delay_ms(&self, interval_us: u64) -> u32 {
         match self.trigger {
             Trigger::AfterSpace => 2,
+            Trigger::Automatic if !matches!(self.continuation, Continuation::None) => {
+                crate::edit::EDIT_DELAY_MS
+            }
             Trigger::Manual | Trigger::Reverse | Trigger::Repair => {
                 correction_delay_ms(true, interval_us)
             }
-            Trigger::Automatic => correction_delay_ms(false, interval_us),
+            Trigger::Automatic => self
+                .automatic_delay
+                .unwrap_or_else(|| correction_delay_ms(false, interval_us)),
         }
     }
 
@@ -263,27 +304,73 @@ impl Typing {
         false
     }
 
-    /// A new key overtook readback. Discard the write permission, retaining
-    /// only the expected prefix for a *different*, longer word in this field.
+    /// Called when the host observed new input during an automatic edit.
     pub fn interrupt_automatic(&mut self, engine: &mut Engine) -> bool {
-        let Plan::Submitted(plan) = &mut self.plan else {
-            return false;
-        };
-        let Some((_, pair)) = &self.binding else {
-            return false;
-        };
-        if self.trigger != Trigger::Automatic
-            || plan.trailing != 0
-            || plan.delete != engine.token_len()
-            || plan.text == plan.inverse_text
-            || !plan.text.chars().all(char::is_alphabetic)
-            || !engine.resume_uncommitted_token(pair.active.layout)
+        if engine.host_context().automatic_switching_disabled
+            || engine.host_context().bypasses_engine()
         {
             return false;
         }
-        self.interrupted_prefix = Some(std::mem::take(&mut plan.text));
-        self.plan = Plan::None;
+        match &mut self.plan {
+            Plan::Submitted(plan)
+                if self.trigger == Trigger::Automatic
+                    && plan.delete == engine.token_len()
+                    && plan.can_continue() =>
+            {
+                let Some((_, pair)) = &self.binding else {
+                    return false;
+                };
+                if !engine.resume_uncommitted_token(pair.active.layout) {
+                    return false;
+                }
+                self.continuation = Continuation::BeforeSwitch(std::mem::take(&mut plan.text));
+                self.plan = Plan::None;
+            }
+            Plan::Confirmed(plan) | Plan::Completed(plan)
+                if self.trigger == Trigger::Automatic
+                    && self.trailing == 0
+                    && plan.can_continue() =>
+            {
+                plan.inverse_text.clone_from(&plan.text);
+                self.continuation = Continuation::AfterSwitch {
+                    previous: String::new(),
+                };
+            }
+            Plan::Completed(plan) if self.trigger == Trigger::AfterSpace => {
+                let previous = std::mem::take(&mut plan.text);
+                plan.inverse_text.clear();
+                plan.delete = 0;
+                self.trigger = Trigger::Automatic;
+                self.continuation = Continuation::AfterSwitch { previous };
+            }
+            _ => return false,
+        }
         true
+    }
+
+    fn extend_switched(&mut self, stroke: Stroke, limit: usize) -> Option<Layout> {
+        let (_, pair) = self.binding.as_ref()?;
+        let old = pair.target.output(stroke)?;
+        let new = pair.active.output(stroke)?;
+        if !old.is_alphabetic() || !new.is_alphabetic() {
+            return None;
+        }
+        if self.trigger != Trigger::Automatic {
+            return None;
+        }
+        let (Plan::Confirmed(mut plan) | Plan::Completed(mut plan) | Plan::Pending(mut plan)) =
+            std::mem::take(&mut self.plan)
+        else {
+            return None;
+        };
+        if plan.delete >= limit {
+            return None;
+        }
+        plan.inverse_text.push(old);
+        plan.text.push(new);
+        plan.delete += 1;
+        self.plan = Plan::Pending(plan);
+        Some(pair.active.layout)
     }
 
     pub fn observe(&mut self, engine: &mut Engine, action: Action) -> ObservationAction {
@@ -292,7 +379,17 @@ impl Typing {
             self.reset(engine);
             return ResetToken;
         }
-        if self.interrupted_prefix.is_some()
+        if matches!(self.continuation, Continuation::AfterSwitch { .. })
+            && let Action::Letter(stroke) = action
+        {
+            if !engine.host_context().automatic_switching_disabled
+                && let Some(target) = self.extend_switched(stroke, engine.config().max_token_len)
+            {
+                return SwitchFutureLayout(target);
+            }
+            self.reset(engine);
+        }
+        if !matches!(self.continuation, Continuation::None)
             && !matches!(action, Action::Letter(_))
             && !(action == Action::Space && self.queued_automatic())
         {
@@ -405,9 +502,13 @@ impl Typing {
         };
         let action = output.action.clone();
         if let SwitchFutureLayout(target) = action {
+            self.automatic_delay = crate::edit::word_delay_ms(match target {
+                Layout::English => output.score.english,
+                Layout::Secondary => output.score.secondary,
+            });
             self.trigger = Trigger::Automatic;
             let mut plan = Replacement::capture(engine, target);
-            if let Some(prefix) = &self.interrupted_prefix {
+            if let Continuation::BeforeSwitch(prefix) = &self.continuation {
                 let Some((end, _)) = plan
                     .inverse_text
                     .char_indices()
@@ -421,7 +522,7 @@ impl Typing {
             }
             self.plan = Plan::Pending(plan);
         } else if engine.token_len() == 0 {
-            self.interrupted_prefix = Option::None;
+            self.continuation = Continuation::None;
         }
         action
     }
@@ -484,14 +585,24 @@ impl Typing {
                 return Err(PlanError::Wait(5));
             }
         }
+        let mut word = if self.trigger == Trigger::AfterSpace {
+            sample.through_space(limit)
+        } else {
+            sample.word(limit)
+        }
+        .ok_or(PlanError::Snapshot)?;
+        if let Continuation::AfterSwitch { previous } = &self.continuation
+            && !word.prefix.ends_with(previous)
+        {
+            return Err(PlanError::TokenMismatch);
+        }
         if self.trigger == Trigger::AfterSpace {
-            let word = sample.through_space(limit).ok_or(PlanError::Snapshot)?;
             let (offset, delimiter) = word
                 .text
                 .char_indices()
                 .next_back()
                 .ok_or(PlanError::Snapshot)?;
-            self.check_word(engine, &word.text[..offset], 0, false, false)?;
+            self.check_word(engine, &word.text[..offset], 0, false, true)?;
             let Plan::Pending(plan) = &mut self.plan else {
                 return Err(PlanError::Snapshot);
             };
@@ -500,7 +611,6 @@ impl Typing {
             plan.delete += 1;
             return Ok(word);
         }
-        let mut word = sample.word(limit).ok_or(PlanError::Snapshot)?;
         if self.trigger.manual() {
             let pair = self.pair().ok_or(PlanError::NoToken)?;
             let original = word.text;
@@ -562,6 +672,16 @@ impl Typing {
             return (manual && !self.disallow_empty && plan.delete == 0)
                 .then_some(())
                 .ok_or(PlanError::Snapshot);
+        }
+        if matches!(self.continuation, Continuation::AfterSwitch { .. }) {
+            if !snapshot || trailing != 0 || units != plan.delete || !plan.matches_transition(text)
+            {
+                return Err(PlanError::TokenMismatch);
+            }
+            if let Plan::Pending(plan) = &mut self.plan {
+                text.clone_into(&mut plan.inverse_text);
+            }
+            return Ok(());
         }
         if plan.inverse_text == text && plan.trailing == trailing {
             return (units == plan.delete && plan.text.encode_utf16().count() == units)
@@ -713,7 +833,8 @@ impl Typing {
         let Some((_, pair)) = &mut self.binding else {
             return false;
         };
-        if pair.active.id != active {
+        let switched = pair.active.id != active;
+        if switched {
             std::mem::swap(&mut pair.active, &mut pair.target);
         }
         engine.reset_layout(plan.target);
@@ -721,7 +842,13 @@ impl Typing {
         self.trailing = plan.trailing;
         self.disallow_empty = false;
         // A mixed snapshot must never become the next toggle's destination.
-        if self.interrupted_prefix.take().is_some() || self.trigger == Trigger::Repair {
+        let continuation = std::mem::take(&mut self.continuation);
+        if switched
+            && (self.trigger == Trigger::AfterSpace
+                || matches!(continuation, Continuation::BeforeSwitch(_)))
+        {
+            self.plan = Plan::Completed(plan);
+        } else if !matches!(continuation, Continuation::None) || self.trigger == Trigger::Repair {
             self.trailing = 0;
         } else if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
             self.plan = Plan::Confirmed(plan);

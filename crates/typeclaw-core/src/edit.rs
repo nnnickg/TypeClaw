@@ -1,13 +1,30 @@
 //! Bounded editor snapshots and timing shared by both native hosts.
 pub const READBACK_TIMEOUT_MS: u32 = 150;
+const BURST_DELAY_MS: u32 = 80;
+pub(crate) const EDIT_DELAY_MS: u32 = 15;
+
+// The prefix sum includes the exact word. Coalesce partial words even
+// after a slow key, and avoid selecting a completed word during the next
+// one. A tie (including no dictionary evidence) uses typing cadence.
+pub(crate) fn word_delay_ms(score: crate::LayoutScore) -> Option<u32> {
+    use std::cmp::Ordering;
+    match score
+        .exact_count
+        .cmp(&score.prefix_sum.saturating_sub(score.exact_count))
+    {
+        Ordering::Less => Some(BURST_DELAY_MS),
+        Ordering::Greater => Some(EDIT_DELAY_MS),
+        Ordering::Equal => None,
+    }
+}
 
 /// Give a burst time to finish before selecting what may be a word prefix.
 /// A missing previous key is represented by a long interval.
 pub fn correction_delay_ms(manual: bool, interval_us: u64) -> u32 {
     if !manual && interval_us < 60_000 {
-        80
+        BURST_DELAY_MS
     } else {
-        15
+        EDIT_DELAY_MS
     }
 }
 
@@ -22,7 +39,7 @@ pub fn readback_delay_ms(attempt: u32) -> u32 {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Word<'a> {
-    prefix: &'a str,
+    pub(crate) prefix: &'a str,
     limit: usize,
     suffix: &'a str,
     pub text: &'a str,

@@ -5,10 +5,26 @@ import XCTest
 final class AccessibilityRefreshTests: XCTestCase {
     func testInitialDiscoveryNeverRetriesRejectedFields() {
         XCTAssertTrue(AccessibilityRefresh.canDiscover(after: .notEditor))
+        XCTAssertTrue(AccessibilityRefresh.canDiscover(after: .lookup(AXError.cannotComplete.rawValue)))
         XCTAssertTrue(AccessibilityRefresh.canDiscover(after: .lookup(AXError.noValue.rawValue)))
         for failure: LayoutTrace.FocusFailure in [.wrongOwner, .disabledEditor, .secureField,
             .secureInput, .notFocused, .focusChanged, .noEditableRange, .lookup(AXError.apiDisabled.rawValue)] {
             XCTAssertFalse(AccessibilityRefresh.canDiscover(after: failure))
+        }
+    }
+
+    func testRediscoveryRequiresTheOriginalFieldAndSource() {
+        let field = AXUIElementCreateApplication(getpid())
+        let other = AXUIElementCreateSystemWide()
+        let refresh = AccessibilityRefresh()
+        defer { refresh.invalidate() }
+        for (element, source, expected) in [(field, 1, true), (field, 2, false), (other, 1, false)] {
+            refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+            refresh.rememberPrefix([], field: field, source: 1)
+            refresh.missedLetter(source: 1)
+            let prefix = refresh.takePrefix(source: UInt64(source), field: element)
+            XCTAssertEqual(prefix?.count, expected ? 1 : nil)
+            XCTAssertNil(refresh.takePrefix(source: 1, field: field))
         }
     }
 

@@ -66,9 +66,8 @@ executable. Your personal configuration and language packs are separate.
   [UI Automation value update](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-setvalue)
   when its entire document and value match the target word. Without a safe
   operation TypeClaw skips the field. The editor controls Undo grouping.
-- Windows schedules corrections after 15 ms, or 80 ms for automatic
-  correction when keys arrive less than 60 ms apart. A plain Space can
-  complete a queued word after 2 ms. Other input interrupts the wait.
+- The worker uses the [shared correction timing](architecture.md#shared-editor-contract).
+  Other input interrupts the wait.
   UI Automation runs on the worker. If a text provider starts late, the worker can recheck the same focused element. After selection,
   insertion or caret restoration, it can repeat a read only while the exact
   previous state remains visible. A focus change or unexpected range cancels

@@ -4,8 +4,11 @@
 
 Both hosts feed physical actions into the same [Rust typing session](../crates/typeclaw-core/src/typing.rs).
 It tracks the exact source pair, pending correction, edits and caret offset.
-A manual request or ordinary typing waits 15 ms. During a burst the automatic
-delay is 80 ms. Another letter can resume the queued token on its original map.
+Manual requests wait 15 ms. For automatic proposals, Rust compares the
+frequency of the proposed word with the combined frequency of longer words
+in the existing prefix sample. It waits 80 ms when continuations dominate
+and 15 ms when the complete word dominates. A tie uses typing cadence.
+Another letter can resume the queued token on its original map.
 An unmodified Space can instead finish the proposal after 2 ms. Rust requires
 the exact word and a single space or nonbreaking space in the editor.
 
@@ -20,6 +23,13 @@ and passes the observed source ID to `Typing::check_source`. An unchanged source
 can take up to 250 ms to settle. A different source cancels confirmation.
 The confirmed destination becomes the active map for subsequent keys.
 Space clears the previous word's toggle history and keeps the active map.
+
+When input overlaps a switch, both adapters report the overlap to Rust.
+A fresh snapshot must match the converted prefix and every new stroke on
+the two bound maps, in order, with at most one transition to the destination.
+Across a space the previous edit must still be adjacent and only the new
+word is eligible. Already correct text requires no write. A different field,
+source pair, caret or spelling invalidates recovery.
 
 macOS owns Accessibility, Unicode delivery and input-source selection.
 The [Windows adapter](windows.md#limits-and-privacy) owns UI Automation, native

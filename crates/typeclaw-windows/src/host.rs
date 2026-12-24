@@ -96,7 +96,53 @@ pub struct Request {
     pub alt_unverified: bool,
 }
 
+// Physical positions queued during a confirmed switch can still carry
+// the old HKL. Only those positions can be checked against the new HKL.
+pub struct Crossing {
+    pub field: u64,
+    hwnd: usize,
+    boundary: u64,
+    original: usize,
+    target: usize,
+    start: u64,
+    end: u64,
+}
+
+impl Crossing {
+    pub fn accepts(&self, request: &Request) -> bool {
+        self.start < request.generation
+            && request.generation <= self.end
+            && self.hwnd == request.focus
+            && self.boundary == request.boundary
+            && (request.hkl == self.original || request.hkl == self.target)
+            && matches!(request.action, Action::Letter(_) | Action::Space)
+    }
+
+    pub fn recheck(&self, request: &Request) -> Request {
+        Request {
+            hkl: self.target,
+            ..*request
+        }
+    }
+}
+
 impl Request {
+    pub fn crossing(&self, field: u64, target: usize) -> Option<Crossing> {
+        let end = GENERATION.load(Ordering::Acquire);
+        (self.hkl != target
+            && self.generation < end
+            && self.boundary == BOUNDARY.load(Ordering::Acquire))
+        .then_some(Crossing {
+            field,
+            hwnd: self.focus,
+            boundary: self.boundary,
+            original: self.hkl,
+            target,
+            start: self.generation,
+            end,
+        })
+    }
+
     #[cfg(test)]
     pub fn fixture(hwnd: HWND) -> Self {
         Self {
@@ -547,9 +593,14 @@ fn worker(
             }
         };
         crate::selection::EDIT.reset_collision();
-        let result = session.handle(&request, &ui, &config, &mut layouts, &mut engine, |delay| {
-            request.wait_for_input(delay, &rx, &mut next)
-        });
+        let result = session.handle(
+            &request,
+            &ui,
+            &config,
+            &mut layouts,
+            &mut engine,
+            |request, delay| request.wait_for_input(delay, &rx, &mut next),
+        );
         if request.action == Action::Manual {
             let _ =
                 MANUAL.compare_exchange(request.generation, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -767,4 +818,64 @@ pub(crate) fn scratch_hook() -> Result<ScratchHook, String> {
     });
     let id = rx.recv().map_err(|_| "scratch hook failed")?;
     Ok(ScratchHook(id, Some(handle)))
+}
+
+#[test]
+fn only_keys_inside_the_verified_switch_can_follow_its_layout() {
+    let crossing = Crossing {
+        field: 3,
+        hwnd: 1,
+        boundary: 7,
+        original: 10,
+        target: 20,
+        start: 2,
+        end: 4,
+    };
+    let request = Request {
+        focus: 1,
+        boundary: 7,
+        hkl: 10,
+        generation: 3,
+        created: Instant::now(),
+        action: Action::from_position(0, false, false),
+        alt_unverified: false,
+    };
+    assert!(crossing.accepts(&request));
+    let updated = crossing.recheck(&request);
+    assert_eq!(updated.hkl, 20);
+    assert_eq!(updated.generation, request.generation);
+    assert_eq!(updated.created, request.created);
+    assert!(crossing.accepts(&Request {
+        generation: 4,
+        ..updated
+    }));
+    for other in [
+        Request {
+            generation: 2,
+            ..request
+        },
+        Request {
+            generation: 5,
+            ..request
+        },
+        Request {
+            focus: 2,
+            ..request
+        },
+        Request {
+            boundary: 8,
+            ..request
+        },
+        Request { hkl: 30, ..request },
+        Request {
+            action: Action::Manual,
+            ..request
+        },
+        Request {
+            action: Action::Delete,
+            ..request
+        },
+    ] {
+        assert!(!crossing.accepts(&other));
+    }
 }

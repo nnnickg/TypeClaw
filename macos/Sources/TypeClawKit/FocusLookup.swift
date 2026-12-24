@@ -107,6 +107,9 @@ enum FocusLookup {
         }
         var enabled: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled)
+        // A busy provider has not answered AXEnabled. Reject this read,
+        // but allow fresh discovery. An explicit false stays disabled.
+        if status == .cannotComplete { return .lookup(status.rawValue) }
         guard acceptsEnabledState(status, value: enabled, canReplaceSelection: writable(kAXSelectedTextAttribute))
         else { return .disabledEditor }
         guard attribute(kAXFocusedAttribute) as? Bool == true else { return .notFocused }
