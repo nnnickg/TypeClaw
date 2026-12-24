@@ -8,7 +8,25 @@ alphabet must match the pack's 26 letter positions as a set in each case.
 Unsupported positions, multi-unit output and dead slots break the token.
 A direct accented letter can convert. A multi-key composition without one
 corresponding destination stroke stays literal. AltGr and Option chords bypass
-conversion. The engine still decides whether punctuation has dictionary evidence.
+conversion.
+
+A punctuation key can produce a letter on the other layout. For a trailing
+run of such keys, the shared engine compares the full mapping with completed
+words followed by literal punctuation. When a complete reading meets the
+minimum word length, shorter readings below that minimum drop out of the
+comparison. A close score keeps automatic correction
+off for that reading. An explicit tap uses the physical mapping in a tie.
+Literal punctuation does not count toward the minimum word length.
+A literal ending can include Unicode punctuation such as an ellipsis.
+An all-caps word supplies the case for a punctuation key only when the native
+map agrees on the same letter. A tap again reverses the confirmed edit.
+
+For a manual tap between words without spaces, a plausible full mapping takes
+priority. Otherwise the engine uses Unicode word boundaries and requires
+complete dictionary readings on both sides, each meeting the configured
+minimum word length. Only the word containing the caret is replaced.
+Uncertain splits, conflicting keyboard mappings and changed editor snapshots
+cancel the edit. Automatic correction never expands a partial match.
 
 The most recent exact source in the focused control wins. If it disappears,
 only a source with the same four output rows across the 48 probed positions is

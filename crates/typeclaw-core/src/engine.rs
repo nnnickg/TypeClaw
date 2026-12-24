@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use crate::data::{LanguageBundle, LanguageModel};
+use crate::ending::Ending;
 use crate::score::{NgramTotals, has_dictionary_evidence, score_layout, score_layout_with_ngrams};
 use crate::sources::{Pair, Stroke};
 use crate::{
@@ -16,6 +17,7 @@ pub struct Engine {
     ngrams: LayoutNgrams,
     english_punctuation_letter_key_count: usize,
     score_cache: Option<ScoreAnalysis>,
+    ending: Ending,
     layout: Layout,
     token_start_layout: Layout,
     bypass_until_boundary: bool,
@@ -133,6 +135,7 @@ impl Engine {
             ngrams: LayoutNgrams::default(),
             english_punctuation_letter_key_count: 0,
             score_cache: None,
+            ending: Ending::Mapped,
             layout: Layout::English,
             token_start_layout: Layout::English,
             bypass_until_boundary: false,
@@ -160,6 +163,16 @@ impl Engine {
         &self.candidates
     }
 
+    /// Render for delivery without changing the rolling candidates.
+    pub fn rendered(&self, layout: Layout) -> String {
+        match layout {
+            Layout::Secondary => self
+                .ending
+                .render(&self.candidates.english, &self.candidates.secondary),
+            Layout::English => self.candidates.english.clone(),
+        }
+    }
+
     pub fn token_score(&mut self) -> ScoreAnalysis {
         self.score_current()
     }
@@ -175,6 +188,7 @@ impl Engine {
         self.candidates.secondary.clear();
         self.ngrams.clear();
         self.english_punctuation_letter_key_count = 0;
+        self.ending = Ending::Mapped;
         self.score_cache = None;
         self.bypass_until_boundary = false;
         self.token_start_layout = self.layout;
@@ -192,14 +206,7 @@ impl Engine {
 
     pub fn reset_layout(&mut self, layout: Layout) {
         self.layout = layout;
-        self.token.clear();
-        self.candidates.english.clear();
-        self.candidates.secondary.clear();
-        self.ngrams.clear();
-        self.english_punctuation_letter_key_count = 0;
-        self.score_cache = None;
-        self.bypass_until_boundary = false;
-        self.token_start_layout = layout;
+        self.reset_token();
     }
 
     pub fn letter_event_from_char(&self, value: char) -> Option<LetterEvent> {
@@ -333,6 +340,7 @@ impl Engine {
         self.token.push(event);
         self.push_candidate_chars(english, secondary, punctuation);
 
+        self.resolve_ending(punctuation);
         if self.should_reset_on_separator(punctuation) {
             self.reset_token();
             let action = if had_token_before_event {
@@ -394,6 +402,7 @@ impl Engine {
         self.candidates.secondary.pop();
         self.ngrams.pop();
         self.score_cache = None;
+        self.resolve_ending(self.candidates.english.ends_with(crate::ending::is_symbol));
         if self.token.is_empty() {
             let previous_layout = self.layout;
             self.layout = self.token_start_layout;
@@ -426,30 +435,44 @@ impl Engine {
     /// only applies to `self.candidates` via `score_current()`. Use this method
     /// for one-off comparisons; use `token_score()` for the cached hot path.
     pub fn score(&self, candidates: &LayoutCandidates) -> ScoreAnalysis {
-        let english = self.bundle.pack(Layout::English);
-        let secondary = self.bundle.pack(Layout::Secondary);
         ScoreAnalysis {
-            english: score_layout(
-                Layout::English,
-                &candidates.english,
-                &english.model,
-                &english.dict,
-                &english.dict_index,
-                &self.config,
-            ),
-            secondary: score_layout(
-                Layout::Secondary,
-                &candidates.secondary,
-                &secondary.model,
-                &secondary.dict,
-                &secondary.dict_index,
-                &self.config,
-            ),
+            english: self.score_text(Layout::English, &candidates.english),
+            secondary: self.score_text(Layout::Secondary, &candidates.secondary),
+        }
+    }
+
+    pub(crate) fn score_text(&self, layout: Layout, text: &str) -> crate::LayoutScore {
+        let pack = self.bundle.pack(layout);
+        score_layout(
+            layout,
+            text,
+            &pack.model,
+            &pack.dict,
+            &pack.dict_index,
+            &self.config,
+        )
+    }
+
+    fn resolve_ending(&mut self, punctuation: bool) {
+        self.ending = Ending::Mapped;
+        if punctuation && self.token_start_layout == Layout::English {
+            let score = self.score_current();
+            self.ending = self.classify_ending(
+                &self.candidates.english,
+                &self.candidates.secondary,
+                score.secondary,
+            );
+            self.score_cache = Some(self.ending_score(self.ending, score));
         }
     }
 
     fn decide(&self, score: &ScoreAnalysis) -> Decision {
-        if self.token.len() < self.config.min_token_len {
+        let word_len = match self.ending {
+            Ending::Ambiguous => return Decision::Keep,
+            Ending::Literal { source, .. } => self.candidates.english[..source].chars().count(),
+            Ending::Mapped => self.token.len(),
+        };
+        if word_len < self.config.min_token_len {
             return Decision::Keep;
         }
 
@@ -516,7 +539,8 @@ impl Engine {
     }
 
     fn should_reset_on_separator(&mut self, punctuation: bool) -> bool {
-        if self.layout != Layout::English || !punctuation {
+        if self.layout != Layout::English || !punctuation || !matches!(self.ending, Ending::Mapped)
+        {
             return false;
         }
 

@@ -3,6 +3,15 @@ import XCTest
 @testable import TypeClawKit
 
 final class AccessibilityRefreshTests: XCTestCase {
+    func testInitialDiscoveryNeverRetriesRejectedFields() {
+        XCTAssertTrue(AccessibilityRefresh.canDiscover(after: .notEditor))
+        XCTAssertTrue(AccessibilityRefresh.canDiscover(after: .lookup(AXError.noValue.rawValue)))
+        for failure: LayoutTrace.FocusFailure in [.wrongOwner, .disabledEditor, .secureField,
+            .secureInput, .notFocused, .focusChanged, .noEditableRange, .lookup(AXError.apiDisabled.rawValue)] {
+            XCTAssertFalse(AccessibilityRefresh.canDiscover(after: failure))
+        }
+    }
+
     func testStandaloneOptionPreservesOnlyThePendingLetterCount() {
         let refresh = AccessibilityRefresh()
         refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })

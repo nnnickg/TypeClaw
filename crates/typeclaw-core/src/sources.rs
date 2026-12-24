@@ -46,7 +46,11 @@ impl Source {
 
     pub fn output(&self, stroke: Stroke) -> Option<char> {
         let index = stroke.key.index() + WIDTH * (stroke.shift as usize + 2 * stroke.caps as usize);
-        let ch = char::from_u32(self.map[index])?;
+        self.output_at(index)
+    }
+
+    pub(crate) fn output_at(&self, index: usize) -> Option<char> {
+        let ch = char::from_u32(*self.map.get(index)?)?;
         (!ch.is_control() && !ch.is_whitespace() && ch.len_utf16() == 1).then_some(ch)
     }
 }
@@ -68,24 +72,37 @@ impl Pair {
     // An existing word may predate the last layout switch.
     // Only infer the other map when every letter rules out
     // the active one. The caller still verifies every destination stroke.
-    pub(crate) fn reversed_for_word(&self, text: &str) -> Option<Self> {
-        text.chars()
-            .all(|ch| ch.is_alphabetic() && !self.active.map.contains(&(ch as u32)))
-            .then(|| Self {
-                active: self.target.clone(),
-                target: self.active.clone(),
-            })
+    pub(crate) fn reversed_for_word(&self, text: &str, snapshot: bool) -> Option<Self> {
+        let mut letters = text
+            .chars()
+            .filter(|&ch| !snapshot || !crate::ending::is_symbol(ch))
+            .peekable();
+        (letters.peek().is_some()
+            && letters.all(|ch| ch.is_alphabetic() && !self.active.map.contains(&(ch as u32))))
+        .then(|| Self {
+            active: self.target.clone(),
+            target: self.active.clone(),
+        })
     }
 
     /// An editor snapshot has no modifier history. Accept a character only
     /// when every possible native stroke agrees on its destination.
     pub fn convert_edited_char(&self, ch: char) -> Option<char> {
-        self.edited_stroke(ch).and_then(|s| self.target.output(s))
+        self.stroke_in_word(ch, None)
+            .and_then(|s| self.target.output(s))
     }
 
-    pub(crate) fn edited_stroke(&self, ch: char) -> Option<Stroke> {
-        let mut converted = None;
-        let mut matched = None;
+    pub(crate) fn maps_to_letter(&self, ch: char) -> bool {
+        self.active.map.iter().enumerate().any(|(i, &value)| {
+            value == ch as u32 && self.target.output_at(i).is_some_and(char::is_alphabetic)
+        })
+    }
+
+    // Only Caps Lock can be inferred, and only if the two renderings
+    // are the same letter on the same physical key, differing in case.
+    pub(crate) fn stroke_in_word(&self, ch: char, caps: Option<bool>) -> Option<Stroke> {
+        let mut converted: Option<char> = None;
+        let mut matched: Option<Stroke> = None;
         for (index, &value) in self.active.map.iter().enumerate() {
             if value != ch as u32 {
                 continue;
@@ -101,8 +118,20 @@ impl Pair {
             } else {
                 en
             };
-            if converted.is_some_and(|other| other != output) {
-                return None;
+            if let (Some(other), Some(prior)) = (converted, matched)
+                && other != output
+            {
+                if prior.key != stroke.key
+                    || prior.shift != stroke.shift
+                    || prior.caps == stroke.caps
+                    || !other.to_lowercase().eq(output.to_lowercase())
+                    || other.is_uppercase() == output.is_uppercase()
+                {
+                    return None;
+                }
+                if stroke.caps != caps? {
+                    continue;
+                }
             }
             converted = Some(output);
             matched = Some(stroke);

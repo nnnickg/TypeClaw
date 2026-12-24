@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use typeclaw_core::data::LanguageBundle;
 use typeclaw_core::edit::Snapshot;
-use typeclaw_core::sources::{MAP_LEN, Source, Sources, Stroke};
+use typeclaw_core::sources::{MAP_LEN, Source, Sources};
 use typeclaw_core::typing::{Action, Check, Replacement, Typing};
 use typeclaw_core::{
     Engine, EngineConfig, InputEvent, Layout, LetterEvent, ObservationAction, PhysicalKey,
@@ -1740,16 +1740,14 @@ pub unsafe extern "C" fn typeclaw_engine_observe(
                     TC_EVENT_RIGHT => Action::Right,
                     TC_EVENT_SPACE if event.modifiers & TC_MOD_SHIFT == 0 => Action::Space,
                     TC_EVENT_SPACE => Action::Boundary,
-                    _ => match decode_event(event) {
-                        Some(InputEvent::Letter(letter)) => Action::Letter(Stroke {
-                            key: letter.physical_key,
-                            shift: letter.shift,
-                            caps: event.modifiers & TC_MOD_CAPS != 0,
-                        }),
-                        Some(InputEvent::Backspace) => Action::Backspace,
-                        Some(InputEvent::EndToken) => Action::Boundary,
-                        _ => Action::Bypass,
-                    },
+                    TC_EVENT_LETTER => Action::from_position(
+                        event.physical,
+                        event.modifiers & TC_MOD_SHIFT != 0,
+                        event.modifiers & TC_MOD_CAPS != 0,
+                    ),
+                    TC_EVENT_BACKSPACE => Action::Backspace,
+                    TC_EVENT_END_TOKEN => Action::Boundary,
+                    _ => Action::Bypass,
                 }
             };
             out.write(engine.typing.observe(&mut engine.engine, action));

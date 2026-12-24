@@ -22,8 +22,12 @@ pub fn scratch_scan(key: typeclaw_core::PhysicalKey) -> Option<u16> {
         .map(|scan| scan as u16)
 }
 
+pub fn position(scan: u32) -> Option<u8> {
+    SCANS.iter().position(|&s| s == scan).map(|i| i as u8)
+}
+
 pub fn physical(scan: u32) -> Option<PhysicalKey> {
-    PhysicalKey::from_index(SCANS.iter().position(|&s| s == scan)? as u8)
+    PhysicalKey::from_index(position(scan)?)
 }
 
 fn keyboard(hkl: HKL) -> [u32; MAP_LEN] {
@@ -88,6 +92,18 @@ mod tests {
     use super::*;
     use typeclaw_core::Layout;
     use windows::core::w;
+
+    #[test]
+    fn punctuation_uses_the_same_position_for_input_and_probing() {
+        use typeclaw_core::typing::Action;
+        assert_eq!(physical(0x33), Some(PhysicalKey::Comma));
+        assert_eq!(physical(0x34), Some(PhysicalKey::Period));
+        assert_eq!(
+            position(0x35).map(|p| Action::from_position(p, true, false)),
+            Some(Action::ExtraPosition(WIDTH + 46))
+        );
+        assert_eq!(position(0x1c), None);
+    }
 
     #[test]
     fn native_english_maps() -> Result<(), Box<dyn std::error::Error>> {

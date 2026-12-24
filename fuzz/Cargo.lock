@@ -219,16 +219,18 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "typeclaw-core"
-version = "2.3.0"
+version = "3.1.0"
 dependencies = [
  "fst",
  "serde",
  "toml",
+ "unicode-general-category",
+ "unicode-segmentation",
 ]
 
 [[package]]
 name = "typeclaw-ffi"
-version = "2.3.0"
+version = "3.1.0"
 dependencies = [
  "typeclaw-core",
  "typeclaw-host-config",
@@ -245,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-host-config"
-version = "2.3.0"
+version = "3.1.0"
 dependencies = [
  "serde",
  "toml",
@@ -253,10 +255,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9629274872b2bfaf8d66f5f15725007f635594914870f65218920345aa11aa8c"
 
 [[package]]
 name = "wasip2"

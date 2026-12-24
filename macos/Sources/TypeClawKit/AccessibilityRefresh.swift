@@ -7,6 +7,7 @@ public final class AccessibilityRefresh {
     private var pending: DispatchWorkItem?
     public private(set) var generation: UInt64 = 0
     public var isPending: Bool { pending != nil }
+    public var verifyingField: Bool { isPending && (interrupted != nil || missedLetters > 0) }
     private var interrupted: (field: AXUIElement, units: [UInt16])?
     private var missedLetters = 0
     private var source: UInt64 = 0
@@ -28,10 +29,20 @@ public final class AccessibilityRefresh {
         discardPrefix()
     }
 
-    // Only the previously verified field can supply text. Input arriving
-    // during the refresh contributes a count, never text or key identities.
+    // A newly activated provider may still be exposing the window.
+    // This only permits another policy read, never an edit or a focus override.
+    public static func canDiscover(after failure: LayoutTrace.FocusFailure) -> Bool {
+        switch failure {
+        case .notEditor: return true
+        case .lookup(let status): return FocusLookup.canConsultSystem(status)
+        default: return false
+        }
+    }
+
+    // Empty units pin a newly exposed field without reading it before
+    // policy approval. Subsequent letters contribute only a count.
     public func rememberPrefix(_ units: [UInt16], field: AXUIElement, source: UInt64) {
-        guard isPending, source != 0, !units.isEmpty else { return }
+        guard isPending, source != 0 else { return }
         self.source = source
         interrupted = (field, units)
     }
@@ -59,11 +70,12 @@ public final class AccessibilityRefresh {
 
     public struct Prefix {
         fileprivate let known: [UInt16]
+        fileprivate let verifiedField: Bool
         public let count: Int
 
         public func awaitingLetter(units: [UInt16], caret: Int) -> Bool {
-            !known.isEmpty && count == known.count + 1 && caret <= units.count
-                && caret >= known.count && units[..<caret].suffix(known.count).elementsEqual(known)
+            guard verifiedField, count > known.count, caret >= count - 1, caret <= units.count else { return false }
+            return units[(caret - (count - 1))..<caret].starts(with: known)
         }
 
         @discardableResult
@@ -76,12 +88,12 @@ public final class AccessibilityRefresh {
 
     public func takePrefix(source: @autoclosure () -> UInt64, field: AXUIElement? = nil) -> Prefix? {
         defer { discardPrefix() }
-        guard self.source != 0, self.source == source() else { return nil }
+        guard self.source != 0, self.source == source(), missedLetters > 0 || interrupted?.units.isEmpty == false else { return nil }
         if let interrupted {
             guard let field, CFEqual(field, interrupted.field) else { return nil }
-            return Prefix(known: interrupted.units, count: interrupted.units.count + missedLetters)
+            return Prefix(known: interrupted.units, verifiedField: true, count: interrupted.units.count + missedLetters)
         }
-        return Prefix(known: [], count: missedLetters)
+        return Prefix(known: [], verifiedField: false, count: missedLetters)
     }
 
     public func request<Snapshot>(

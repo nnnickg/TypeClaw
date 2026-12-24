@@ -799,6 +799,28 @@ mod tests {
             assert_eq!(read(), "prefix зщке suffix");
             SendMessageW(hwnd, EM_UNDO, None, None);
             assert_eq!(read(), "prefix port suffix");
+
+            SetWindowTextW(hwnd, w!("ghsdbn,ghsdbn"))?;
+            assert!(select(hwnd, 11, 11).is_ok());
+            let (mut engine, pair) = fixture().map_err(|_| E_FAIL)?;
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 1, Some(pair));
+            typing.observe(&mut engine, Action::Arm);
+            typing.observe(&mut engine, Action::Manual);
+            let sample = typeclaw_core::edit::Snapshot::from_utf16(
+                &read().encode_utf16().collect::<Vec<_>>(),
+                11,
+            )
+            .ok_or(E_FAIL)?;
+            let word = typing
+                .prepare(&engine, &sample, false)
+                .map_err(|_| E_FAIL)?;
+            let plan = typing.submit().ok_or(E_FAIL)?;
+            assert_eq!((word.text, plan.trailing), ("ghsdbn", 2));
+            assert!(replace(hwnd, 11, plan.trailing as u32, plan, |_| Ok(()), || true).is_ok());
+            assert_eq!(read(), "ghsdbn,привіт");
+            SendMessageW(hwnd, EM_UNDO, None, None);
+            assert_eq!(read(), "ghsdbn,ghsdbn");
             DestroyWindow(hwnd)?;
         }
         Ok(())

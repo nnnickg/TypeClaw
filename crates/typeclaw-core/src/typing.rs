@@ -8,6 +8,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Letter(Stroke),
+    ExtraPosition(usize),
     Backspace,
     Delete,
     Left,
@@ -17,6 +18,29 @@ pub enum Action {
     Space,
     Boundary,
     Bypass,
+}
+
+impl Action {
+    /// Native maps include punctuation on positions outside the pack alphabet.
+    pub fn from_position(position: u8, shift: bool, caps: bool) -> Self {
+        use crate::sources::WIDTH;
+        if let Some(key) = crate::PhysicalKey::from_index(position) {
+            Self::Letter(Stroke { key, shift, caps })
+        } else if (position as usize) < WIDTH {
+            Self::ExtraPosition(position as usize + WIDTH * (shift as usize + 2 * caps as usize))
+        } else {
+            Self::Bypass
+        }
+    }
+
+    fn literal(self, pair: &Pair, started: bool) -> Option<char> {
+        let (ch, other) = match self {
+            Self::ExtraPosition(i) => (pair.active.output_at(i)?, pair.target.output_at(i)?),
+            Self::Letter(stroke) => (pair.active.output(stroke)?, pair.target.output(stroke)?),
+            _ => return None,
+        };
+        crate::ending::literal_ending(ch, started, || other.is_alphabetic()).then_some(ch)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,7 +62,7 @@ impl Replacement {
         Self {
             target,
             delete: engine.token_len(),
-            text: candidates.get(target).to_owned(),
+            text: engine.rendered(target),
             inverse_text: candidates.get(source).to_owned(),
             trailing: 0,
         }
@@ -179,8 +203,9 @@ impl Typing {
         {
             return false;
         }
+        let caps = crate::ending::word_caps(word.text);
         for (i, ch) in word.text.chars().enumerate() {
-            let Some(stroke) = pair.edited_stroke(ch) else {
+            let Some(stroke) = pair.stroke_in_word(ch, caps) else {
                 engine.reset_layout(pair.active.layout);
                 return false;
             };
@@ -216,7 +241,11 @@ impl Typing {
     }
 
     pub fn resume(&mut self, engine: &mut Engine) -> bool {
-        if !self.queued_automatic() {
+        if !self.queued_automatic()
+            || self
+                .pending()
+                .is_some_and(|p| p.delete != engine.token_len())
+        {
             return false;
         }
         if let Some(pair) = self.pair()
@@ -234,6 +263,19 @@ impl Typing {
             self.reset(engine);
             return ResetToken;
         }
+        // A literal can finish an existing proposal, never initiate one.
+        // Include it in both sides so the snapshot must match it exactly.
+        if self.trigger == Trigger::Automatic
+            && let Plan::Pending(plan) = &mut self.plan
+            && plan.delete < engine.config().max_token_len
+            && let Some((_, pair)) = &self.binding
+            && let Some(ch) = action.literal(pair, plan.delete > engine.token_len())
+        {
+            plan.inverse_text.push(ch);
+            plan.text.push(ch);
+            plan.delete += 1;
+            return SwitchFutureLayout(plan.target);
+        }
         if let Some(plan) = self.pending() {
             if action == Action::Space && self.trigger == Trigger::Automatic {
                 let target = plan.target;
@@ -249,7 +291,9 @@ impl Typing {
             return None;
         }
         if action == Action::Manual {
-            let Some(pair) = self.pair() else { return None };
+            let Some((_, pair)) = &self.binding else {
+                return None;
+            };
             let target = pair.target.layout;
             self.trigger = Trigger::Manual;
             let mut plan = match std::mem::take(&mut self.plan) {
@@ -261,6 +305,16 @@ impl Typing {
                 }
                 _ => Replacement::capture(engine, target),
             };
+            // A symbol has no visible case. Use the same native letter case
+            // as a snapshot of the all-caps word, without changing its spelling.
+            if self.trigger == Trigger::Manual
+                && plan.inverse_text.contains(crate::ending::is_symbol)
+                && crate::ending::word_caps(&plan.inverse_text) == Some(true)
+                && let Some(mapped) = engine.edited_word(pair, &plan.inverse_text)
+                && mapped.to_lowercase() == plan.text.to_lowercase()
+            {
+                plan.text = mapped;
+            }
             plan.trailing = self.trailing;
             self.plan = Plan::Pending(plan);
             return engine.force_switch_layout().action.clone();
@@ -304,7 +358,7 @@ impl Typing {
                 engine.reset_token();
                 return ResetToken;
             }
-            Action::Space | Action::Boundary | Action::Bypass => {
+            Action::Space | Action::Boundary | Action::ExtraPosition(_) | Action::Bypass => {
                 self.edited = false;
                 engine.observe(if action != Action::Bypass {
                     InputEvent::EndToken
@@ -358,7 +412,10 @@ impl Typing {
     ) -> Result<Word<'a>, PlanError> {
         let limit = engine.config().max_token_len;
         let plan = self.pending().ok_or(PlanError::NoToken)?;
-        if !retry && !self.trigger.manual() && !engine.host_context().bypasses_engine() {
+        if engine.host_context().bypasses_engine() {
+            return Err(PlanError::Snapshot);
+        }
+        if !retry && !self.trigger.manual() {
             let original = plan.inverse_text.as_str();
             let prior = match self.trigger {
                 Trigger::AfterSpace => Some(original),
@@ -393,15 +450,32 @@ impl Typing {
             plan.delete += 1;
             return Ok(word);
         }
-        let word = sample.word(limit).ok_or(PlanError::Snapshot)?;
-        // Binding changes discard the old plan. A new standalone tap may
-        // use the verified word at or behind the caret without typing history.
-        // Keep the first position of the following word out of reach.
-        let manual = self.trigger.manual();
-        let recover = self.trigger == Trigger::Manual
-            && plan.delete == 0
-            && word.trailing < word.text.encode_utf16().count();
-        self.check_word(engine, word.text, word.trailing, manual, recover)?;
+        let mut word = sample.word(limit).ok_or(PlanError::Snapshot)?;
+        if self.trigger.manual() {
+            let pair = self.pair().ok_or(PlanError::NoToken)?;
+            let tracked = self.trigger == Trigger::Manual && plan.inverse_text == word.text;
+            let original = word.text;
+            let trailing = word.trailing;
+            word = sample
+                .focused_word(word, engine, pair)
+                .ok_or(PlanError::Ambiguous)?;
+            if tracked && word.text != original {
+                // Validate the entire tracked run before reducing its range.
+                if plan.trailing != trailing {
+                    return Err(PlanError::CaretMismatch);
+                }
+                self.check_word(engine, original, trailing, true, true)?;
+                self.reconstruct(engine, word.text, word.trailing, true, false)?;
+                return Ok(word);
+            }
+        }
+        self.check_word(
+            engine,
+            word.text,
+            word.trailing,
+            self.trigger.manual(),
+            true,
+        )?;
         Ok(word)
     }
 
@@ -424,7 +498,7 @@ impl Typing {
         text: &str,
         trailing: usize,
         manual: bool,
-        recover: bool,
+        snapshot: bool,
     ) -> Result<(), PlanError> {
         let plan = self.pending().ok_or(PlanError::NoToken)?;
         let units = text.encode_utf16().count();
@@ -457,6 +531,9 @@ impl Typing {
             && trailing == plan.trailing
             && trailing < plan.delete
             && text.ends_with(&plan.inverse_text);
+        // Only a complete host snapshot proves both word boundaries.
+        let recover =
+            snapshot && self.trigger == Trigger::Manual && plan.delete == 0 && trailing < units;
         if !manual || !(self.edited || recover || suffix) {
             return Err(if plan.delete == 0 {
                 PlanError::NoToken
@@ -466,19 +543,40 @@ impl Typing {
                 PlanError::CaretMismatch
             });
         }
+        self.reconstruct(engine, text, trailing, snapshot, suffix)
+    }
+
+    fn reconstruct(
+        &mut self,
+        engine: &Engine,
+        text: &str,
+        trailing: usize,
+        snapshot: bool,
+        suffix: bool,
+    ) -> Result<(), PlanError> {
+        let plan = self.pending().ok_or(PlanError::NoToken)?;
+        let units = text.encode_utf16().count();
         let pair = self.pair().ok_or(PlanError::NoToken)?;
-        let reversed = if (self.edited || recover) && plan.delete == 0 {
-            pair.reversed_for_word(text)
+        let reversed = if plan.delete == 0 {
+            pair.reversed_for_word(text, snapshot)
         } else {
             None
         };
         let pair = reversed.as_ref().unwrap_or(pair);
-        let converted = text
-            .chars()
-            .map(|ch| pair.convert_edited_char(ch))
-            .collect::<Option<String>>()
-            .ok_or(PlanError::Ambiguous)?;
-        if suffix && !converted.ends_with(&plan.text) {
+        let converted = if snapshot {
+            engine.edited_word(pair, text)
+        } else {
+            text.chars()
+                .map(|ch| pair.convert_edited_char(ch))
+                .collect()
+        }
+        .ok_or(PlanError::Ambiguous)?;
+        // A suffix observed in isolation can have a different reading
+        // in the full word. Only a proven literal tail can stay unchanged.
+        if suffix
+            && !converted.ends_with(&plan.text)
+            && !crate::ending::literal_suffix(&plan.inverse_text, &converted)
+        {
             return Err(PlanError::Ambiguous);
         }
         self.plan = Plan::Pending(Replacement {

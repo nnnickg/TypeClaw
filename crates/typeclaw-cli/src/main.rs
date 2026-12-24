@@ -460,7 +460,7 @@ fn run_token_predicted(engine: &mut Engine, token: &str) -> Result<Prediction, S
         engine.observe(input);
     }
     let layout = engine.current_layout();
-    let rendered = engine.token_candidates().get(layout).to_owned();
+    let rendered = engine.rendered(layout);
     let score = engine.token_score();
     engine.observe(InputEvent::EndToken);
     Ok(Prediction {

@@ -90,6 +90,30 @@ impl Snapshot {
         })
     }
 
+    // Keep both neighbors in the readback proof when a verified word
+    // occupies only part of the whitespace-delimited sample.
+    pub(crate) fn focused_word<'a>(
+        &'a self,
+        word: Word<'a>,
+        engine: &crate::Engine,
+        pair: &crate::sources::Pair,
+    ) -> Option<Word<'a>> {
+        let range =
+            engine.word_range(pair, word.text, self.caret.checked_sub(word.prefix.len())?)?;
+        if range.len() == word.text.len() {
+            return Some(word);
+        }
+        let start = word.prefix.len() + range.start;
+        let end = word.prefix.len() + range.end;
+        Some(Word {
+            prefix: self.text.get(..start)?,
+            text: self.text.get(start..end)?,
+            suffix: self.text.get(end..)?,
+            trailing: self.text.get(self.caret..end)?.encode_utf16().count(),
+            limit: word.limit,
+        })
+    }
+
     /// A full left window could be a clipped tail of a longer field.
     pub fn at_unclipped_end(&self, radius: usize) -> bool {
         self.caret == self.text.len() && self.text.encode_utf16().count() < radius

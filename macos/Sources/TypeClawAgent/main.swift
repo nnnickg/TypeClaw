@@ -416,7 +416,7 @@ private final class TypeClawAgent: NSObject {
         let modifiers = ffiModifiers(from: flags)
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
-        if hostContext.automaticProcessingDisabled {
+        if hostContext.automaticProcessingDisabled || !syncLayoutWithCurrentInputSource(path: .automatic) {
             if currentReplacementFocus == nil, !hostContext.secureInput,
                accessibilityRefresh.isPending, !shouldBypassHost(flags),
                TypeClawMacKeyCode.physicalKeyIndex(for: keyCode) != nil {
@@ -424,11 +424,7 @@ private final class TypeClawAgent: NSObject {
             } else {
                 accessibilityRefresh.discardPrefix()
             }
-            traceBlocked(.automatic, hostContext)
-            engine.resetToken()
-            return
-        }
-        guard syncLayoutWithCurrentInputSource(path: .automatic) else {
+            if hostContext.automaticProcessingDisabled { traceBlocked(.automatic, hostContext) }
             engine.resetToken()
             return
         }
@@ -478,7 +474,7 @@ private final class TypeClawAgent: NSObject {
                 return
             }
 
-            if let physical = TypeClawMacKeyCode.physicalKeyIndex(for: keyCode) {
+            if let physical = TypeClawMacKeyCode.position(for: keyCode) {
                 layoutTrace?.engineEntry(.automatic)
                 let action = try measured("ffi.observe", thresholdMs: slowCallThresholdMs) {
                     try engine.observe(physicalKey: physical, modifiers: modifiers)
@@ -800,7 +796,9 @@ private final class TypeClawAgent: NSObject {
         layoutTrace?.record(path, state)
     }
 
-    private func focusedEditor() -> Result<AXUIElement, LayoutTrace.FocusFailure> {
+    private func focusedEditor(
+        pendingField: (AXUIElement) -> Void = { _ in }
+    ) -> Result<AXUIElement, LayoutTrace.FocusFailure> {
         let app = NSWorkspace.shared.frontmostApplication
         layoutTrace?.beginLookup(frontmost: app?.processIdentifier, bundle: app?.bundleIdentifier,
                                  queryPID: currentReplacementFocus?.pid)
@@ -813,8 +811,9 @@ private final class TypeClawAgent: NSObject {
             pid: pid, recovering: accessibilityActivation.requiresVerifiedFocus,
             foreground: { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid },
             policyMatches: { [self] candidate in
-                guard let policyElement else { return false }
-                return CFEqual(policyElement, candidate)
+                if let policyElement, CFEqual(policyElement, candidate) { return true }
+                pendingField(candidate)
+                return false
             },
             report: recordFallback
         )
@@ -835,7 +834,8 @@ private final class TypeClawAgent: NSObject {
             layoutTrace?.record(path, .cached)
             return true
         }
-        let focus = focusedEditor()
+        var candidate: AXUIElement?
+        let focus = focusedEditor { candidate = $0 }
         if inputSourceStateReady, case .success(let element) = focus, sourceSwitcher.unchanged(element) {
             layoutTrace?.record(path, .focused(.unchanged))
             return true
@@ -849,9 +849,16 @@ private final class TypeClawAgent: NSObject {
             inputSourceStateReady = false
             layoutTrace?.record(path, .focusFailed(failure))
             // A newly exposed field needs its own terminal and exclusion policy.
-            // Only fresh input may request another read. Never replay this event.
-            if failure == .policyPending, path != .context, !accessibilityRefresh.isPending {
-                requestAccessibilityRefresh(reason: "fieldPolicy", force: true, allowUnobserved: true)
+            // Count the triggering letter with the other missed letters. A
+            // refresh must never replay a shortcut or authorize a stale edit.
+            let discovering = path == .automatic && policyElement == nil
+                && AccessibilityRefresh.canDiscover(after: failure)
+            if path != .context, failure == .policyPending || discovering {
+                invalidateHostContext(reason: "fieldPolicy")
+                requestAccessibilityRefresh(reason: "fieldPolicy", force: path == .manual, allowUnobserved: true)
+                if let candidate {
+                    accessibilityRefresh.rememberPrefix([], field: candidate, source: sourceSwitcher.current)
+                }
             }
         case .success(let element):
             inputSourceStateReady = sourceSwitcher.bind(element)
@@ -1026,7 +1033,9 @@ private final class TypeClawAgent: NSObject {
         return resolved
     }
 
-    private func requestAccessibilityRefresh(reason: String, force: Bool, allowUnobserved: Bool = false) {
+    private func requestAccessibilityRefresh(
+        reason: String, force: Bool, allowUnobserved: Bool = false
+    ) {
         guard let app = currentFrontmostApplication, accessibilityObserver != nil || allowUnobserved else { return }
         let hostConfig = hostConfig
         let delay = force ? 0 : accessibilityRefreshDebounceSeconds
@@ -1143,7 +1152,7 @@ private final class TypeClawAgent: NSObject {
         accessibilityActivation.start(pid: app.processIdentifier, bundleURL: app.bundleURL,
                                       active: { app.isActive }) { [weak self] in
             guard let self, self.currentFrontmostApplication?.processIdentifier == app.processIdentifier,
-                  !IsSecureEventInputEnabled() else { return }
+                  !IsSecureEventInputEnabled(), !self.accessibilityRefresh.verifyingField else { return }
             self.requestAccessibilityRefresh(reason: "editorReady", force: true, allowUnobserved: true)
         }
 

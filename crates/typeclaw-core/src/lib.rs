@@ -2,6 +2,7 @@
 
 pub mod data;
 pub mod edit;
+mod ending;
 mod engine;
 mod keyboard;
 mod score;

@@ -14,7 +14,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 use typeclaw_core::typing::Action;
-use typeclaw_core::{Engine, data::LanguageBundle, sources::Stroke};
+use typeclaw_core::{Engine, data::LanguageBundle};
 use typeclaw_host_config::{HostEnvironment, ResolvedHostConfig};
 use windows::{
     Win32::{
@@ -345,11 +345,11 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
         VK_LEFT if extended && !held(&[VK_SHIFT]) => Some(Action::Left),
         VK_RIGHT if extended && !held(&[VK_SHIFT]) => Some(Action::Right),
         _ if extended => None,
-        _ => Some(Action::Letter(Stroke {
-            key: layouts::physical(key.scanCode)?,
-            shift: held(&[VK_SHIFT]),
-            caps: unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 },
-        })),
+        _ => Some(Action::from_position(
+            layouts::position(key.scanCode)?,
+            held(&[VK_SHIFT]),
+            unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 },
+        )),
     }
 }
 

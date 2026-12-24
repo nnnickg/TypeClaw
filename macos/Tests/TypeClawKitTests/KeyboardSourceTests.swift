@@ -12,6 +12,47 @@ final class KeyboardSourceTests: XCTestCase {
         return try XCTUnwrap(KeyboardSource.map(source))
     }
 
+    func testNativePunctuationUsesTheSamePositionForProbingAndInput() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        for (key, flags, ending) in [(kVK_ANSI_Comma, 0, ","), (kVK_ANSI_Period, 0, "."),
+                                     (kVK_ANSI_1, Int(TC_MOD_SHIFT), "!")] {
+            engine.resetToken()
+            for letter: UInt8 in [6, 7, 18, 3, 1, 13] { _ = try engine.observe(physicalKey: letter) }
+            let position = try XCTUnwrap(TypeClawMacKeyCode.position(for: UInt16(key)))
+            _ = try engine.observe(physicalKey: position, modifiers: UInt8(flags))
+            XCTAssertTrue(engine.queuedAutomatic)
+            XCTAssertEqual(engine.prepareEdit(Array(("ghsdbn" + ending).utf16), caret: 7).ready, 1)
+            XCTAssertEqual(engine.takePendingReplacement()?.text, "привіт" + ending)
+        }
+    }
+
+    func testPunctuationOnlyNarrowsTheVerifiedRangeAtTheCaret() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        for (left, right, expected, replacement) in [
+            ("ghsdbn,ghsd", "bn", "ghsdbn", "привіт"),
+            ("ghsd", "bn,ghsdbn", "ghsdbn", "привіт"),
+            ("ghsd", "bn…", "ghsdbn…", "привіт…"),
+        ] {
+            engine.resetToken()
+            _ = try engine.forceSwitchLayout()
+            let sample = Array((left + right).utf16)
+            let verified = engine.prepareEdit(sample, caret: left.utf16.count)
+            XCTAssertEqual(verified.ready, 1)
+            XCTAssertEqual(verified.trailing, expected.utf16.count - 4)
+            let plan = try XCTUnwrap(engine.takePendingReplacement())
+            XCTAssertEqual(plan.inverseText, expected)
+            XCTAssertEqual(plan.text, replacement)
+        }
+    }
+
     func testNativeAliasesLayersAndInvalidation() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()
@@ -304,6 +345,46 @@ final class KeyboardSourceTests: XCTestCase {
         _ = try engine.forceSwitchLayout()
         XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
         XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
+    }
+
+    func testDelayedFirstKeyNeedsTheSameFieldSourceAndFreshInput() throws {
+        let refresh = AccessibilityRefresh()
+        let field = AXUIElementCreateApplication(getpid())
+        let other = AXUIElementCreateSystemWide()
+        refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+        defer { refresh.invalidate() }
+        refresh.rememberPrefix([], field: field, source: 1)
+        XCTAssertTrue(refresh.verifyingField)
+        XCTAssertNil(refresh.takePrefix(source: 1, field: field))
+        for (candidate, source) in [(other, UInt64(1)), (field, 2)] {
+            refresh.rememberPrefix([], field: field, source: 1)
+            refresh.missedLetter(source: 1)
+            XCTAssertNil(refresh.takePrefix(source: source, field: candidate))
+        }
+        refresh.rememberPrefix([], field: field, source: 1)
+        refresh.missedLetter(source: 1)
+        let prefix = try XCTUnwrap(refresh.takePrefix(source: 1, field: field))
+        XCTAssertTrue(prefix.awaitingLetter(units: [], caret: 0))
+        XCTAssertEqual(prefix.count, 1)
+        refresh.rememberPrefix([], field: field, source: 1)
+        refresh.missedLetter(source: 1)
+        refresh.missedLetter(source: 1)
+        let burst = try XCTUnwrap(refresh.takePrefix(source: 1, field: field))
+        XCTAssertFalse(burst.awaitingLetter(units: [], caret: 0))
+        XCTAssertTrue(burst.awaitingLetter(units: Array("g".utf16), caret: 1))
+        XCTAssertNil(refresh.takePrefix(source: 1, field: field))
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        XCTAssertFalse(prefix.recover(in: engine, units: Array("ag".utf16), caret: 2))
+        XCTAssertTrue(prefix.recover(in: engine, units: Array("g".utf16), caret: 1))
+        XCTAssertFalse(engine.queuedAutomatic)
+        for key: UInt8 in [7, 18, 3, 1, 13] { _ = try engine.observe(physicalKey: key) }
+        XCTAssertTrue(engine.queuedAutomatic)
+        XCTAssertEqual(engine.prepareEdit(Array("ghsdbn".utf16), caret: 6).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "привіт")
     }
 
     func testVerifiedPrefixNeedsNewInputAndCannotFollowFocus() throws {
