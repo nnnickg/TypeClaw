@@ -43,7 +43,13 @@ enum FocusLookup {
         guard candidatePID == pid else { return reject(.wrongOwner) }
         if let failure = validate(candidate) { return reject(failure) }
 
-        switch useSystem ? system() : rereadApp() {
+        var confirmation = useSystem ? system() : rereadApp()
+        // A busy second app lookup can still be confirmed independently.
+        // Never substitute a new candidate or retry a rejected field.
+        if !useSystem, case .failure(.lookup(AXError.cannotComplete.rawValue)) = confirmation {
+            confirmation = system()
+        }
+        switch confirmation {
         case .failure(let error): return reject(error)
         case .success(let current):
             guard same(candidate, current), owner(current) == pid else { return reject(.focusChanged) }

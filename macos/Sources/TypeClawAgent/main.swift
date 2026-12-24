@@ -490,13 +490,12 @@ private final class TypeClawAgent: NSObject {
             )
         }
 
-        let keyCode = Int(event.keyCode)
         // Shift and CapsLock alone never start a shortcut chord; cancelling on
         // them would drop an in-flight token replacement scheduled a few
         // events earlier (e.g. Shift pressed for the next capitalized word).
+        accessibilityRefresh.modifierChanged(event)
         if !event.shiftLike {
-            accessibilityRefresh.discardPrefix()
-            if (keyCode == kVK_Option || keyCode == kVK_RightOption), event.flags.contains(.maskAlternate),
+            if event.isOption, event.flags.contains(.maskAlternate),
                let pending = pendingSelection, pending == currentReplacementFocus,
                inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
                 engineSwitchAwaitingSelection = false
@@ -505,8 +504,7 @@ private final class TypeClawAgent: NSObject {
             cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
         }
 
-        let isOptionKey = keyCode == kVK_Option || keyCode == kVK_RightOption
-        guard isOptionKey else {
+        guard event.isOption else {
             engine.forgetToggle()
             cancelPendingManualSwitch()
             return
@@ -514,8 +512,7 @@ private final class TypeClawAgent: NSObject {
         guard syncLayoutWithCurrentInputSource(path: .manual) else { return }
 
         let optionDown = event.flags.contains(.maskAlternate)
-        let nonOptionModifiers: CGEventFlags = event.flags
-            .intersection([.maskShift, .maskControl, .maskCommand])
+        let nonOptionModifiers = event.otherShortcutModifiers
 
         if optionDown {
             // Option pressed while another modifier is held (e.g. Shift+Option

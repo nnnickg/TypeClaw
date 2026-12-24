@@ -39,6 +39,14 @@ public final class AccessibilityRefresh {
         missedLetters = 0
     }
 
+    // Keep the count through a bare Option tap, never the tap itself.
+    // A shortcut's keyDown or a changed source still discards the count.
+    public func modifierChanged(_ event: TapInput) {
+        if !event.shiftLike && !(event.isOption && event.otherShortcutModifiers.isEmpty) {
+            discardPrefix()
+        }
+    }
+
     public func takePrefix(source: @autoclosure () -> UInt64) -> Int {
         defer { discardPrefix() }
         return missedLetters > 0 && self.source == source() ? missedLetters : 0

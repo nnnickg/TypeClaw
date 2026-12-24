@@ -169,6 +169,33 @@ final class KeyboardSourceTests: XCTestCase {
         }
     }
 
+    func testOptionDuringFocusRefreshNeedsAFreshTapInTheVerifiedField() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("Ukrainian"))
+        XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
+        let refresh = AccessibilityRefresh()
+        defer { refresh.invalidate() }
+        refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+        for _ in 0..<4 { refresh.missedLetter(source: 1) }
+        for flags: CGEventFlags in [.maskAlternate, []] {
+            refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: UInt16(kVK_Option), flags: flags))
+        }
+        let sample = Array("before port".utf16)
+        XCTAssertEqual(engine.bindSource(context: 2, active: 1), 2)
+        XCTAssertTrue(engine.recoverPrefix(sample, caret: sample.count, missed: refresh.takePrefix(source: 1)))
+        XCTAssertNil(engine.takePendingReplacement())
+        _ = try engine.forceSwitchLayout()
+        engine.resetToken() // The editor did not provide a range on the first read.
+        _ = try engine.forceSwitchLayout()
+        XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
+        XCTAssertEqual(engine.bindSource(context: 3, active: 1), 2)
+        _ = try engine.forceSwitchLayout()
+        XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 0)
+    }
+
     func testVerifiedPrefixNeedsNewInputAndCannotFollowFocus() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()

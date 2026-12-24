@@ -84,6 +84,17 @@ final class FocusLookupTests: XCTestCase {
         XCTAssertEqual(resolve(missing, recovering: true, system: [.success(7), .success(7)]), .success(7))
     }
 
+    func testBusyConfirmationCanOnlyVerifyTheSameAlreadyValidatedField() {
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: busy, system: [.success(7)]), .success(7))
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: busy, system: [.success(8)]), .failure(.focusChanged))
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: busy, system: [busy]), busy)
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: busy, system: [.success(7)],
+                               foreground: [true, false]), .failure(.frontmostChanged))
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: busy, invalid: .secureField), .failure(.secureField))
+        XCTAssertEqual(resolve(.success(7), recovering: true, reread: busy, invalid: .policyPending), .failure(.policyPending))
+        XCTAssertEqual(resolve(missing, system: [.success(7), busy]), busy)
+    }
+
     func testAccessibilityFlagRequiresReadbackAndNeverTogglesAnActiveFlag() {
         for (initial, writable, later, expectedWrites, ready) in [
             (nil, true, true, 0, false), (true, true, false, 0, true),

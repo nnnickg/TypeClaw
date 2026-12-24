@@ -187,6 +187,9 @@ impl Typing {
             // A prefix can already score highly. Wait for a verified new key.
             engine.resume_uncommitted_token(pair.active.layout);
         }
+        // These letters were verified in this binding. A cancelled read may
+        // discard the token, but a fresh manual tap can now use a new snapshot.
+        self.context_changed = false;
         true
     }
 

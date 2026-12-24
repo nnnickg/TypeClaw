@@ -1,7 +1,25 @@
+import Carbon
 import XCTest
 @testable import TypeClawKit
 
 final class AccessibilityRefreshTests: XCTestCase {
+    func testStandaloneOptionPreservesOnlyThePendingLetterCount() {
+        let refresh = AccessibilityRefresh()
+        refresh.request(after: 30, read: { true }, apply: { _ in XCTFail("stale refresh") })
+        defer { refresh.invalidate() }
+        for key in [kVK_Option, kVK_RightOption] {
+            let code = UInt16(key)
+            refresh.missedLetter(source: 1)
+            refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: code, flags: .maskAlternate))
+            refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: code, flags: []))
+            XCTAssertEqual(refresh.takePrefix(source: 1), 1)
+            XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+            refresh.missedLetter(source: 1)
+            refresh.modifierChanged(TapInput(type: .flagsChanged, keyCode: code, flags: [.maskAlternate, .maskCommand]))
+            XCTAssertEqual(refresh.takePrefix(source: 1), 0)
+        }
+    }
+
     func testMissedLettersBelongToOneRefreshAndOneSource() {
         let refresh = AccessibilityRefresh()
         refresh.missedLetter(source: 1)

@@ -220,6 +220,36 @@ fn recovered_prefix_needs_new_input_in_the_same_field() {
 }
 
 #[test]
+fn fresh_manual_tap_can_recover_after_a_verified_first_word_read_fails() {
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair.clone()));
+    typing.bind(&mut engine, 2, Some(pair.clone()));
+    let sample = Snapshot::new("before port".into(), "");
+    assert!(typing.recover_prefix(&mut engine, &sample, 4));
+    assert!(typing.pending().is_none());
+
+    // A transient provider failure cancels the first attempt before a write.
+    typing.observe(&mut engine, Action::Manual);
+    typing.reset(&mut engine);
+    for _ in 0..2 {
+        typing.bind(&mut engine, 2, Some(pair.clone()));
+        typing.observe(&mut engine, Action::Manual);
+        typing.prepare_detailed(&engine, &sample, false).unwrap();
+        assert_eq!(typing.pending().unwrap().text, "зщке");
+        typing.reset(&mut engine);
+    }
+
+    typing.bind(&mut engine, 3, Some(pair));
+    assert!(!typing.recover_prefix(&mut engine, &sample, 3));
+    typing.observe(&mut engine, Action::Manual);
+    assert_eq!(
+        typing.prepare_detailed(&engine, &sample, false),
+        Err(PlanError::NoToken)
+    );
+}
+
+#[test]
 fn prefix_rejects_partial_words_and_restricted_contexts_without_leaking_state() {
     let (mut engine, pair) = fixture().unwrap();
     let mut typing = Typing::default();

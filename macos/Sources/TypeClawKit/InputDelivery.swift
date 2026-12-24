@@ -19,6 +19,14 @@ public struct TapInput {
     public var shiftLike: Bool {
         type == .flagsChanged && [kVK_Shift, kVK_RightShift, kVK_CapsLock].contains(Int(keyCode))
     }
+
+    public var isOption: Bool {
+        type == .flagsChanged && (keyCode == kVK_Option || keyCode == kVK_RightOption)
+    }
+
+    public var otherShortcutModifiers: CGEventFlags {
+        flags.intersection([.maskShift, .maskControl, .maskCommand])
+    }
 }
 
 public final class InputDelivery {
