@@ -94,19 +94,9 @@ pub struct Typing {
     edited: bool,
     trailing: usize,
     disallow_empty: bool,
-    context_changed: bool,
 }
 
 impl Typing {
-    /// Discard all provider history without granting first-bind recovery
-    /// to an unrelated field after an identity or safety failure.
-    pub fn detached() -> Self {
-        Self {
-            context_changed: true,
-            ..Self::default()
-        }
-    }
-
     pub fn pair(&self) -> Option<&Pair> {
         self.binding.as_ref().map(|(_, pair)| pair)
     }
@@ -114,9 +104,6 @@ impl Typing {
     pub fn bind(&mut self, engine: &mut Engine, context: u64, pair: Option<Pair>) -> u64 {
         let binding = pair.map(|p| (context, p));
         if self.binding != binding || binding.is_none() {
-            // A token reset can be recovered from a fresh snapshot in the same
-            // field. A new binding needs fresh input before recovering a word.
-            self.context_changed |= self.binding.is_some();
             self.binding = binding;
             self.reset(engine);
         }
@@ -205,9 +192,6 @@ impl Typing {
             // A prefix can already score highly. Wait for a verified new key.
             engine.resume_uncommitted_token(pair.active.layout);
         }
-        // These letters were verified in this binding. A cancelled read may
-        // discard the token, but a fresh manual tap can now use a new snapshot.
-        self.context_changed = false;
         true
     }
 
@@ -303,7 +287,6 @@ impl Typing {
             self.edited = matches!(action, Action::Letter(_));
         }
         self.plan = Plan::None;
-        self.context_changed = false;
         self.disallow_empty = matches!(action, Action::Letter(_) | Action::Bypass);
         let output = match action {
             Action::Letter(stroke) => {
@@ -411,14 +394,12 @@ impl Typing {
             return Ok(word);
         }
         let word = sample.word(limit).ok_or(PlanError::Snapshot)?;
-        // A failed automatic transaction may have discarded the physical token.
-        // Only a fresh manual snapshot can recover it. Never replace a conflicting
-        // token or infer a word at the beginning of the following token.
+        // Binding changes discard the old plan. A new standalone tap may
+        // use the verified word at or behind the caret without typing history.
+        // Keep the first position of the following word out of reach.
         let manual = self.trigger.manual();
-        let recover = manual
+        let recover = self.trigger == Trigger::Manual
             && plan.delete == 0
-            && !self.disallow_empty
-            && !self.context_changed
             && word.trailing < word.text.encode_utf16().count();
         self.check_word(engine, word.text, word.trailing, manual, recover)?;
         Ok(word)
@@ -469,7 +450,6 @@ impl Typing {
         // Never extend a previous conversion, or an automatic proposal.
         let suffix = manual
             && self.trigger == Trigger::Manual
-            && !self.context_changed
             && !self.edited
             && plan.delete > 0
             && plan.delete < units
@@ -487,7 +467,7 @@ impl Typing {
             });
         }
         let pair = self.pair().ok_or(PlanError::NoToken)?;
-        let reversed = if self.edited && plan.delete == 0 && !self.context_changed {
+        let reversed = if (self.edited || recover) && plan.delete == 0 {
             pair.reversed_for_word(text)
         } else {
             None

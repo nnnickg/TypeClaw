@@ -31,8 +31,9 @@ physical keys for `hello` on the English layout. When TypeClaw recognizes the
 word, it replaces the text and switches to English.
 
 **To switch manually**, tap <kbd>Option</kbd> on macOS or <kbd>Left Alt</kbd>
-on Windows by itself. The shortcut converts the current word, even after a
-deletion. Tap again to switch back. After a space, only the layout changes.
+on Windows by itself. Click inside a word, move there with the arrow keys,
+or edit it first. The shortcut converts the whole word and keeps the caret
+in place. Tap again to switch back. After a space, only the layout changes.
 [How TypeClaw remembers your keyboard](docs/layouts.md)
 
 ### macOS

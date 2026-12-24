@@ -155,7 +155,7 @@ private final class TypeClawAgent: NSObject {
     private var currentFrontmostApplication: NSRunningApplication?
     private var observesFieldChanges = false
     private var accessibilityObserver: AXObserver?
-    private var accessibilityObservedApplication: AXUIElement?
+    private var accessibilityApplication: AXUIElement?
     private let accessibilityRefresh = AccessibilityRefresh()
     private let accessibilityActivation = AccessibilityActivation()
     private var accessibilityTrustLogged = false
@@ -300,7 +300,9 @@ private final class TypeClawAgent: NSObject {
             }
             processFlagsChanged(event)
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            handlePotentialFocusChange(reason: "mouseDown")
+            // Start the policy read now so an immediate Option tap does not
+            // spend the entire gesture inside the focus debounce interval.
+            handlePotentialFocusChange(reason: "mouseDown", immediate: true)
         default:
             break
         }
@@ -628,7 +630,10 @@ private final class TypeClawAgent: NSObject {
         let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
         let delay = retry?.delay ?? engine.correctionDelay(intervalUs: UInt64(gap * 1_000_000))
         let radius = engine.sampleRadius
-        let recovering = accessibilityActivation.requiresVerifiedFocus
+        // With no physical token, verify ownership, editability and the
+        // policy element on the AX worker before reading any existing text.
+        let existingWord = source == "manual" && engine.pendingDeleteCount == 0
+        let recovering = accessibilityActivation.requiresVerifiedFocus || existingWord
         let policy = policyElement
         let pid = focus.pid
         let start = ProcessInfo.processInfo.systemUptime
@@ -640,6 +645,10 @@ private final class TypeClawAgent: NSObject {
                 policyMatches: { candidate in policy.map { CFEqual($0, candidate) } ?? false },
                 report: { read.fallback = ($0, $1, $2) }
             )
+            if existingWord, case .failure(.policyPending) = result {
+                read.policyChanged = true
+                return read
+            }
             guard case .success(let element) = result, CFEqual(field, element),
                   app.isActive, input.revision == revision, !IsSecureEventInputEnabled() else { return read }
             read.sample = EditorCaret.capture(element, radius: radius)
@@ -652,6 +661,12 @@ private final class TypeClawAgent: NSObject {
             }
             guard self.input.revision == revision else { return }
             self.pendingSelection = nil
+            // A click can arrive before the provider publishes the new field.
+            // Refresh policy for the next gesture. Never replay this one.
+            if read.policyChanged {
+                self.handlePotentialFocusChange(reason: "fieldPolicy", immediate: true)
+                return
+            }
             guard let sample = read.sample, self.currentReplacementFocus == focus,
                   !self.cachedHostContext().automaticProcessingDisabled,
                   app.isActive, !IsSecureEventInputEnabled(),
@@ -668,6 +683,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private struct EditorRead {
+        var policyChanged = false
         var sample: EditorSample?
         var fallback: (Int32, pid_t?, LayoutTrace.FocusFailure?)?
     }
@@ -872,11 +888,10 @@ private final class TypeClawAgent: NSObject {
         resetPendingManualSwitch()
         engine.resetToken()
         cancelPendingReplacement(reason: reason)
-        guard accessibilityObserver != nil else {
-            return
-        }
+        // Some editors expose a focused field without AX notifications.
+        guard accessibilityApplication != nil else { return }
         invalidateHostContext(reason: reason)
-        requestAccessibilityRefresh(reason: reason, force: immediate)
+        requestAccessibilityRefresh(reason: reason, force: immediate, allowUnobserved: true)
     }
 
     private func registerInputSourceChangedObserver() {
@@ -1132,6 +1147,8 @@ private final class TypeClawAgent: NSObject {
             self.requestAccessibilityRefresh(reason: "editorReady", force: true, allowUnobserved: true)
         }
 
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        accessibilityApplication = appElement
         var observer: AXObserver?
         let observerStatus = AXObserverCreate(
             app.processIdentifier,
@@ -1147,7 +1164,6 @@ private final class TypeClawAgent: NSObject {
             return
         }
 
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         var registeredNotification = false
@@ -1172,7 +1188,6 @@ private final class TypeClawAgent: NSObject {
 
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         accessibilityObserver = observer
-        accessibilityObservedApplication = appElement
         logger.debug(
             "AX observer attached reason=\(reason, privacy: .public) pid=\(app.processIdentifier, privacy: .public)"
         )
@@ -1186,7 +1201,7 @@ private final class TypeClawAgent: NSObject {
         observesFieldChanges = false
         accessibilityActivation.stopProbing()
         accessibilityObserver = nil
-        accessibilityObservedApplication = nil
+        accessibilityApplication = nil
     }
 
     private func shouldRefineWithAccessibility(_ policy: TypeClawHostInputPolicy) -> Bool {

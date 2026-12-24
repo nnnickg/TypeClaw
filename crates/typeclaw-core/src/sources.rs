@@ -65,8 +65,8 @@ pub struct Pair {
 }
 
 impl Pair {
-    // Deleting across a word boundary can expose text typed before the
-    // last switch. Only infer the other map when every letter rules out
+    // An existing word may predate the last layout switch.
+    // Only infer the other map when every letter rules out
     // the active one. The caller still verifies every destination stroke.
     pub(crate) fn reversed_for_word(&self, text: &str) -> Option<Self> {
         text.chars()

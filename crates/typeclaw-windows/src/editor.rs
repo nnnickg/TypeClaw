@@ -200,7 +200,7 @@ impl Session {
         {
             return;
         }
-        self.typing = Typing::detached();
+        self.typing = Typing::default();
         self.last_key = None;
     }
 
@@ -575,13 +575,16 @@ mod tests {
         session.reject(Action::Arm, Reason::FocusChanged);
         assert!(session.typing.pair().is_none());
         session.typing.bind(&mut engine, 8, Some(fixture()?.1));
-        session.typing.observe(&mut engine, Action::Arm);
-        session.typing.observe(&mut engine, Action::Manual);
         let other = typeclaw_core::edit::Snapshot::new("port".into(), "");
         assert_eq!(
             session.typing.prepare_detailed(&engine, &other, false),
             Err(PlanError::NoToken)
         );
+        session.typing.observe(&mut engine, Action::Arm);
+        session.typing.observe(&mut engine, Action::Manual);
+        assert!(session.typing.prepare(&engine, &other, false).is_ok());
+        assert_eq!(session.typing.submit().ok_or("fresh tap")?.text, "зщке");
+        assert_eq!(session.typing.check_source(&mut engine, 2, 0), Ok(()));
         Ok(())
     }
 

@@ -149,6 +149,32 @@ final class KeyboardSourceTests: XCTestCase {
         }
     }
 
+    func testFreshOptionAfterClickOrArrowUsesOnlyTheNewCaret() throws {
+        let engine = try TypeClawEngine()
+        engine.clearSources()
+        engine.addSource(id: 1, map: try native("ABC"))
+        engine.addSource(id: 2, map: try native("US"))
+        engine.addSource(id: 3, map: try native("Ukrainian"))
+        for context: UInt64 in [1, 2] {
+            XCTAssertEqual(engine.bindSource(context: context, active: 2), 3)
+            _ = try engine.observe(physicalKey: 15)
+            _ = try engine.forceSwitchLayout()
+            engine.resetToken() // mouse down
+            if context == 2 { try engine.observeArrow(left: true) }
+            let caret = "💡 before por".utf16.count
+            let sample = Array("💡 before port after".utf16)
+            XCTAssertEqual(engine.prepareEdit(sample, caret: caret).ready, 0)
+            for (word, converted, target) in [("port", "зщке", 3), ("зщке", "port", 2)] {
+                _ = try engine.forceSwitchLayout()
+                let check = engine.prepareEdit(Array("💡 before \(word) after".utf16), caret: caret)
+                XCTAssertEqual(check.ready, 1)
+                XCTAssertEqual(check.trailing, 1)
+                XCTAssertEqual(engine.takePendingReplacement()?.text, converted)
+                XCTAssertTrue(engine.confirmSource(UInt64(target)))
+            }
+        }
+    }
+
     func testVerifiedEditAndFocusInvalidation() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()
@@ -164,8 +190,11 @@ final class KeyboardSourceTests: XCTestCase {
             XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
             XCTAssertTrue(engine.confirmSource(2))
             _ = engine.bindSource(context: 2, active: 2)
-            _ = try engine.forceSwitchLayout()
             XCTAssertEqual(engine.prepareEdit(Array("зщке".utf16), caret: 3).ready, 0)
+            _ = try engine.forceSwitchLayout()
+            XCTAssertEqual(engine.prepareEdit(Array("зщке".utf16), caret: 3).ready, 1)
+            XCTAssertEqual(engine.takePendingReplacement()?.text, "port")
+            XCTAssertTrue(engine.confirmSource(1))
         }
     }
 
@@ -271,8 +300,10 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
         XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
         XCTAssertEqual(engine.bindSource(context: 3, active: 1), 2)
-        _ = try engine.forceSwitchLayout()
         XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 0)
+        _ = try engine.forceSwitchLayout()
+        XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "зщке")
     }
 
     func testVerifiedPrefixNeedsNewInputAndCannotFollowFocus() throws {

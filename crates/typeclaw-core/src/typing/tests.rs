@@ -272,7 +272,6 @@ fn fresh_manual_tap_can_recover_after_a_verified_first_word_read_fails() {
 
     typing.bind(&mut engine, 3, Some(pair));
     assert!(!typing.recover_prefix(&mut engine, &sample, 3));
-    typing.observe(&mut engine, Action::Manual);
     assert_eq!(
         typing.prepare_detailed(&engine, &sample, false),
         Err(PlanError::NoToken)
@@ -419,10 +418,10 @@ fn deleted_or_retyped_word_needs_an_explicit_manual_request() {
 }
 
 #[test]
-fn deleting_back_to_a_word_in_the_other_map_keeps_the_destination() {
+fn existing_word_in_the_other_map_keeps_the_destination() {
     for (first, second, current, other) in [("port", "зщке", 2, 1), ("зщке", "port", 1, 2)]
     {
-        for deletion in [Action::Backspace, Action::Delete] {
+        for navigation in [Action::Backspace, Action::Delete, Action::Left] {
             let (mut engine, mut pair) = fixture().unwrap();
             if pair.active.id == current {
                 std::mem::swap(&mut pair.active, &mut pair.target);
@@ -440,7 +439,7 @@ fn deleting_back_to_a_word_in_the_other_map_keeps_the_destination() {
             {
                 if index == 1 {
                     for _ in 0..5 {
-                        typing.observe(&mut engine, deletion);
+                        typing.observe(&mut engine, navigation);
                     }
                 }
                 typing.observe(&mut engine, Action::Arm);
@@ -459,12 +458,14 @@ fn deleting_back_to_a_word_in_the_other_map_keeps_the_destination() {
 }
 
 #[test]
-fn opposite_map_requires_a_deletion_and_a_wholly_unambiguous_word() {
+fn opposite_map_requires_a_wholly_unambiguous_word() {
     let (mut engine, pair) = fixture().unwrap();
     let mut typing = Typing::default();
     typing.bind(&mut engine, 3, Some(pair));
     for (deleted, text) in [
-        (false, "зщке"),
+        (false, "зщкe"),
+        (false, "зщке2"),
+        (false, "зщке,"),
         (true, "зщкe"),
         (true, "зщке2"),
         (true, "зщке,"),
@@ -702,28 +703,94 @@ fn manual_recovery_requires_an_exact_fresh_suffix_and_matching_caret() {
 }
 
 #[test]
-fn manual_snapshot_recovery_does_not_cross_a_binding_change() {
+fn click_cancels_automatic_work_even_when_the_new_word_matches() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert!(typing.queued_automatic());
+    let word = Snapshot::new("before ghsd".into(), " after");
+    typing.reset(&mut engine);
+    assert!(!typing.queued_automatic());
+    assert_eq!(
+        typing.prepare_detailed(&engine, &word, false),
+        Err(PlanError::NoToken)
+    );
+    assert!(typing.submit().is_none());
+    typing.observe(&mut engine, Action::Manual);
+    typing.prepare(&engine, &word, false).unwrap();
+    assert_eq!(typing.submit().unwrap().text, "прив");
+}
+
+#[test]
+fn untracked_word_must_be_complete_and_permitted() {
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    let long = Snapshot::new("p".repeat(engine.config().max_token_len), "t");
+    typing.observe(&mut engine, Action::Manual);
+    assert_eq!(
+        typing.prepare_detailed(&engine, &long, false),
+        Err(PlanError::Snapshot)
+    );
+    typing.reset(&mut engine);
+    engine.set_host_context(crate::HostContext {
+        secure_input: true,
+        ..Default::default()
+    });
+    typing.observe(&mut engine, Action::Manual);
+    let sample = Snapshot::new("before por".into(), "t after");
+    assert!(typing.prepare(&engine, &sample, false).is_err());
+    assert!(typing.submit().is_none());
+}
+
+#[test]
+fn changing_field_cancels_the_old_request_but_permits_a_fresh_tap() {
     for detached in [false, true] {
         let (mut engine, pair) = fixture().unwrap();
         let mut typing = Typing::default();
         typing.bind(&mut engine, 1, Some(pair.clone()));
+        typing.observe(&mut engine, Action::Manual);
+        let sample = Snapshot::new("before por".into(), "t after");
+        assert!(typing.prepare(&engine, &sample, false).is_ok());
         if detached {
             typing.bind(&mut engine, 1, None);
         }
         typing.bind(&mut engine, 2, Some(pair));
-        typing.reset(&mut engine);
-        let sample = Snapshot::new("before port".into(), "");
-        typing.observe(&mut engine, Action::Arm);
-        typing.observe(&mut engine, Action::Manual);
         assert_eq!(
             typing.prepare_detailed(&engine, &sample, false),
             Err(PlanError::NoToken)
         );
-        typing.reset(&mut engine);
-        use PhysicalKey::*;
-        press(&mut typing, &mut engine, &[P, O, R, T]);
+        assert!(typing.submit().is_none());
+        typing.observe(&mut engine, Action::Arm);
+        assert!(typing.pending().is_none());
         typing.observe(&mut engine, Action::Manual);
-        assert!(typing.prepare(&engine, &sample, false).is_ok());
+        let word = typing.prepare(&engine, &sample, false).unwrap();
+        assert_eq!((word.text, word.trailing), ("port", 1));
+        assert_eq!(typing.submit().unwrap().text, "зщке");
+        assert_eq!(typing.destination(), Some(2));
+    }
+}
+
+#[test]
+fn untracked_navigation_needs_a_verified_word_and_a_new_tap() {
+    for action in [Action::Left, Action::Right, Action::Bypass] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        typing.observe(&mut engine, action);
+        assert!(typing.pending().is_none());
+        typing.observe(&mut engine, Action::Manual);
+        assert!(!typing.verify_word(&engine, "port", 1, true));
+        assert!(
+            typing
+                .prepare(&engine, &Snapshot::new(" ".into(), ""), false)
+                .is_err()
+        );
+        let sample = Snapshot::new("before por".into(), "t after");
+        typing.prepare(&engine, &sample, false).unwrap();
+        assert_eq!(typing.submit().unwrap().text, "зщке");
     }
 }
 

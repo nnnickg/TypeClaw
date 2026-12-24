@@ -42,6 +42,10 @@ Only run punctuation cases for positions your pack maps to letters.
 | Physical positions | Expected result |
 | --- | --- |
 | P O R T, tap, tap again | Secondary rendering, then `port` on the exact starting source |
+| Open a document containing `before port after`, click between R and T, tap twice | Only `port` converts, then returns to the original on the exact starting source. The caret stays before the last letter. |
+| Move into that word with arrows and tap | Same result as a click followed by one tap. No typing or deletion needed. |
+| Select part of a word and tap, then click just before its first letter and tap | Neither tap changes the text or source. |
+| Hold the shortcut, click into a different field, release | No correction in either field. A fresh tap in the new field can convert its own word. |
 | Automatic prefix, pause until switched, remaining keys | Complete word on the secondary source |
 | Word containing a punctuation position | Correct word on the secondary source. The comma position is immediately right of M. |
 | Comma alone, pause, tap | Literal comma, then the character at that position on the secondary source |
