@@ -39,7 +39,8 @@ This contract applies to the Rust core and both native hosts.
 - Standalone Option and Left Alt use the same manual correction rules.
   A successful correction changes the real source for subsequent typing.
   Moving the caret within a tracked word preserves its verified offset.
-  Merely clicking into an unrelated existing word never authorizes editing it.
+  A click cancels pending work. Only a fresh manual tap with a verified
+  word and caret can correct an existing word.
 
 ## Token State
 
@@ -125,8 +126,10 @@ This contract applies to the Rust core and both native hosts.
 
 - Any constructor may return null. The host must treat null as initialization
   failure and stop using that engine handle.
-- Pointers returned by constructors must be freed exactly once with
-  `typeclaw_engine_free`.
+- Free each handle exactly once with the matching engine, host config or
+  edit flow destructor. Only pass live handles from the matching constructor.
+- Keep input C strings valid and NUL-terminated for the call. Provide writable
+  output buffers of the declared capacity. Rust panics must not unwind into Swift.
 - Passing null to null-tolerant functions is a no-op or English fallback as
   documented in the Rust FFI comments.
 - `typeclaw_engine_observe` requires a valid engine pointer and writable

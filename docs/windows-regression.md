@@ -2,7 +2,11 @@
 
 ## One physical pass
 
-Quit the installed tray agent. Extract the full ZIP. Run `check-editors.cmd`
+The comparison ZIP includes `check-editors.cmd` and `measure.cmd`.
+With a release ZIP, run the [shared keyboard checks](layouts.md#one-pass-on-a-physical-keyboard)
+manually and use the stage reference below for diagnostics.
+
+For the comparison ZIP, quit the installed tray agent. Run `check-editors.cmd`
 for each of the six numbered fields. The number labels your local report.
 It has no effect on the agent. Use a blank field, your normal config and
 physical keys. Leave the console open. No installation is required.
@@ -10,45 +14,12 @@ physical keys. Leave the console open. No installation is required.
 1. Start with **Settings search**, then an unsent **ChatGPT Desktop** draft,
    **Notepad**, and the input, textarea and editable paragraph in
    `windows-fields.html` in **Chrome**. Never press Enter in a draft.
-2. Start every row on English. Clear the field and wait two seconds between
-   cases. Use a dummy automatic word that normally switches to your secondary
-   keyboard. With the built-in pack, press G H S D B N. For manual checks,
-   expect the characters at the same physical positions on your chosen keyboard.
-3. In Chrome type the automatic prefix and immediately Tab from A to B. Repeat
-   switching tab and window. No late write, selection or layout switch should
-   affect the new field. Check Alt+Tab, Alt+F and AltGr. In the dummy password
-   field `port` plus Left Alt must leave four characters and English.
-4. Right-click the test tray icon to stop. The console shows the report and
-   local file path. Report each label separately with pass, miss, or first
-   failure and the associated stage lines. Stop on lost or misplaced text.
-   Clear test drafts and restart the installed agent after the last run.
-
-| Physical keys | Expected result |
-| --- | --- |
-| Type the automatic word quickly without pausing, several times | Complete word on the secondary source, caret at the end. Unchanged input counts as a miss. A lone suffix, lost characters or a selection are failures. |
-| `port`, tap Left Alt three times, waiting for each result | Secondary rendering of `port`, then `port` on the original EN source, then the first result again. Verify the caret stays at the end after each tap. Repeat with rapid taps. Overlapping taps can coalesce. No duplicates, stuck menu or selection. |
-| `port`, Backspace, tap Left Alt | Secondary rendering of `por`. Repeat with Left, Delete instead of Backspace. Retyping `t` before the tap converts all of `port`. |
-| `port`, Left, Backspace, tap Left Alt | Secondary rendering of `po│t`. Repeat with Left twice, Delete. Retyping `r` before the tap converts `por│t`. The bar marks the caret. |
-| `port`, tap Left Alt, wait for the secondary layout, Backspace, tap again | `por` on the original EN source. In a fresh Notepad test Ctrl+Z directly after one conversion should undo that replacement. |
-
-After a correction, press Space then physical P once. Verify the character
-from the destination map and the active input source. Repeat after switching
-back to English and expect `p`. One key makes a missed switch visible before
-another automatic correction can hide it. Also try typing the automatic word,
-Space and P quickly without pausing.
-
-Repeat the three taps with the caret one position left of the end.
-Run each Chrome field separately so a second-tap failure can be tied to
-its provider. If a tap leaves a selection, stop typing and record the stage.
-Do not infer the content of an unexpected value from its length.
-
-In the formatted paragraph, replace only the middle word by typing `port`.
-Press Left once, then tap Left Alt. Check that only the four letters changed,
-the caret stayed before the last letter, and **before** and *after* kept their
-formatting. Check Ctrl+Z once. Repeat in a longer draft and with two automatic
-words separated by a space. Test both a pause and immediate continuation.
-An unchanged draft with `range_edit_unavailable` is an unsupported field.
-Record that separately from a successful conversion or an unexpected write.
+2. Run the shared keyboard checks.
+   Clear the field and wait two seconds between cases. Test the dummy password
+   field separately. Stop on any lost text or stuck selection. An unchanged
+   draft with `range_edit_unavailable` indicates an unsupported operation.
+3. Right-click the test tray icon to stop. Record the label, first failing
+   stage and outcome for each field. Clear drafts and restart the installed agent.
 
 ### Keyboard range checks
 
@@ -150,11 +121,6 @@ composer should convert. The embedded prompt fixture must keep `port` and
 the original source. Check the marker in each report. A browser that omits
 the class from its accessibility tree cannot verify that rule.
 
-In an empty draft or browser field, type `port` on English and tap Left Alt
-three times without retyping. Wait for each switch. Check for the secondary
-word, then `port`, then the secondary word. Repeat with Left Arrow once
-after typing, keeping one character to the right of the caret at each step.
-
 After a whole-field write, `value=Old`, `New`, or `Other` compares the exact
 UTF-16 value with the two verified strings. `units` is the length and
 `selection` is collapsed, selected or unknown. `waited_for_focus=true`
@@ -194,31 +160,3 @@ measure hardware interrupts, rendering time or the other apps.
 The hook can wait up to 32 ms during a collision, or up to the 150 ms
 transaction budget if the single value write is in flight. Include these
 waits in hook timing. Automated checks do not establish physical latency.
-
-## Release evidence
-
-Windows jobs and SHA-256 of TypeClaw-Windows11-x64.zip, checked against the
-retained original checksum and the published checksums for later archives.
-
-| Windows build | Checkout | Archive SHA-256 |
-| --- | --- | --- |
-| [1.3.0 original, superseded](https://github.com/nnnickg/TypeClaw/actions/runs/50514145402/job/155864779446) | `a49aed8d234fb93508acf96dfc1de922a780b812` | `713c2b89e6ae237f0d38a6b214977b2d44664be90e0e34cd8e427612a8f7be6e` |
-| [1.3.0 rebuild, B](https://github.com/nnnickg/TypeClaw/actions/runs/50516268289/job/155871362973) | `0d3046294b9cfdda778480430c094ac5001a723e` | `00aa3473acc3687cd893d1c4f6a1f87a853d205d63d8b93894ec9bf009a9bff8` |
-| [2.0.0](https://github.com/nnnickg/TypeClaw/actions/runs/50519631322/job/155881867972) | `226d326bfd36cab9b4a07645aed07dc9cf346297` | `5f0501d246193cc06b90beaddd27e126c9f7ef38a1ae04b1003c49b1bd598839` |
-| [2.1.0](https://github.com/nnnickg/TypeClaw/actions/runs/50527249028/job/155905541180) | `afc4b8c1aa900dfe29817cde07dc5636fdf40a70` | `719643b925ddddf5fc0863b999bb15b852dee43725171acca41206393de509ca` |
-
-The two 1.3.0 Windows source trees match. To identify a retained copy, use
-`Get-FileHash` on its executable. The original hash is
-`7ca0265553be54e4acd25bed3ae2c58ab38ea3a52f617474762fc1eb272f691d`
-and B is `222568606c90e820efcdb0a1d9cb980ad17a7ef32e0e41758df1f01950bb2aa0`.
-The PC's historical binary is unknown. The Windows source at the candidate's
-base `778396e` matches 2.1.0.
-
-In 1.3.0 deletion discarded stroke history. In 2.0.0 Backspace pops one
-stroke and Delete clears history. Both allow a verified manual conversion of
-the full edited word. Automatic conversion still requires matching strokes.
-Two independent changes in 2.0.0 introduced failure windows. A stale request
-could abandon a native selection during UI Automation validation, allowing the
-next characters to replace it. Alt-up could also precede the worker's approval
-and drop the tap. These are code findings. Reproducing the symptoms on the
-same machine is still required.

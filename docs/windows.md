@@ -77,8 +77,8 @@ executable. Your personal configuration and language packs are separate.
   key can wait up to 32 ms, or 150 ms for a keyboard batch or provider write.
   A stalled provider may still complete late. The agent never retries a write.
   See the [Windows regression check](windows-regression.md).
-- Test in scratch documents only. See the [physical results and checklist](windows-acceptance.md)
-  for unverified fields and expected exclusions.
+- Test in scratch documents only. See the [field matrix and checklist](windows-acceptance.md)
+  for test coverage and expected exclusions.
 
 ## Configuration
 
@@ -165,9 +165,8 @@ Keep the console visible beside the new scratch Notepad tab. The observer
 checks the focused Notepad control and its thread HKL. It never sets a layout,
 injects typing or invokes the correction path.
 
-Start with `port`, Backspace and a standalone Left Alt. Expect the secondary
-layout’s rendering of `por`. Tap again to restore `por` and the starting source.
-Follow [the full checklist](windows-acceptance.md) for the remaining rows.
+Follow the [shared physical checks](layouts.md#one-pass-on-a-physical-keyboard)
+and the [Windows field matrix](windows-acceptance.md).
 
 ## Build and check
 
@@ -180,8 +179,4 @@ cargo build --release --locked -p typeclaw-windows
 .\target\release\typeclaw-windows.exe
 ```
 
-Before wider use, test automatic switching in both directions, manual conversion,
-an empty toggle, undo, rapid typing and a focus change during the delay. Verify
-no edits in a password field with dummy data, a terminal, an excluded app,
-read-only text, a selection and an unrelated layout. Check that exiting restores
-normal Alt behavior and stops corrections.
+After testing, check that exiting restores normal Alt behavior and stops corrections.

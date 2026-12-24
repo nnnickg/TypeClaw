@@ -250,6 +250,15 @@ uint64_t typeclaw_engine_edit_destination(const TcEngine *engine);
 TcEditCheck typeclaw_engine_check_source(TcEngine *engine, uint64_t active, uint64_t elapsed_ms);
 
 /**
+ * Discard an interrupted automatic submission. Only a longer word with
+ * the expected converted prefix can qualify for a new correction.
+ *
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_engine_interrupt_automatic(TcEngine *engine);
+
+/**
  * Continue a pending native token only before the host has started editing.
  *
  * # Safety

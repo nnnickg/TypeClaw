@@ -61,29 +61,50 @@ skip that row.
 Start each row on **each English source**. Use physical keys. Pause after each
 step to record the exact source and visible text. To determine expected text,
 try the same physical positions with the secondary keyboard active and TypeClaw
-stopped. Choose an [automatic test word](windows-acceptance.md) for your pack.
-Only run punctuation cases for positions your pack maps to letters.
+stopped. **EN** is the exact starting source. Use a recognized automatic
+word that switches before its last letter. With the embedded pack use
+`ghsd` followed by `bn`. Skip punctuation positions that do not map to letters.
+Use Ctrl+Z on Windows or Command+Z on macOS for Undo. Delete means Forward
+Delete (Fn+Delete on a compact Mac keyboard). The bar marks the caret.
+Use separate fields A and B for focus checks. Never submit test drafts.
 
-| Physical positions | Expected result |
-| --- | --- |
-| P O R T, tap, tap again | Secondary rendering, then `port` on the exact starting source |
-| Open a document containing `before port after`, click between R and T, tap twice | Only `port` converts, then returns to the original on the exact starting source. The caret stays before the last letter. |
-| Move into that word with arrows and tap | Same result as a click followed by one tap. No typing or deletion needed. |
-| Select part of a word and tap, then click just before its first letter and tap | Neither tap changes the text or source. |
-| Hold the shortcut, click into a different field, release | No correction in either field. A fresh tap in the new field can convert its own word. |
-| Automatic prefix, pause until switched, remaining keys | Complete word on the secondary source |
-| Word containing a punctuation position | Correct word on the secondary source. The comma position is immediately right of M. |
-| Comma alone, pause, tap | Literal comma, then the character at that position on the secondary source |
-| Shift+comma, release Shift, tap, tap | Shifted secondary character, then original symbol and source. Check apostrophe on the Canadian variants and < on US and British – PC. |
-| Shift+P O R T, tap | Secondary rendering with the first position shifted |
-| Caps Lock on, P O R T, tap, Caps Lock off | Secondary rendering with Caps Lock |
-| P O R T, tap, Ctrl+Z (Windows) or Command+Z (Mac) | One Undo restores `port`. Record the source separately. |
-| A 2 B, tap | `a2b`, starting source |
-| Canadian key immediately right of P, then E, tap | Composed ê remains literal, starting source |
-| AltGr+7 on Windows Canadian or Option+E then E on Mac ABC | Normal OS output, starting source. Releasing the modifier must not switch. |
-| Type P O in one field, focus another and type R T, tap | Only the second field’s `rt` can change. |
-| Type P O, change to another English source, type R T, tap | `port` stays literal with the new source |
-| P O R T, tap, remove the starting English source, tap | Only an equivalent remaining map may restore `port`. With no equivalent, keep the secondary text and source. Re-enable the source and repeat in a fresh field without restarting. |
+| # | Keys | Expected text and source |
+|---|---|---|
+| 1 | P O R T, Backspace, tap, tap | `por` on EN → secondary text → `por` on the original EN |
+| 2 | P O R T, tap, tap | Secondary text → `port` on the original EN |
+| 3 | Automatic prefix, pause until switched, remaining keys | Complete word on the secondary source, exactly once |
+| 4 | P O R T, Left, Backspace, tap | Secondary text for `po│t`, caret before the last character |
+| 5 | P O R T, Left twice, Delete, tap | Same result as row 4 |
+| 6 | Same as 5, insert R before tapping | Secondary text for `por│t` |
+| 7 | P O R T, tap, Backspace, tap | Secondary text loses its final character, then `por` on EN |
+| 8 | Repeat 3, Backspace, tap | Original English key sequence without its last character, on EN |
+| 9 | Automatic word containing the comma position immediately right of M | Complete secondary word |
+| 10 | Comma, pause, tap, tap | Literal comma → secondary character → original comma and EN |
+| 11 | Shift+comma, release Shift, tap twice | Shifted secondary character, then original symbol and EN. Expect apostrophe on the Canadian variants and `<` on US and British – PC. |
+| 12 | Shift+P, O R T, tap. Repeat with Caps Lock on and no Shift, then turn it off | Secondary text with the first letter shifted, then the Caps Lock rendering |
+| 13 | P O R T, tap, Undo | One Undo restores `port`. Record the resulting source separately. |
+| 14 | A 2 B, tap. Then select the whole word and tap | `a2b` on EN, no edit or layout request in either case |
+| 15 | P O in A, click B, R T, tap | A stays `po`. Only B converts `rt`. Clicking B immediately after the automatic prefix in A must never write in B. |
+| 16 | P O, switch to another EN with the OS shortcut, R T, tap | `port` stays on the newly chosen EN |
+| 17 | Canadian variants. Key immediately right of P, E, tap. On Windows separately try AltGr+7 | Composed `ê` stays literal. AltGr gives normal output. Both keep EN. |
+| 18 | Windows shortcuts (Alt+Tab, Alt+F, Esc, Right Alt, Alt+click) or macOS Option+E then E on ABC | Native shortcuts, no TypeClaw edits or layout switch |
+| 19 | Type the automatic word quickly without pausing in ten fresh fields | Exact secondary word each time. Record any mixed, dropped or repeated characters. |
+| 20 | In rich text, type P O R T between bold and italic words separated by spaces, tap, then Undo | Only the word changes. One Undo restores `port` and preserves neighboring styles. |
+| 21 | Type `port` 3, 8 and 12 times without spaces in separate fields, then tap twice | Exactly 3, 8 and 12 copies on the secondary source, then the full original on EN. Check both ends and the caret. |
+| 22 | Type the prefix rapidly, immediately continue with the remaining keys, then pause. Repeat with a click in B during the pause | First run gives the complete secondary word. On focus change, B stays untouched. |
+| 23 | Open a document containing `before port after`, click between R and T, tap twice | Only `port` converts, then returns to the original on the exact starting source. The caret stays before the last letter. |
+| 24 | Move into that word with arrows and tap | Same result as a click followed by one tap. No typing or deletion needed. |
+| 25 | Select part of a word and tap, then click just before its first letter and tap | Neither tap changes the text or source. |
+| 26 | Hold the shortcut, click into a different field, release | No correction in either field. A fresh tap in the new field can convert its own word. |
+| 27 | P O R T, tap, remove the starting English source, tap | Only an equivalent remaining map may restore `port`. With no equivalent, keep the secondary text and source. Re-enable the source and repeat in a fresh field without restarting. |
+| 28 | After a space, tap | Only the input source changes. |
+| 29 | Tap three times after typing `port`. Repeat one position left of the end and then with rapid taps. | Alternating renderings, original caret offset, no stuck selection, menu or duplicate edit. Overlapping taps may coalesce. |
+| 30 | Convert in each direction, then press Space and physical P. Repeat without a pause. | The new character matches the destination map and the active source. |
+| 31 | In a formatted paragraph, tap at `before por│t after`, then Undo. | Only the middle word changes. Preserve the caret offset and both neighboring styles. |
+| 32 | Type two automatic words with a space between them. Repeat with and without a pause. | Both words use the intended layout. No mixed endings or missing characters. |
+| 33 | Type the automatic prefix and immediately change tab, window or field. | No late write, selection or source change in the new field. |
+| 34 | Type `port`, Left, Forward Delete. Repeat with a final T before tapping. | A tap converts the complete `por` or `port` at the end. |
+| 35 | On the built-in pack, tap in `привbn`, then tap again. | First `привіт` on the secondary layout, then `ghsdbn` on the original English source. |
 
 For a failure record the stage, exact starting and ending IDs, and whether
 text matched. The optional Windows diagnostics contain codes and numeric

@@ -550,6 +550,21 @@ pub unsafe extern "C" fn typeclaw_engine_check_source(
     })
 }
 
+/// Discard an interrupted automatic submission. Only a longer word with
+/// the expected converted prefix can qualify for a new correction.
+///
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_interrupt_automatic(engine: *mut TcEngine) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        u8::from(e.typing.interrupt_automatic(&mut e.engine))
+    })
+}
+
 /// Continue a pending native token only before the host has started editing.
 ///
 /// # Safety

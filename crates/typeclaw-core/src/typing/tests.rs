@@ -1436,3 +1436,132 @@ fn a_symbol_alone_still_requires_its_observed_stroke() {
     typing.prepare(&engine, &sample, false).unwrap();
     assert_eq!(typing.submit().unwrap().text, "х");
 }
+
+#[test]
+fn manual_repair_requires_a_unique_complete_mixed_word() {
+    let (mut engine, mut pair) = fixture().unwrap();
+    for _ in 0..2 {
+        for (left, right) in [("привbn", ""), ("при", "вbn"), ("привb", "n")] {
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 7, Some(pair.clone()));
+            typing.observe(&mut engine, Action::Manual);
+            let sample = Snapshot::new(format!("before {left}"), &format!("{right} after"));
+            typing.prepare_detailed(&engine, &sample, false).unwrap();
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.inverse_text, "привbn");
+            assert_eq!(plan.text, "привіт");
+            assert_eq!(plan.trailing, right.chars().count());
+            assert_eq!(typing.destination(), Some(2));
+            assert!(typing.confirm(&mut engine, 2));
+            typing.observe(&mut engine, Action::Manual);
+            let clean = Snapshot::new("привіт".into(), "");
+            typing.prepare(&engine, &clean, false).unwrap();
+            assert_eq!(typing.submit().unwrap().text, "ghsdbn");
+        }
+        std::mem::swap(&mut pair.active, &mut pair.target);
+    }
+    for bad in ["привzz", "привbт", "прив2n", "прив@bn", "привb"] {
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 7, Some(pair.clone()));
+        typing.observe(&mut engine, Action::Manual);
+        assert!(
+            typing
+                .prepare(&engine, &Snapshot::new(bad.into(), ""), false)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn interrupted_submission_needs_new_strokes_and_exact_converted_prefix() {
+    use PhysicalKey::*;
+    for (context, left, right, ok) in [
+        (7, "привbn", "", true),
+        (7, "ghsdbn", "", false),
+        (7, "привb", "n", false),
+        (7, "прив", "", false),
+        (7, "привzz", "", false),
+        (7, "привіт", "", false),
+        (8, "привbn", "", false),
+    ] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 7, Some(pair.clone()));
+        press(&mut typing, &mut engine, &[G, H, S, D]);
+        typing
+            .prepare(&engine, &Snapshot::new("ghsd".into(), ""), false)
+            .unwrap();
+        assert_eq!(typing.submit().unwrap().text, "прив");
+        assert!(typing.interrupt_automatic(&mut engine));
+        assert!(typing.submit().is_none());
+        assert!(typing.active_prefix(&engine).is_none());
+        typing.bind(&mut engine, context, Some(pair));
+        for key in [B, N] {
+            typing.observe(&mut engine, letter(key));
+        }
+        let sample = Snapshot::new(format!("before {left}"), &format!("{right} after"));
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), ok);
+        if ok {
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.inverse_text, "привbn");
+            assert_eq!(plan.text, "привіт");
+            assert!(typing.confirm(&mut engine, 2));
+            typing.observe(&mut engine, Action::Manual);
+            typing
+                .prepare(&engine, &Snapshot::new("привіт".into(), ""), false)
+                .unwrap();
+            assert_eq!(typing.submit().unwrap().text, "ghsdbn");
+        }
+    }
+}
+
+#[test]
+fn mixed_repair_respects_observed_suffix_and_direction() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+    press(&mut typing, &mut engine, &[B, N]);
+    typing.observe(&mut engine, Action::Manual);
+    let sample = Snapshot::new("привbn".into(), "");
+    typing.prepare(&engine, &sample, false).unwrap();
+    assert_eq!(typing.submit().unwrap().text, "привіт");
+    assert!(typing.confirm(&mut engine, 2));
+    typing.reset(&mut engine);
+    typing.observe(&mut engine, Action::Manual);
+    typing
+        .prepare(&engine, &Snapshot::new("hellщ".into(), ""), false)
+        .unwrap();
+    assert_eq!(typing.submit().unwrap().text, "hello");
+    assert!(typing.confirm(&mut engine, 1));
+    typing.reset(&mut engine);
+    press(&mut typing, &mut engine, &[B, X]);
+    typing.observe(&mut engine, Action::Manual);
+    assert!(typing.prepare(&engine, &sample, false).is_err());
+}
+
+#[test]
+fn boundaries_cannot_replay_an_interrupted_prefix() {
+    use PhysicalKey::*;
+    for action in [
+        Action::Space,
+        Action::Bypass,
+        Action::Boundary,
+        Action::Left,
+        Action::Delete,
+    ] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 1, Some(pair));
+        press(&mut typing, &mut engine, &[G, H, S, D]);
+        typing
+            .prepare(&engine, &Snapshot::new("ghsd".into(), ""), false)
+            .unwrap();
+        typing.submit().unwrap();
+        assert!(typing.interrupt_automatic(&mut engine));
+        typing.observe(&mut engine, action);
+        press(&mut typing, &mut engine, &[B, N]);
+        assert!(typing.pending().is_none());
+        assert!(typing.destination().is_none());
+    }
+}

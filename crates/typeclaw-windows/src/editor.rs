@@ -210,7 +210,10 @@ impl Session {
         reason: Reason,
         superseded: impl FnOnce() -> bool,
     ) {
-        if reason == Reason::StaleRequest && self.typing.queued_automatic() && superseded() {
+        if reason == Reason::StaleRequest
+            && superseded()
+            && (self.typing.queued_automatic() || self.typing.interrupt_automatic(engine))
+        {
             return;
         }
         self.typing.reset(engine);
@@ -514,6 +517,11 @@ mod tests {
             assert_eq!(
                 session.typing.prepare(&engine, &complete, false).is_ok(),
                 resume
+            );
+            let mixed = typeclaw_core::edit::Snapshot::new("привbn".into(), "");
+            assert_eq!(
+                session.typing.prepare(&engine, &mixed, false).is_ok(),
+                submitted && superseded && reason == Reason::StaleRequest
             );
         }
         Ok(())

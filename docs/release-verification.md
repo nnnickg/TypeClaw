@@ -19,33 +19,26 @@ The macOS build injects that same Cargo version into
 `CFBundleShortVersionString` when it creates `TypeClaw.app`. Release tags must
 be `v<version>`.
 
-Before publishing a GitHub release:
+Update the workspace version and the local crate versions in
+`fuzz/Cargo.toml`. Refresh both lockfiles, verify the intended tag and check
+the CLI version before committing the manifests and lockfiles together.
 
 ```sh
-./scripts/verify-release-version.sh v1.0.0
-```
-
-For a new release, bump `Cargo.toml`, regenerate `Cargo.lock`, commit those
-changes, then create the tag from that commit. Creating a GitHub release does
-not change the version embedded in any binary.
-
-Minimal release sequence:
-
-```sh
-version=1.0.0
-
-# edit Cargo.toml
+version=$(./scripts/typeclaw-version.sh)
 cargo check --workspace
+cargo check --manifest-path fuzz/Cargo.toml --bins
 ./scripts/verify-release-version.sh "v$version"
-cargo test --workspace --locked
 cargo build --release --locked -p typeclaw-cli
 target/release/typeclaw -V
+```
 
-git add Cargo.toml Cargo.lock
-git commit -m "release: v$version"
+Run the [contributor checks](../CONTRIBUTING.md) and the release checks below.
+Tag the verified commit. Publishing the GitHub release triggers packaging.
+
+```sh
 git tag -a "v$version" -m "v$version"
 git push origin main "v$version"
-gh release create "v$version" --title "v$version" --generate-notes
+gh release create "v$version" --verify-tag --title "v$version" --generate-notes
 ```
 
 ## Build
@@ -170,12 +163,7 @@ scripts reject any other identity, so hardened-runtime entitlements are
 intentionally absent. Users who download the zip must explicitly trust the app
 on first launch.
 
-If macOS keeps the quarantine attribute on a downloaded build, the user can
-remove it after inspecting the release checksum:
-
-```sh
-xattr -dr com.apple.quarantine TypeClaw.app
-```
+For downloaded builds, follow the [checksum and quarantine instructions](../README.md#macos).
 
 To install and start for the current user:
 
@@ -192,58 +180,9 @@ explicit permission error.
 
 ## macOS Agent Runtime Smoke
 
-With the TypeClaw agent running and real English/secondary keyboard sources
-installed:
-
-1. With default embedded Ukrainian config, type `ghsdbn`; expected visible text:
-   `привіт`. TypeClaw should replace the just-typed token once and switch the
-   real input source after the decision threshold for future keys.
-2. Type `type`, then tap standalone Option; expected visible text becomes the
-   configured secondary rendering (`ензу` with the embedded Ukrainian pack), and
-   the future keyboard source switches to secondary. Tap standalone Option again
-   before typing another token; expected visible text returns to `type`, and the
-   future keyboard source switches back to English.
-3. After a token boundary, tap standalone Option with no active token; expected
-   no visible text mutation, but the future keyboard source toggles when manual
-   switching is allowed.
-4. Install any external secondary pack, set `language.secondary` to that pack
-   id, configure `[macos].secondary_input_source_id` if auto-detection picks the
-   wrong source, restart TypeClaw, and verify automatic token replacement plus
-   standalone Option replacement in an app that is not disabled.
-5. Press Option with another key; it should pass through as normal app input and
-   must not trigger manual switching.
-6. Add an app bundle id under `[apps].disable_auto_bundle_ids`, restart
-   TypeClaw, and confirm automatic layout switching does not fire in that app.
-7. In the same auto-disabled app, tap standalone Option in a normal text field
-   and confirm it can replace the current tracked token manually.
-8. Add an app bundle id under `[apps].disable_bundle_ids`, restart TypeClaw,
-   and confirm neither automatic observation behavior nor standalone Option switching
-   fires. Repeat in a password field and confirm it does not fire.
-9. In Terminal.app and iTerm2, type a normally-switching token such as `ghsdbn`.
-   It must stay unchanged. Standalone Option must also pass through without
-   switching. Repeat in an embedded terminal pane when the host app exposes
-   terminal-like accessibility metadata.
-
-Before calling a release host-stable, run the broader app matrix in
-`docs/host-test-matrix.md`. The Rust and Swift smoke tests cover engine/ABI
-behavior; Slack, Notes, Mail, browsers, and password fields still require real
-host/editor verification.
-
-Known bundle IDs useful for local testing:
-
-```toml
-[apps]
-disable_bundle_ids = [
-    "com.googlecode.iterm2",
-    "com.apple.Terminal",
-    "dev.zed.Zed",
-]
-
-disable_auto_bundle_ids = [
-    "com.microsoft.VSCode",
-]
-
-```
+Run the [macOS field matrix](host-test-matrix.md) with the embedded pack.
+Repeat the automatic and manual cases with an installed external pack after
+restarting the agent. Record physical results separately from smoke tests.
 
 ## Release Tests
 
@@ -300,57 +239,11 @@ cargo fuzz run ffi_events -- -max_total_time=60
 nm -gU target/release/libtypeclaw_ffi.dylib
 ```
 
-Expected exported symbols:
+Compare the exported functions with the [generated C header](../crates/typeclaw-ffi/include/typeclaw.h).
+Verify the header against the Rust declarations from the repository root.
 
-```text
-_typeclaw_correction_delay_ms
-_typeclaw_engine_check_source
-_typeclaw_engine_delay_ms
-_typeclaw_engine_prepare_edit
-_typeclaw_engine_queued_automatic
-_typeclaw_engine_sample_radius
-_typeclaw_engine_current_layout
-_typeclaw_engine_copy_pending_replacement_inverse_utf8
-_typeclaw_engine_default_config
-_typeclaw_engine_force_switch_layout
-_typeclaw_engine_free
-_typeclaw_engine_new_embedded
-_typeclaw_engine_new_embedded_with_config
-_typeclaw_engine_new_from_data_dir
-_typeclaw_engine_new_from_data_dir_with_config
-_typeclaw_engine_new_from_host_config
-_typeclaw_engine_new_from_pack_dir
-_typeclaw_engine_new_from_pack_dir_with_config
-_typeclaw_engine_observe
-_typeclaw_engine_pending_replacement_delete_count
-_typeclaw_engine_pending_replacement_inverse_utf8_len
-_typeclaw_engine_pending_replacement_utf8_len
-_typeclaw_engine_reset_layout
-_typeclaw_engine_reset_token
-_typeclaw_engine_resume_uncommitted_token
-_typeclaw_engine_set_host_context
-_typeclaw_engine_take_pending_replacement_utf8
-_typeclaw_engine_token_len
-_typeclaw_last_error_message
-_typeclaw_host_config_data_directory
-_typeclaw_host_config_engine_config
-_typeclaw_host_config_engine_source
-_typeclaw_host_config_auto_disabled_bundle_count
-_typeclaw_host_config_disabled_bundle_count
-_typeclaw_host_config_free
-_typeclaw_host_config_is_automatic_processing_disabled
-_typeclaw_host_config_is_bundle_disabled
-_typeclaw_host_config_load
-_typeclaw_host_config_load_defaults
-_typeclaw_host_config_load_with_environment
-_typeclaw_host_config_macos_english_input_source_id
-_typeclaw_host_config_macos_secondary_input_source_id
-_typeclaw_host_config_pack_directory
-_typeclaw_host_config_resolve_input_policy
-_typeclaw_host_config_secondary_language
-_typeclaw_host_config_source_path
-_typeclaw_readback_delay_ms
-_typeclaw_readback_timeout_ms
+```sh
+cbindgen --quiet --config cbindgen.toml --crate typeclaw-ffi --output crates/typeclaw-ffi/include/typeclaw.h --verify
 ```
 
 ## Standalone Dylib Caveat

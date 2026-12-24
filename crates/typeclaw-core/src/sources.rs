@@ -75,6 +75,19 @@ pub struct Pair {
 }
 
 impl Pair {
+    pub(crate) fn reversed(&self) -> Self {
+        Self {
+            active: self.target.clone(),
+            target: self.active.clone(),
+        }
+    }
+
+    pub(crate) fn exclusive_letter(&self, ch: char) -> bool {
+        ch.is_alphabetic()
+            && self.active.map.contains(&(ch as u32))
+            && !self.target.map.contains(&(ch as u32))
+    }
+
     // An existing word may predate the last layout switch.
     // Only infer the other map when every letter rules out
     // the active one. The caller still verifies every destination stroke.
@@ -85,10 +98,7 @@ impl Pair {
             .peekable();
         (letters.peek().is_some()
             && letters.all(|ch| ch.is_alphabetic() && !self.active.map.contains(&(ch as u32))))
-        .then(|| Self {
-            active: self.target.clone(),
-            target: self.active.clone(),
-        })
+        .then(|| self.reversed())
     }
 
     /// An editor snapshot has no modifier history. Accept a character only

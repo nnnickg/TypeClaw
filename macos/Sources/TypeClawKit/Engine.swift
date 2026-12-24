@@ -192,6 +192,10 @@ public final class TypeClawEngine {
         return config
     }
 
+    public func interruptAutomatic() -> Bool {
+        typeclaw_engine_interrupt_automatic(raw) != 0
+    }
+
     public func resumeUncommittedToken() -> Bool {
         typeclaw_engine_resume_uncommitted_token(raw) != 0
     }

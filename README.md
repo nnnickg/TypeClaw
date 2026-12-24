@@ -186,22 +186,7 @@ The [Rust core](crates/typeclaw-core) handles scoring and layout decisions.
 The [Windows agent](crates/typeclaw-windows) calls it directly. The
 [macOS agent](macos) uses the [C ABI](crates/typeclaw-ffi).
 
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --manifest-path fuzz/Cargo.toml --bins --locked
-cargo bench -p typeclaw-core
-cargo bench -p typeclaw-ffi
-typeclaw eval
-typeclaw eval --generated 500
-
-# macOS
-make -C macos smoke
-make -C macos swift-package
-make -C macos release-universal
-cbindgen --quiet --config cbindgen.toml --crate typeclaw-ffi --output crates/typeclaw-ffi/include/typeclaw.h --verify
-```
-
+[Contributor checks and benchmarks](CONTRIBUTING.md) ·
 [Architecture](docs/architecture.md) · [Engine invariants](docs/invariants.md) ·
 [Calibration](docs/calibration.md) · [Artifact format](docs/artifact-format.md) ·
 [Host tests](docs/host-test-matrix.md) · [Release verification](docs/release-verification.md)

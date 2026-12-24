@@ -16,3 +16,16 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 Report security issues through `SECURITY.md`, not a public issue.
+
+## Performance and host checks
+
+```sh
+cargo bench -p typeclaw-core
+cargo bench -p typeclaw-ffi
+typeclaw eval
+typeclaw eval --generated 500
+```
+
+Use [release verification](docs/release-verification.md) for the FFI header,
+fuzz targets and native builds. Run the [physical keyboard checks](docs/layouts.md)
+for changes to typing behavior.

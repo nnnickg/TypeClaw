@@ -8,6 +8,17 @@ exact suffix only if the caret matches, every character maps unambiguously
 and the converted suffix agrees with the captured strokes. Automatic edits
 and reversals of confirmed edits cannot use this shortcut.
 
+If typing interrupts readback after submission, the old edit expires. A
+new automatic proposal needs a longer word in the same field and source.
+The editor must show the exact converted prefix followed by the newly
+observed letters. Unchanged input never authorizes replaying the write.
+
+A fresh manual tap can repair a word with a single transition between
+maps. The prefix must meet the automatic minimum length. Each letter must
+belong to exactly one map and convert unambiguously. Only the complete
+reading on the prefix layout may be a dictionary word. A subsequent tap
+converts the clean word instead of restoring the mixed spelling.
+
 Each edit has one `transaction::Transaction`. Windows drives it on its worker.
 Swift uses the same object through the C bridge and schedules reads asynchronously.
 

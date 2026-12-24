@@ -409,6 +409,9 @@ private final class TypeClawAgent: NSObject {
             engineSwitchAwaitingSelection = false
             cancelPendingInputSourceSelection(reason: "continuedTyping")
         }
+        if engineSwitchAwaitingSelection, pendingSelection == nil {
+            interruptAutomatic()
+        }
         cancelPendingReplacement(reason: "keyDown", clearsManualToggle: false)
         cancelPendingManualSwitch()
 
@@ -734,7 +737,9 @@ private final class TypeClawAgent: NSObject {
                     && self.replacementFocusIsStillValid(focus)
             },
             didAbandon: { [weak self] in
-                self?.abandonPendingLayoutSwitch(reason: "replacementValidationFailed")
+                guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
+                if self.input.revision != revision { self.interruptAutomatic() }
+                self.abandonPendingLayoutSwitch(reason: "replacementValidationFailed")
             },
             didPost: { [weak self] in
                 guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }
@@ -743,12 +748,23 @@ private final class TypeClawAgent: NSObject {
         )
     }
 
+    // A physical key may arrive during AX readback or between polls. No
+    // old selection or layout request survives. The next edit needs fresh AX proof.
+    private func interruptAutomatic() {
+        guard engineSwitchAwaitingSelection, inputSourceStateReady,
+              sourceSwitcher.sourceUnchanged, !IsSecureEventInputEnabled(),
+              engine.interruptAutomatic() else { return }
+        engineSwitchAwaitingSelection = false
+    }
+
     private func selectFutureLayout(revision: UInt64) {
         let generation = replacementGeneration
         let started = ProcessInfo.processInfo.systemUptime
         guard sourceSwitcher.requestSelection(ifCurrent: {
             generation == replacementGeneration && !IsSecureEventInputEnabled() && input.revision == revision
         }) else {
+            guard generation == replacementGeneration else { return }
+            if input.revision != revision { interruptAutomatic() }
             abandonPendingLayoutSwitch(reason: "inputSourceSelectionFailed")
             return
         }

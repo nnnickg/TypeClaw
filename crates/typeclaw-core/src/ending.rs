@@ -175,6 +175,38 @@ pub(crate) fn word_caps(text: &str) -> Option<bool> {
 }
 
 impl Engine {
+    // A manual tap can finish a converted prefix followed by letters from
+    // the old map. Accept only one transition and one complete dictionary word.
+    pub(crate) fn repair_split_word(&self, pair: &Pair, text: &str) -> Option<(Layout, String)> {
+        let reverse = pair.reversed();
+        let (first, last) = if pair.exclusive_letter(text.chars().next()?) {
+            (pair, &reverse)
+        } else {
+            (&reverse, pair)
+        };
+        let split = text.find(|ch| !first.exclusive_letter(ch))?;
+        let (prefix, suffix) = text.split_at(split);
+        if prefix.chars().count() < self.config().min_token_len
+            || !suffix.chars().all(|ch| last.exclusive_letter(ch))
+        {
+            return None;
+        }
+        let map = |pair: &Pair, part: &str| {
+            part.chars()
+                .map(|ch| pair.convert_edited_char(ch).filter(|c| c.is_alphabetic()))
+                .collect::<Option<String>>()
+        };
+        let repaired = prefix.to_owned() + &map(last, suffix)?;
+        let alternative = map(first, prefix)? + suffix;
+        let layout = first.active.layout;
+        (self.score_text(layout, &repaired).exact_count > 0
+            && self
+                .score_text(last.active.layout, &alternative)
+                .exact_count
+                == 0)
+            .then_some((layout, repaired))
+    }
+
     pub(crate) fn edited_word(&self, pair: &Pair, text: &str) -> Option<String> {
         let caps = word_caps(text);
         if caps.is_none() && text.contains(is_symbol) {

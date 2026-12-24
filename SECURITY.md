@@ -1,6 +1,6 @@
 # Security Policy
 
-TypeClaw is public alpha software. Only the current `main` branch is supported.
+Only the current `main` branch is supported.
 
 Do not report vulnerabilities in public issues. Use GitHub private vulnerability
 reporting when available:

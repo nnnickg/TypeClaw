@@ -76,11 +76,12 @@ enum Trigger {
     AfterSpace,
     Manual,
     Reverse,
+    Repair,
 }
 
 impl Trigger {
     fn manual(self) -> bool {
-        matches!(self, Self::Manual | Self::Reverse)
+        matches!(self, Self::Manual | Self::Reverse | Self::Repair)
     }
 }
 
@@ -118,6 +119,7 @@ pub struct Typing {
     edited: bool,
     trailing: usize,
     disallow_empty: bool,
+    interrupted_prefix: Option<String>,
 }
 
 impl Typing {
@@ -140,6 +142,7 @@ impl Typing {
         } else {
             engine.reset_token();
         }
+        self.interrupted_prefix = None;
         self.edited = false;
         self.disallow_empty = false;
         self.trailing = 0;
@@ -161,6 +164,7 @@ impl Typing {
         if policy.bypasses_engine()
             || policy.automatic_switching_disabled
             || !matches!(self.plan, Plan::None)
+            || self.interrupted_prefix.is_some()
             || self.needs_word()
             || engine.token_len() == 0
             || engine.current_layout() != pair.active.layout
@@ -231,7 +235,9 @@ impl Typing {
     pub fn delay_ms(&self, interval_us: u64) -> u32 {
         match self.trigger {
             Trigger::AfterSpace => 2,
-            Trigger::Manual | Trigger::Reverse => correction_delay_ms(true, interval_us),
+            Trigger::Manual | Trigger::Reverse | Trigger::Repair => {
+                correction_delay_ms(true, interval_us)
+            }
             Trigger::Automatic => correction_delay_ms(false, interval_us),
         }
     }
@@ -257,11 +263,40 @@ impl Typing {
         false
     }
 
+    /// A new key overtook readback. Discard the write permission, retaining
+    /// only the expected prefix for a *different*, longer word in this field.
+    pub fn interrupt_automatic(&mut self, engine: &mut Engine) -> bool {
+        let Plan::Submitted(plan) = &mut self.plan else {
+            return false;
+        };
+        let Some((_, pair)) = &self.binding else {
+            return false;
+        };
+        if self.trigger != Trigger::Automatic
+            || plan.trailing != 0
+            || plan.delete != engine.token_len()
+            || plan.text == plan.inverse_text
+            || !plan.text.chars().all(char::is_alphabetic)
+            || !engine.resume_uncommitted_token(pair.active.layout)
+        {
+            return false;
+        }
+        self.interrupted_prefix = Some(std::mem::take(&mut plan.text));
+        self.plan = Plan::None;
+        true
+    }
+
     pub fn observe(&mut self, engine: &mut Engine, action: Action) -> ObservationAction {
         use ObservationAction::{None, ResetToken, SwitchFutureLayout};
         if self.binding.is_none() || engine.host_context().bypasses_engine() {
             self.reset(engine);
             return ResetToken;
+        }
+        if self.interrupted_prefix.is_some()
+            && !matches!(action, Action::Letter(_))
+            && !(action == Action::Space && self.queued_automatic())
+        {
+            self.reset(engine);
         }
         // A literal can finish an existing proposal, never initiate one.
         // Include it in both sides so the snapshot must match it exactly.
@@ -371,7 +406,22 @@ impl Typing {
         let action = output.action.clone();
         if let SwitchFutureLayout(target) = action {
             self.trigger = Trigger::Automatic;
-            self.plan = Plan::Pending(Replacement::capture(engine, target));
+            let mut plan = Replacement::capture(engine, target);
+            if let Some(prefix) = &self.interrupted_prefix {
+                let Some((end, _)) = plan
+                    .inverse_text
+                    .char_indices()
+                    .nth(prefix.chars().count())
+                    .filter(|_| plan.text.starts_with(prefix))
+                else {
+                    self.reset(engine);
+                    return ResetToken;
+                };
+                plan.inverse_text.replace_range(..end, prefix);
+            }
+            self.plan = Plan::Pending(plan);
+        } else if engine.token_len() == 0 {
+            self.interrupted_prefix = Option::None;
         }
         action
     }
@@ -568,8 +618,17 @@ impl Typing {
             text.chars()
                 .map(|ch| pair.convert_edited_char(ch))
                 .collect()
-        }
-        .ok_or(PlanError::Ambiguous)?;
+        };
+        let repair = converted.is_none();
+        let (target, converted) = if let Some(converted) = converted {
+            (pair.target.layout, converted)
+        } else if snapshot && self.trigger == Trigger::Manual {
+            engine
+                .repair_split_word(pair, text)
+                .ok_or(PlanError::Ambiguous)?
+        } else {
+            return Err(PlanError::Ambiguous);
+        };
         // A suffix observed in isolation can have a different reading
         // in the full word. Only a proven literal tail can stay unchanged.
         if suffix
@@ -578,8 +637,11 @@ impl Typing {
         {
             return Err(PlanError::Ambiguous);
         }
+        if repair {
+            self.trigger = Trigger::Repair;
+        }
         self.plan = Plan::Pending(Replacement {
-            target: pair.target.layout,
+            target,
             delete: units,
             text: converted,
             inverse_text: text.to_owned(),
@@ -658,7 +720,10 @@ impl Typing {
         self.edited = false;
         self.trailing = plan.trailing;
         self.disallow_empty = false;
-        if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
+        // A mixed snapshot must never become the next toggle's destination.
+        if self.interrupted_prefix.take().is_some() || self.trigger == Trigger::Repair {
+            self.trailing = 0;
+        } else if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
             self.plan = Plan::Confirmed(plan);
         }
         true

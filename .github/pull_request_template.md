@@ -4,8 +4,6 @@ What changed:
 
 ## Checks
 
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo test --workspace --locked`
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- [ ] Ran the checks in [CONTRIBUTING.md](https://github.com/nnnickg/TypeClaw/blob/main/CONTRIBUTING.md) and reported any skips
 - [ ] No generated build output, local caches, credentials, or personal config files are included
 - [ ] Security-sensitive changes are called out explicitly

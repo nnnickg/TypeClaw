@@ -13,18 +13,12 @@ Assumptions:
 - The tested app is not listed in `apps.disable_bundle_ids` or
   `apps.disable_auto_bundle_ids`, except for explicit policy checks.
 
-With your selected pack, run the [same keyboard scenarios](windows-acceptance.md)
-in each applicable field below. Use Option for Left Alt, Command+Z for
-Ctrl+Z and Fn+Delete for Forward Delete on a compact keyboard. Use the
-[Mac source and punctuation fixtures](layouts.md) for your installed maps.
-After a round trip, check the exact input source in the input menu.
-
-For the automatic checks, choose a word that your pack recognizes and type
-its physical keys on the English layout. The table uses the built-in pack.
+Run the [shared keyboard checks](layouts.md#one-pass-on-a-physical-keyboard)
+in each applicable field below. Verify the exact source in the input menu.
+Also check these literal and punctuation cases with the embedded pack.
 
 | Input | Expected visible text | Purpose |
 | --- | --- | --- |
-| `ghsdbn` | `привіт` with the built-in pack | automatic token replacement |
 | `[fnf` | secondary candidate when valid, otherwise unchanged | punctuation-position keys stay engine-owned, not ad hoc text parsing |
 | `hello ghsdbn` | `hello ` plus replaced secondary word | space resets observed token before next replacement |
 | `http` | `http` | English technical token remains untouched |
@@ -39,6 +33,7 @@ App/field matrix:
 | Notes | note title, note body |
 | Mail | subject, message body |
 | Slack | message composer, thread reply, edit-message field |
+| ChatGPT Desktop | blank unsent composer, clear after testing |
 | Safari or Chrome | normal textarea, contenteditable editor, address/search field |
 | Any browser | password field |
 | Terminal.app / iTerm2 | shell prompt |
