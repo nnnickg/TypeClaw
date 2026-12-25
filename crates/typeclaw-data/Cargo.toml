@@ -3,6 +3,8 @@ name = "typeclaw-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Language model and pack builder for TypeClaw"
 publish = false
 
 [dependencies]

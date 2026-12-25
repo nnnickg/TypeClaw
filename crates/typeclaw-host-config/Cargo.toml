@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Shared configuration and language pack loading for TypeClaw"
 publish = false
 
 [dependencies]

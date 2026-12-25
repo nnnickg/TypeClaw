@@ -14,8 +14,7 @@ resolver = "2"
 version = "3.2.4"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/nnnickg/typeclaw"
-homepage = "https://github.com/nnnickg/typeclaw"
+repository = "https://github.com/nnnickg/TypeClaw"
 
 [workspace.dependencies]
 criterion = "0.8.2"

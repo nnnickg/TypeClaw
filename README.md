@@ -5,9 +5,9 @@
 <h1 align="center">TypeClaw</h1>
 
 <p align="center">
-  <strong>Typed with the wrong keyboard layout?</strong><br>
-  TypeClaw is an automatic keyboard layout switcher for macOS and Windows 11.<br>
-  It corrects the word and switches layouts as you type, entirely offline.
+  <strong>Wrong keyboard layout? Again?</strong><br>
+  TypeClaw fixes the word you just typed and switches layouts for the next one.<br>
+  It runs offline in the background on macOS and Windows 11.
 </p>
 
 <p align="center">
@@ -20,29 +20,33 @@
   <a href="https://github.com/nnnickg/TypeClaw/releases/latest">Release notes and checksums</a>
 </p>
 
+## What's in here
+
+| What you want | How it works |
+| --- | --- |
+| Fix a word as you type | Keep typing. TypeClaw corrects the word when it recognizes the wrong layout. |
+| Fix an earlier word | Click inside the word and tap <kbd>Option</kbd> on macOS or <kbd>Left Alt</kbd> on Windows. |
+| Switch back | Tap the same key again. |
+
+Tap the key on its own. You can also use the arrow keys to move into a
+word or edit it first. TypeClaw converts the whole word and keeps the
+caret in place. After a space, the shortcut changes only the layout.
+[How TypeClaw picks a layout](docs/layouts.md)
+
 ## Getting started
 
-Enable **English** and **your secondary keyboard** in system settings.
-TypeClaw includes Ukrainian by default. To use another language,
-[install its pack](#configuration) and select it in your config.
-
-TypeClaw runs in the background. With your secondary layout active, press the
-physical keys for `hello` on the English layout. When TypeClaw recognizes the
-word, it replaces the text and switches to English.
-
-**To switch manually**, tap <kbd>Option</kbd> on macOS or <kbd>Left Alt</kbd>
-on Windows by itself. Click inside a word, move there with the arrow keys,
-or edit it first. The shortcut converts the whole word and keeps the caret
-in place. Tap again to switch back. After a space, only the layout changes.
-[How TypeClaw remembers your keyboard](docs/layouts.md)
+Enable **English** and **your secondary keyboard** in your system settings.
+Ukrainian is built in. For another language, [install a compatible pack](#configuration).
 
 ### macOS
 
 1. Unzip the download. Move `TypeClaw.app` to `/Applications` or
    `~/Applications` and open it from there.
-2. Allow **Accessibility** and **Input Monitoring** when prompted.
-   Check both permissions under **System Settings → Privacy & Security**.
-3. Quit and reopen TypeClaw after granting access. [Permission help](docs/operator-runbook.md#permissions)
+2. In **System Settings → Privacy & Security**, enable **Input Monitoring**
+   and allow TypeClaw to control the editors you use. Depending on your macOS
+   version, look under **Accessibility** or **System & App Protection Override → Choose Apps**.
+3. Quit and reopen TypeClaw. If it stops working after an update, check both
+   permissions for the new copy. [Permission help](docs/operator-runbook.md#permissions)
 
 **If macOS blocks the first launch**, try [Open Anyway](https://support.apple.com/en-us/102445)
 under **Privacy & Security** after opening the app once. TypeClaw is ad-hoc
@@ -67,14 +71,19 @@ open "$app"
 
 ### Windows 11
 
-Extract the ZIP. Run **one** of these as your regular user.
+The app is unsigned. Check the [release checksum](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-Windows11-x64.zip.sha256),
+extract the ZIP and pick one way to run it as your regular user.
 
-- **Start at sign-in** — run `install-user.cmd`. It keeps your existing configuration.
+- **Start at sign-in** — run `install-user.cmd`. It keeps your existing config.
 - **Portable** — run `typeclaw-windows.exe` from the extracted folder.
 
-The app is unsigned. Check the [release checksum](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-Windows11-x64.zip.sha256)
-before running it. Right-click the tray icon to quit.
-[Windows setup and removal](docs/windows.md)
+Right-click the tray icon to quit. [Windows setup and removal](docs/windows.md)
+
+### Try it
+
+Open a blank document in TextEdit or Notepad. With your secondary layout
+active, press the physical keys for `hello` on the English keyboard. You
+should see `hello` and be typing in English for the next word.
 
 ### Editor support
 
@@ -97,14 +106,13 @@ and [Windows text access](docs/windows.md#limits-and-privacy).
 | macOS | `~/.config/typeclaw/config.toml` | `~/Library/Application Support/TypeClaw/packs/` |
 | Windows | `%USERPROFILE%\.config\typeclaw\config.toml` | `%USERPROFILE%\.local\share\typeclaw\packs\` |
 
-Use English with any [compatible language pack](docs/pack-spec.md).
-To change the secondary language, put the unpacked files under
-`<packs directory>/<pack ID>/`, set `secondary` to the ID from `pack.toml`,
+TypeClaw uses English and one secondary language at a time. To change
+the secondary language, put the unpacked [language pack](docs/pack-spec.md) in
+`<packs directory>/<pack ID>/`. Set `secondary` to the ID from `pack.toml`,
 enable the matching keyboard in your OS and restart TypeClaw.
-One secondary language is active at a time.
 
-Create the config file if needed. Both apps use the same TOML settings for
-languages and exclusions. Use bundle IDs on macOS and lowercase executable names on Windows.
+Both apps use the same TOML file. Create it if needed. For exclusions,
+use bundle IDs on macOS and lowercase executable names on Windows.
 
 ```toml
 [language]
@@ -113,22 +121,21 @@ secondary = "uk"
 
 [apps]
 # Skip both automatic and manual switching.
-disable_bundle_ids = ["dev.zed.Zed", "example.exe"]
+disable_bundle_ids = []  # e.g. ["dev.zed.Zed", "example.exe"]
 
 # Keep manual switching available.
-disable_auto_bundle_ids = ["com.microsoft.VSCode", "notepad.exe"]
+disable_auto_bundle_ids = []  # e.g. ["com.microsoft.VSCode", "notepad.exe"]
 ```
 
-Leave the lists empty to use the default app policy. The manual keys are fixed.
-See [scoring settings](docs/engine.md) and [language pack specs](docs/pack-spec.md).
+The shortcuts are fixed. You can adjust the [scoring settings](docs/engine.md).
 
 ## Building from source
 
-The repository includes the compiled English and Ukrainian models.
-A normal build needs no corpus downloads.
+The desktop downloads and the CLI are separate. The compiled models are
+included, so you can skip the corpus download. Install the CLI from the
+repository root.
 
 ```sh
-# CLI
 cargo install --locked --path crates/typeclaw-cli
 typeclaw predict hello
 typeclaw --help
@@ -196,4 +203,4 @@ The [Windows agent](crates/typeclaw-windows) calls it directly. The
 ## License
 
 [MIT](LICENSE-MIT) covers the source code. The embedded models have separate
-[data licensing terms](DATA-LICENSE.md) and [attribution](NOTICE.md).
+[data licensing terms](DATA-LICENSE.md). See the [notice](NOTICE.md) for attribution.

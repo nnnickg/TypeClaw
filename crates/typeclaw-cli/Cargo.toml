@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+description = "Command-line tools for testing keyboard layout detection and managing TypeClaw language packs"
 publish = false
 
 [[bin]]

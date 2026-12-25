@@ -1,11 +1,7 @@
-# Security Policy
+# Security
 
 Only the current `main` branch is supported.
 
-Do not report vulnerabilities in public issues. Use GitHub private vulnerability
-reporting when available:
-
-https://github.com/nnnickg/typeclaw/security/advisories/new
-
-If private reporting is unavailable, contact the maintainer through the GitHub
-profile linked from the repository owner.
+[Report vulnerabilities privately](https://github.com/nnnickg/TypeClaw/security/advisories/new).
+Include the version, your operating system and steps to reproduce the issue.
+Please keep exploit details out of public issues.

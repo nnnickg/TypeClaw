@@ -1,21 +1,20 @@
 # Contributing
 
-PRs are welcome. Maintainer approval is required before anything merges to
-`main`; passing CI is necessary but not sufficient.
+Keep PRs small. Tell me what changed, why and how you tested it. If you
+skipped a check, say which one and why.
 
-Keep changes small and explain the behavioral impact. Do not include generated
-build output, local cache directories, machine-specific config, credentials, or
-ad-hoc signed app bundles.
+Leave build output, signed app bundles, local caches, personal config and
+credentials out of the PR. Report vulnerabilities [privately](SECURITY.md).
 
-Run the same checks CI runs before opening a PR:
+Changes to `main` need my approval, even when CI passes.
+
+## Before opening a PR
 
 ```sh
 cargo fmt --all --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
-
-Report security issues through `SECURITY.md`, not a public issue.
 
 ## Performance and host checks
 
