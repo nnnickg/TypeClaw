@@ -28,6 +28,13 @@ can separate words without spaces. A symbol that maps to a letter stays
 in a plausible whole word. For mixed case with unknown Caps Lock state,
 both readings must produce the same replacement.
 
+If a word with one internal punctuation key is missing from the dictionary,
+both correction paths can still recognize it. The mapped prefix through that
+key must be a complete entry. The letters on each side must independently
+favor the secondary layout, and each new three-letter sequence must be at
+least as common as the rarest one in the prefix. Automatic correction also
+requires the full word to meet the confidence threshold.
+
 Literal punctuation to the right of the caret stays outside the edit.
 For ambiguous separators between words, the engine requires a Unicode word
 boundary and complete dictionary readings on both sides, each meeting the

@@ -496,24 +496,21 @@ impl Engine {
         };
         let margin = score.margin_for(layout);
         let dictionary_evidence = has_dictionary_evidence(layout_score);
-        // Primary-side punctuation-position keys make n-gram-only comparison
-        // asymmetric: English scores punctuation while the secondary side scores
-        // a letter on the same physical key. Require current-token dictionary
-        // evidence before crossing into secondary from that ambiguous state.
-        if layout == Layout::Secondary
-            && self.english_punctuation_letter_key_count > 0
-            && !dictionary_evidence
-        {
-            return false;
-        }
-
         let threshold = if dictionary_evidence {
             self.config.confidence_margin
         } else {
             self.config.ngram_only_confidence_margin
         };
 
-        margin >= threshold
+        if margin < threshold {
+            return false;
+        }
+        // A punctuation key scores as a letter on only one side. Require
+        // independent dictionary evidence before crossing that boundary.
+        layout != Layout::Secondary
+            || self.english_punctuation_letter_key_count == 0
+            || dictionary_evidence
+            || self.mapped_extension(&self.candidates.english, &self.candidates.secondary)
     }
 
     fn reconcile_layout_after_token_change(&mut self) -> Decision {

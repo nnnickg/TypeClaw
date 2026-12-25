@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-typeclaw-core = { path = "../crates/typeclaw-core", version = "3.2.3" }
-typeclaw-ffi = { path = "../crates/typeclaw-ffi", version = "3.2.3" }
+typeclaw-core = { path = "../crates/typeclaw-core", version = "3.2.4" }
+typeclaw-ffi = { path = "../crates/typeclaw-ffi", version = "3.2.4" }
 
 [[bin]]
 name = "artifact_decoders"

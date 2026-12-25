@@ -266,6 +266,58 @@ enum Evidence {
 }
 
 impl Engine {
+    // A mapped symbol can complete a known stem even when the longer
+    // spelling is absent. Score the letters on each side independently:
+    // the English punctuation penalty must not decide either comparison.
+    pub(crate) fn mapped_extension(&self, source: &str, mapped: &str) -> bool {
+        let Some((head, tail)) = source.split_once(prose) else {
+            return false;
+        };
+        let len = head.chars().count();
+        if len < self.config().min_token_len.max(2)
+            || tail.chars().nth(1).is_none()
+            || !head.chars().chain(tail.chars()).all(char::is_alphabetic)
+            || !mapped.chars().all(char::is_alphabetic)
+        {
+            return false;
+        }
+        let Some((offset, letter)) = mapped.char_indices().nth(len) else {
+            return false;
+        };
+        let end = offset + letter.len_utf8();
+        let favors_mapping = |plain: &str, converted: &str| {
+            let score = self.score_text(Layout::Secondary, converted);
+            has_dictionary_evidence(score)
+                && score.total - self.score_text(Layout::English, plain).total
+                    >= self.config().confidence_margin
+        };
+        self.score_text(Layout::Secondary, &mapped[..end])
+            .exact_count
+            > 0
+            && favors_mapping(head, &mapped[..offset])
+            && favors_mapping(tail, &mapped[end..])
+            && self.supports_continuation(mapped, end)
+    }
+
+    // Two plausible fragments need not form one word. Require every new
+    // trigram, including those across the join, to be at least as common
+    // as the weakest trigram in the known stem.
+    fn supports_continuation(&self, mapped: &str, end: usize) -> bool {
+        let model = &self.bundle().pack(Layout::Secondary).model;
+        let lower = mapped.chars().flat_map(char::to_lowercase);
+        let mut trigrams = lower
+            .clone()
+            .zip(lower.clone().skip(1))
+            .zip(lower.skip(2))
+            .map(|((a, b), c)| model.trigram_log_prob_for_chars(a, b, c));
+        let count = mapped[..end].chars().flat_map(char::to_lowercase).count();
+        let weakest = trigrams
+            .by_ref()
+            .take(count - 2)
+            .fold(f32::INFINITY, f32::min);
+        weakest > model.trigram_floor && trigrams.all(|p| p >= weakest)
+    }
+
     // Retain a possible whole word even when the dictionary only knows a
     // longer form. Splitting requires complete words on both sides.
     fn evidence(&self, pair: &Pair, text: &str) -> Evidence {
@@ -287,7 +339,15 @@ impl Engine {
             return source;
         }
         self.edited_word(pair, text).map_or(source, |mapped| {
-            source.max(classify(pair.target.layout, &mapped))
+            let evidence = source.max(classify(pair.target.layout, &mapped));
+            if evidence == Evidence::Missing
+                && pair.active.layout == Layout::English
+                && self.mapped_extension(text, &mapped)
+            {
+                Evidence::Plausible
+            } else {
+                evidence
+            }
         })
     }
 

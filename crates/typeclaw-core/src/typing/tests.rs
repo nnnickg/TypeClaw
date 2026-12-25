@@ -1172,6 +1172,59 @@ fn uppercase_word_uses_the_same_case_for_punctuation_letters_on_click_or_tap() {
 }
 
 #[test]
+fn a_mapped_letter_can_join_an_unlisted_word_on_both_paths() {
+    let (_, pair) = fixture().unwrap();
+    let mut engine = Engine::new(
+        EngineConfig::default(),
+        LanguageBundle::for_testing(
+            &[("hello", 1000), ("com", 1000), ("port", 1000)],
+            &[
+                ("раді", 1000),
+                ("радію", 900),
+                ("ть", 500),
+                ("діють", 3000),
+                ("привіт", 1000),
+            ],
+        ),
+    )
+    .unwrap();
+    let mut typing = Typing::default();
+    for (input, expected) in [
+        ("hflb.nm", Some("радіють")),
+        ("hflb.com", None),
+        ("hflb.gh", None),
+        ("hflb..nm", None),
+        ("port.nm", None),
+        ("hflb/nm", None),
+        ("hflb@nm", None),
+        ("hflb.n", None),
+    ] {
+        for (typed, manual) in [(true, false), (true, true), (false, true)] {
+            typing.bind(&mut engine, 1, Some(pair.clone()));
+            typing.reset(&mut engine);
+            if typed {
+                for c in input.chars() {
+                    let key = PhysicalKey::from_char(c).map_or(Action::Bypass, letter);
+                    typing.observe(&mut engine, key);
+                }
+            }
+            if manual {
+                typing.observe(&mut engine, Action::Manual);
+            }
+            let sample = Snapshot::new(format!("before {input}"), " after");
+            let plan = typing.prepare(&engine, &sample, false).ok().map(|word| {
+                assert_eq!(word.text, input);
+                let plan = typing.submit().unwrap();
+                assert_eq!(plan.inverse_text, input);
+                assert_eq!(plan.target, Layout::Secondary);
+                plan.text.as_str()
+            });
+            assert_eq!(plan, expected, "{input} typed={typed} manual={manual}");
+        }
+    }
+}
+
+#[test]
 fn punctuation_between_complete_words_limits_the_verified_edit_to_the_caret() {
     use PhysicalKey::*;
     let (mut engine, pair) = fixture().unwrap();
