@@ -1652,6 +1652,28 @@ fn copy_utf8_to_c_buffer(bytes: &[u8], out_utf8: *mut c_char, out_utf8_capacity:
     }
 }
 
+/// Previews the replacement without marking it as submitted to the editor.
+/// Returns the required byte length, excluding the trailing NUL.
+///
+/// # Safety
+///
+/// `engine` must be null or a live engine. `out_utf8` must be null or
+/// writable for `out_utf8_capacity` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_copy_pending_replacement_utf8(
+    engine: *const TcEngine,
+    out_utf8: *mut c_char,
+    out_utf8_capacity: usize,
+) -> usize {
+    ffi_guard(0, || {
+        let bytes = (unsafe { engine.as_ref() })
+            .and_then(TcEngine::pending)
+            .map_or(&[][..], |plan| plan.text.as_bytes());
+        copy_utf8_to_c_buffer(bytes, out_utf8, out_utf8_capacity);
+        bytes.len()
+    })
+}
+
 /// Copies the inverse pending replacement text as a NUL-terminated UTF-8 string.
 ///
 /// Returns the full required byte length, excluding the trailing NUL. If

@@ -680,6 +680,19 @@ size_t typeclaw_engine_pending_replacement_utf8_len(TcEngine *engine);
 size_t typeclaw_engine_pending_replacement_inverse_utf8_len(TcEngine *engine);
 
 /**
+ * Previews the replacement without marking it as submitted to the editor.
+ * Returns the required byte length, excluding the trailing NUL.
+ *
+ * # Safety
+ *
+ * `engine` must be null or a live engine. `out_utf8` must be null or
+ * writable for `out_utf8_capacity` bytes.
+ */
+size_t typeclaw_engine_copy_pending_replacement_utf8(const TcEngine *engine,
+                                                     char *out_utf8,
+                                                     size_t out_utf8_capacity);
+
+/**
  * Copies the inverse pending replacement text as a NUL-terminated UTF-8 string.
  *
  * Returns the full required byte length, excluding the trailing NUL. If

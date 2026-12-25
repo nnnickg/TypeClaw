@@ -150,16 +150,25 @@ public final class TypeClawEngine {
     public var editDestination: UInt64 { typeclaw_engine_edit_destination(raw) }
 
     public func takePendingReplacement() -> TypeClawReplacement? {
+        let plan = pendingReplacement()
+        _ = submitPendingReplacement()
+        return plan
+    }
+
+    public func submitPendingReplacement() -> Bool {
+        typeclaw_engine_take_pending_replacement_utf8(raw, nil, 0) != 0
+    }
+
+    public func pendingReplacement() -> TypeClawReplacement? {
         let deleteCount = pendingDeleteCount
         let length = Int(typeclaw_engine_pending_replacement_utf8_len(raw))
         let inverseText = copyPendingReplacementInverseText()
         guard deleteCount > 0, length > 0 else {
-            _ = typeclaw_engine_take_pending_replacement_utf8(raw, nil, 0)
             return nil
         }
 
         var buffer = [CChar](repeating: 0, count: length + 1)
-        let required = Int(typeclaw_engine_take_pending_replacement_utf8(raw, &buffer, buffer.count))
+        let required = Int(typeclaw_engine_copy_pending_replacement_utf8(raw, &buffer, buffer.count))
         guard required == length else {
             return nil
         }

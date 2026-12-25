@@ -708,9 +708,8 @@ private final class TypeClawAgent: NSObject {
             abandonPendingLayoutSwitch(reason: "unverifiedWord")
             return
         }
-        let layoutOnly = engine.pendingDeleteCount == 0
-        let plan = engine.takePendingReplacement()
-        if layoutOnly {
+        if engine.pendingDeleteCount == 0 {
+            _ = engine.takePendingReplacement()
             guard EditorCaret(sample, expecting: "", trailing: 0) != nil,
                   replacementFocusIsStillValid(focus) else {
                 abandonPendingLayoutSwitch(reason: "unverifiedEmpty")
@@ -719,7 +718,7 @@ private final class TypeClawAgent: NSObject {
             selectFutureLayout(revision: revision)
             return
         }
-        guard let plan, let original = plan.inverseText,
+        guard let plan = engine.pendingReplacement(), let original = plan.inverseText,
               let caret = EditorCaret(sample, expecting: original, trailing: check.trailing) else {
             abandonPendingLayoutSwitch(reason: "caretMismatch")
             return
@@ -737,6 +736,9 @@ private final class TypeClawAgent: NSObject {
                 guard let self else { return false }
                 return capturedReplacementGeneration == self.replacementGeneration
                     && self.replacementFocusIsStillValid(focus)
+            },
+            authorizeWrite: { [weak self] in
+                self?.engine.submitPendingReplacement() == true
             },
             didAbandon: { [weak self] in
                 guard let self, capturedReplacementGeneration == self.replacementGeneration else { return }

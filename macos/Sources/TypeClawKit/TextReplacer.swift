@@ -90,11 +90,12 @@ public final class TypeClawTextReplacer {
         with text: String,
         isCurrent: @escaping () -> Bool,
         isStillValid: @escaping () -> Bool,
+        authorizeWrite: @escaping () -> Bool,
         didAbandon: @escaping () -> Void,
         didPost: @escaping () -> Void
     ) {
         replace(reason: reason, range: caret, with: text, isCurrent: isCurrent, isStillValid: isStillValid,
-                didAbandon: didAbandon, didPost: didPost)
+                authorizeWrite: authorizeWrite, didAbandon: didAbandon, didPost: didPost)
     }
 
     func replace(
@@ -103,6 +104,7 @@ public final class TypeClawTextReplacer {
         with text: String,
         isCurrent: @escaping () -> Bool = { true },
         isStillValid: @escaping () -> Bool,
+        authorizeWrite: @escaping () -> Bool = { true },
         didAbandon: @escaping () -> Void = {},
         didPost: @escaping () -> Void = {}
     ) {
@@ -148,7 +150,9 @@ public final class TypeClawTextReplacer {
                     // Once posted, even a delayed readback must not move the caret.
                     let undo = undoSelection
                     undoSelection = nil
-                    guard measured("replacement.postUnicode", { poster.postUnicode(text, ifCurrent: current) }) else {
+                    guard measured("replacement.postUnicode", {
+                        poster.postUnicode(text, ifCurrent: { current() && authorizeWrite() })
+                    }) else {
                         guard generation == scheduledGeneration else { return }
                         undoSelection = undo
                         abandon(reason: "edit_failed", didAbandon: didAbandon)

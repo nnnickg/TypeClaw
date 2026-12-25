@@ -311,6 +311,11 @@ impl Typing {
         {
             return false;
         }
+        // Before dispatch the original token is still pending. The next
+        // action can extend it, subject to fresh range verification.
+        if self.queued_automatic() {
+            return true;
+        }
         match &mut self.plan {
             Plan::Submitted(plan)
                 if self.trigger == Trigger::Automatic

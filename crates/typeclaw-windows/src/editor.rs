@@ -212,9 +212,7 @@ impl Session {
         reason: Reason,
         superseded: impl FnOnce() -> bool,
     ) {
-        if reason == Reason::StaleRequest
-            && superseded()
-            && (self.typing.queued_automatic() || self.typing.interrupt_automatic(engine))
+        if reason == Reason::StaleRequest && superseded() && self.typing.interrupt_automatic(engine)
         {
             return;
         }
@@ -359,8 +357,6 @@ impl Session {
             }
         };
         let result = (|| {
-            // A key arriving during UIA reads can still extend the pending
-            // token. Once submitted, any failure must discard it.
             trace.stage = Stage::Revalidate;
             let pending = self
                 .typing
@@ -371,12 +367,17 @@ impl Session {
                 .typing
                 .destination()
                 .ok_or(Reason::NoCorrectionPlan(request.hkl))? as usize;
-            let plan = self
-                .typing
-                .submit()
-                .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
-            let edited = plan.delete != 0;
-            let _selection = edit.apply(verified, &word, plan, trace)?;
+            let edited = pending.delete != 0;
+            let mut flow = edit.flow();
+            let applied = edit.apply(verified, &word, pending, trace, &mut flow);
+            // A pre-write interruption leaves the original token pending.
+            // Even an uncertain dispatch requires proof of a converted prefix.
+            if applied.is_ok() || flow.write_dispatched() {
+                self.typing
+                    .submit()
+                    .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
+            }
+            let _selection = applied?;
             let batch = trace.stage == Stage::BatchCaret;
             trace.replaced = edited;
             trace.stage = Stage::BeforeLayout;

@@ -83,12 +83,17 @@ impl Edit<'_> {
         Ok(Some((fresh, selection)))
     }
 
+    pub fn flow(&self) -> Flow {
+        Flow::new(!self.field.native && self.field.office.is_some())
+    }
+
     pub fn apply(
         &mut self,
         verified: Option<(Position, IUIAutomationTextRange)>,
         word: &Word,
         plan: &Replacement,
         trace: &mut Progress,
+        flow: &mut Flow,
     ) -> Result<Option<Selection<'static>>, Reason> {
         let Some((fresh, selection)) = verified else {
             return if plan.delete == 0 {
@@ -97,9 +102,8 @@ impl Edit<'_> {
                 Err(Reason::NoRange)
             };
         };
-        let mut flow = Flow::new(!self.field.native && self.field.office.is_some());
         let result = self
-            .perform(&fresh, &selection, word, plan, trace, &mut flow)
+            .perform(&fresh, &selection, word, plan, trace, flow)
             .and_then(|gate| {
                 flow.confirmed(Operation::Verified)?;
                 Ok(Some(gate))
@@ -145,7 +149,6 @@ impl Edit<'_> {
         self.request.current()?;
         if let Some(pos) = fresh.native {
             trace.stage = Stage::NativeEdit;
-            flow.dispatch(Operation::Write)?;
             // EM_GETSEL is synchronous on the exact HWND. No UIA round trip
             // between selecting a native word and EM_REPLACESEL.
             replace(
@@ -157,6 +160,7 @@ impl Edit<'_> {
                     self.request.current()?;
                     if selected {
                         gate.commit()?;
+                        flow.dispatch(Operation::Write)?;
                     }
                     Ok(())
                 },
@@ -184,8 +188,8 @@ impl Edit<'_> {
                         self.current()?;
                         confirm_selection(self.field, selection, word.text)?;
                         self.request.current()?;
-                        flow.dispatch(Operation::Write)?;
                         gate.commit()?;
+                        flow.dispatch(Operation::Write)?;
                         dispatched = true;
                         trace.stage = Stage::OfficeWrite;
                         Ok(())
@@ -287,8 +291,8 @@ impl Edit<'_> {
         self.current()?;
         current.check_caret(self.field)?;
         trace.stage = Stage::BatchDispatch;
-        flow.dispatch(Operation::Write)?;
-        let gate = crate::batch::post(self.request, word.text, replacement, word.trailing)?;
+        let gate =
+            flow.batch(|| crate::batch::post(self.request, word.text, replacement, word.trailing))?;
         trace.stage = Stage::BatchReadback;
         // Only read after dispatch. UIA can expose a transient selection
         // or a partial sequence before the target drains its input queue.

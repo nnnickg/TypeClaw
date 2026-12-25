@@ -121,14 +121,17 @@ final class TextReplacerTests: XCTestCase {
         editor.restorationReads = [.pending, .confirmed]
         var queue: [DispatchWorkItem] = []
         var switches = 0
+        var submissions = 0
         let replacer = TypeClawTextReplacer(poster: editor, scheduler: { _, item in queue.append(item) })
         replacer.replace(reason: "test", range: editor, with: "зщке",
-                         isStillValid: { true }, didPost: { switches += 1 })
+                         isStillValid: { true }, authorizeWrite: { submissions += 1; return true },
+                         didPost: { switches += 1 })
         while !queue.isEmpty {
             XCTAssertEqual(switches, 0)
             queue.removeFirst().perform()
             if !editor.selectionReads.isEmpty { XCTAssertTrue(editor.postedText.isEmpty) }
         }
+        XCTAssertEqual(submissions, 1)
         XCTAssertEqual(editor.selections, 1)
         XCTAssertEqual(editor.postedText, ["зщке"])
         XCTAssertEqual(editor.restores, 1)
@@ -255,6 +258,7 @@ final class TextReplacerTests: XCTestCase {
             let initial = input.revision
             let editor = EventPoster()
             editor.needsRestoration = true
+            var submissions = 0
             let sent = expectation(description: stage)
             editor.beforeMutation = { operation in
                 if operation == stage {
@@ -264,8 +268,10 @@ final class TextReplacerTests: XCTestCase {
             immediateReplacer(poster: editor).replace(
                 reason: "test", range: editor, with: "test",
                 isCurrent: { input.revision == initial }, isStillValid: { true },
+                authorizeWrite: { submissions += 1; return true },
                 didPost: { XCTFail("switched after stale \(stage)") })
             wait(for: [sent], timeout: 1)
+            XCTAssertEqual(submissions, editor.postedText.count)
             XCTAssertEqual(editor.selections, stage == "select" ? 0 : 1)
             XCTAssertEqual(editor.postedText.count, stage == "restore" ? 1 : 0)
             XCTAssertEqual(editor.restores, 0)

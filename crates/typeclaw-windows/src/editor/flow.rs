@@ -5,30 +5,52 @@ use super::Reason;
 use std::time::{Duration, Instant};
 use typeclaw_core::transaction::{Observation, Operation, Transaction};
 
-pub(super) struct Flow(Transaction);
+pub(super) struct Flow {
+    transaction: Transaction,
+    write_dispatched: bool,
+}
 
 impl Flow {
     pub fn new(selection: bool) -> Self {
-        Self(Transaction::new(selection))
+        Self {
+            transaction: Transaction::new(selection),
+            write_dispatched: false,
+        }
     }
 
     pub fn operation(&self) -> Operation {
-        self.0.operation()
+        self.transaction.operation()
+    }
+
+    pub fn write_dispatched(&self) -> bool {
+        self.write_dispatched
     }
 
     pub fn dispatch(&mut self, op: Operation) -> Result<(), Reason> {
-        if self.0.dispatch(op) {
+        if self.transaction.dispatch(op) {
+            self.write_dispatched |= op == Operation::Write;
             Ok(())
         } else {
             Err(Reason::StaleRequest)
         }
     }
 
+    // A stale batch is rejected by the hook before the first event.
+    // A transport error, in contrast, may have delivered input.
+    pub fn batch<T>(&mut self, post: impl FnOnce() -> Result<T, Reason>) -> Result<T, Reason> {
+        self.dispatch(Operation::Write)?;
+        let result = post();
+        if matches!(result, Err(Reason::StaleRequest)) {
+            self.write_dispatched = false;
+        }
+        result
+    }
+
     // Require the specific next command. An incomplete write can never
     // transition directly to layout selection.
     pub fn confirmed(&mut self, next: Operation) -> Result<(), Reason> {
         let _ = self
-            .0
+            .transaction
             .observe(Observation::Confirmed, next == Operation::Restore, 0);
         if self.operation() == next {
             Ok(())
@@ -44,19 +66,19 @@ impl Flow {
         mut sleep: impl FnMut(Duration),
     ) -> Result<T, Reason> {
         loop {
-            if !self.0.active() {
+            if !self.transaction.active() {
                 return Err(timeout);
             }
             let start = Instant::now();
             let value = read(self)?;
-            if !self.0.active() {
+            if !self.transaction.active() {
                 return Err(timeout);
             }
             if let Some(value) = value {
                 return Ok(value);
             }
             let delay = self
-                .0
+                .transaction
                 .observe(
                     Observation::Pending,
                     false,
@@ -77,9 +99,9 @@ impl Flow {
                 | Reason::WindowChanged
                 | Reason::ElementChanged
         ) {
-            self.0.cancel();
+            self.transaction.cancel();
         } else {
-            let _ = self.0.observe(Observation::Invalid, false, 0);
+            let _ = self.transaction.observe(Observation::Invalid, false, 0);
         }
     }
 }
@@ -132,9 +154,20 @@ fn shared_edit_contract() -> Result<(), Box<dyn std::error::Error>> {
             "{}",
             fields[0]
         );
+        assert_eq!(flow.write_dispatched(), counts[0] == 1);
         assert_eq!(flow.operation() == Verified, counts[2] == 1);
         tested += 1;
     }
     assert!(tested > 0);
     Ok(())
+}
+
+#[test]
+fn only_rejected_batches_can_resume_the_original_word() {
+    for (reason, dispatched) in [(Reason::StaleRequest, false), (Reason::EditFailed(0), true)] {
+        let mut flow = Flow::new(false);
+        assert_eq!(flow.batch(|| Err::<(), _>(reason)), Err(reason));
+        flow.end(reason);
+        assert_eq!(flow.write_dispatched(), dispatched);
+    }
 }

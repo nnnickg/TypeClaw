@@ -12,7 +12,7 @@ final class KeyboardSourceTests: XCTestCase {
         return try XCTUnwrap(KeyboardSource.map(source))
     }
 
-    func testInterruptedReadbackRequiresANewVerifiedWord() throws {
+    private func preparedAutomaticEdit() throws -> TypeClawEngine {
         let engine = try TypeClawEngine()
         engine.clearSources()
         engine.addSource(id: 1, map: try native("ABC"))
@@ -20,6 +20,26 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(engine.bindSource(context: 1, active: 1), 2)
         for key: UInt8 in [6, 7, 18, 3] { _ = try engine.observe(physicalKey: key) }
         XCTAssertEqual(engine.prepareEdit(Array("ghsd".utf16), caret: 4).ready, 1)
+        return engine
+    }
+
+    func testPreviewInterruptedBeforePostingExtendsTheOriginalWord() throws {
+        let engine = try preparedAutomaticEdit()
+        XCTAssertEqual(engine.pendingReplacement()?.text, "прив")
+        XCTAssertTrue(engine.interruptAutomatic())
+        XCTAssertTrue(engine.queuedAutomatic)
+        for key: UInt8 in [1, 13] { _ = try engine.observe(physicalKey: key) }
+        XCTAssertEqual(engine.prepareEdit(Array("ghsdbn".utf16), caret: 6).ready, 1)
+        let edit = try XCTUnwrap(engine.pendingReplacement())
+        XCTAssertEqual(edit.inverseText, "ghsdbn")
+        XCTAssertEqual(edit.text, "привіт")
+        XCTAssertTrue(engine.submitPendingReplacement())
+        XCTAssertFalse(engine.submitPendingReplacement())
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 0).ready, 1)
+    }
+
+    func testInterruptedReadbackRequiresANewVerifiedWord() throws {
+        let engine = try preparedAutomaticEdit()
         XCTAssertEqual(engine.takePendingReplacement()?.text, "прив")
         XCTAssertTrue(engine.interruptAutomatic())
         XCTAssertNil(engine.takePendingReplacement())

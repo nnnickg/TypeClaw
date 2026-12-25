@@ -1473,16 +1473,26 @@ fn manual_repair_requires_a_unique_complete_mixed_word() {
 }
 
 #[test]
+fn interrupted_before_write_rechecks_the_extended_original_token() {
+    check_interrupted_word(false, "ghsd", "привbn");
+}
+
+#[test]
 fn interrupted_submission_needs_new_strokes_and_exact_converted_prefix() {
+    check_interrupted_word(true, "прив", "ghsdbn");
+}
+
+fn check_interrupted_word(submitted: bool, prefix: &str, wrong_word: &str) {
     use PhysicalKey::*;
+    let expected = format!("{prefix}bn");
     for (context, left, right, ok) in [
-        (7, "привbn", "", true),
-        (7, "ghsdbn", "", false),
-        (7, "привb", "n", false),
-        (7, "прив", "", false),
-        (7, "привzz", "", false),
-        (7, "привіт", "", false),
-        (8, "привbn", "", false),
+        (7, expected.clone(), "", true),
+        (7, wrong_word.to_owned(), "", false),
+        (7, format!("{prefix}b"), "n", false),
+        (7, prefix.to_owned(), "", false),
+        (7, format!("{prefix}zz"), "", false),
+        (7, "привіт".to_owned(), "", false),
+        (8, expected.clone(), "", false),
     ] {
         let (mut engine, pair) = fixture().unwrap();
         let mut typing = Typing::default();
@@ -1491,10 +1501,15 @@ fn interrupted_submission_needs_new_strokes_and_exact_converted_prefix() {
         typing
             .prepare(&engine, &Snapshot::new("ghsd".into(), ""), false)
             .unwrap();
-        assert_eq!(typing.submit().unwrap().text, "прив");
+        if submitted {
+            assert_eq!(typing.submit().unwrap().text, "прив");
+        }
         assert!(typing.interrupt_automatic(&mut engine));
-        assert!(typing.submit().is_none());
-        assert!(typing.active_prefix(&engine).is_none());
+        assert_eq!(typing.queued_automatic(), !submitted);
+        if submitted {
+            assert!(typing.submit().is_none());
+            assert!(typing.active_prefix(&engine).is_none());
+        }
         typing.bind(&mut engine, context, Some(pair));
         for key in [B, N] {
             typing.observe(&mut engine, letter(key));
@@ -1503,7 +1518,7 @@ fn interrupted_submission_needs_new_strokes_and_exact_converted_prefix() {
         assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), ok);
         if ok {
             let plan = typing.submit().unwrap();
-            assert_eq!(plan.inverse_text, "привbn");
+            assert_eq!(plan.inverse_text, expected);
             assert_eq!(plan.text, "привіт");
             assert!(typing.confirm(&mut engine, 2));
             typing.observe(&mut engine, Action::Manual);
