@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Carbon
 import Foundation
@@ -161,24 +162,39 @@ public struct EditorCaret {
         return units[lower..<upper]
     }
 
-    // AppKit exposes the shared text system and a range setter. Do not
-    // assume web providers implement the same parameterized operation.
+    // Chromium web text areas expose the range setter without AppKit's
+    // shared text system. Never select live text if this provider lacks it.
     var supportsRangeWrite: Bool? {
         var raw: CFArray?
         guard AXUIElementCopyParameterizedAttributeNames(element, &raw) == .success,
               let names = raw as? [String] else { return nil }
-        return names.contains("AXSharedTextElementForIndex") && names.contains("AXReplaceRangeWithText")
+        let supported = names.contains("AXReplaceRangeWithText")
+        if names.contains("AXSharedTextElementForIndex") { return supported }
+        guard let pid = FocusLookup.owner(element),
+              let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+        guard let url = app.bundleURL,
+              AccessibilityActivation.advertisesChromium(Bundle(url: url)?.infoDictionary) else { return false }
+        var role: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else {
+            return nil
+        }
+        guard role as? String == kAXTextAreaRole else { return false }
+        return supported ? true : nil
     }
 
-    func writeRange(_ text: String, validate: () -> Bool, authorize: () -> Bool) -> Bool {
+    private func ownsCaret() -> Bool {
+        guard let owner = FocusLookup.owner(element), let focused = Self.focused(pid: owner),
+              CFEqual(element, focused), let current = Self.selection(element) else { return false }
+        return current.length == 0 && current.location == position
+    }
+
+    func writeRange(_ text: String, validate: () -> Bool, authorize: () -> Bool, isCurrent: () -> Bool) -> Bool {
         var range = word
         guard range.length > 0, text.utf16.count == range.length,
               let value = AXValueCreate(.cfRange, &range),
-              matches(original, location: position), validate(),
-              let owner = FocusLookup.owner(element), let focused = Self.focused(pid: owner),
-              CFEqual(element, focused),
-              let current = Self.selection(element), current.length == 0, current.location == position,
-              authorize() else { return false }
+              matches(original, location: position), validate(), ownsCaret(), authorize() else { return false }
+        // The provider can move focus or the caret without a new input revision.
+        guard matches(original, location: position), ownsCaret(), isCurrent() else { return false }
         let parameters = ["AXReplacementRange": value, "AXReplacementText": text as CFString] as CFDictionary
         var result: CFTypeRef?
         return AXUIElementCopyParameterizedAttributeValue(element, "AXReplaceRangeWithText" as CFString,
@@ -244,6 +260,19 @@ public struct EditorCaret {
 
     func selectionState() -> EditReadback {
         readback(from: caret, original, to: word, original)
+    }
+
+    // A direct write has no prior selection. Chromium may publish the
+    // original at the same caret for several frames, even inside the word.
+    func rangeInsertionState(_ text: String) -> (state: EditReadback, restore: Bool) {
+        if let range = Self.selection(element), range.length == 0, range.location == position {
+            guard let units = readWord(), let checked = Self.selection(element),
+                  checked.length == 0, checked.location == position else { return (.invalid, false) }
+            if units.elementsEqual(text.utf16) { return (.confirmed, false) }
+            if units.elementsEqual(original.utf16) { return (.pending, false) }
+            return (.invalid, false)
+        }
+        return (insertionState(text), needsRestoration)
     }
 
     func insertionState(_ text: String) -> EditReadback {

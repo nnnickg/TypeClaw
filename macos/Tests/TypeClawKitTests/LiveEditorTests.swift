@@ -3,7 +3,7 @@ import XCTest
 @testable import TypeClawKit
 
 final class LiveEditorTests: XCTestCase {
-    private final class NoGlobalInput: TypeClawTextEventPosting {
+    final class NoGlobalInput: TypeClawTextEventPosting {
         func postUnicode(_ text: String, ifCurrent: () -> Bool) -> Bool {
             XCTFail("expected an editor-bound write")
             return false
@@ -33,6 +33,29 @@ final class LiveEditorTests: XCTestCase {
             let sample = try XCTUnwrap(EditorCaret.capture(field, radius: 129))
             return try XCTUnwrap(EditorCaret(sample, expecting: "ghsdbn", trailing: trailing))
         }
+        // Run before any typing so Undo cannot consume a previous scenario’s key.
+        if ProcessInfo.processInfo.environment["TYPECLAW_TEST_STALE_RANGE"] == "1" {
+            XCTAssertEqual(command("read"), "ghsdbn,6,0")
+            let target = try capture()
+            var during = ""
+            let accepted = target.writeRange("привіт", validate: { true }, authorize: { true }, isCurrent: {
+                during = command("rewrite")
+                return true
+            })
+            let result = command("read")
+            print("AppKit stale range", during, "AX accepted", accepted, "final", result)
+            XCTAssertEqual(during, "planet,6,0")
+            XCTAssertEqual(command("second"), "ghsdbn")
+            if result.hasPrefix("привіт,") {
+                let restored = command("undo")
+                print("AppKit", "stale range Undo", restored)
+                XCTAssertTrue(restored.hasPrefix("planet,"), restored)
+                XCTAssertEqual(command("second"), "ghsdbn")
+            }
+            XCTAssertEqual(result, "planet,6,0")
+            XCTAssertEqual(command("reset"), "ghsdbn,6,0")
+        }
+
         let caret = try capture()
         let replacer = TypeClawTextReplacer(poster: NoGlobalInput(), scheduler: { _, _ in
             XCTFail("expected synchronous AppKit readback")
@@ -55,6 +78,21 @@ final class LiveEditorTests: XCTestCase {
         XCTAssertEqual(command("read"), "привіт,6,0")
         XCTAssertTrue(command("undo").hasPrefix("ghsdbn,"))
         XCTAssertEqual(command("end"), "ghsdbn,6,0")
+        for change in ["other", "middle"] {
+            var hit = false
+            replacer.replaceLastToken(reason: "auto", caret: try capture(), with: "привіт",
+                isCurrent: { true }, isStillValid: { true }, authorizeWrite: {
+                    hit = true
+                    _ = command(change)
+                    return true
+                }, didAbandon: {}, didPost: { XCTFail("stale correction") })
+            XCTAssertTrue(hit)
+            XCTAssertEqual(command("second"), "ghsdbn")
+            let result = command("read")
+            XCTAssertEqual(result, change == "middle" ? "ghsdbn,4,0" : "ghsdbn,6,0")
+            _ = command("first")
+            XCTAssertEqual(command("end"), "ghsdbn,6,0")
+        }
         for change in ["middle", "other", "g"] {
             var checks = 0
             var current = true
@@ -77,6 +115,26 @@ final class LiveEditorTests: XCTestCase {
             } else {
                 _ = command("first")
                 XCTAssertEqual(command("end"), "ghsdbn,6,0")
+            }
+        }
+
+        // Simulate a change that AX and the input revision have not yet
+        // published. The provider now owns the outcome of the range write.
+        for change in ["other", "middle", "g"] {
+            XCTAssertEqual(command("reset"), "ghsdbn,6,0")
+            var hit = false
+            _ = try capture().writeRange("привіт", validate: { true }, authorize: { true }, isCurrent: {
+                hit = true
+                _ = command(change)
+                return true
+            })
+            XCTAssertTrue(hit)
+            let result = command("read")
+            XCTAssertEqual(command("second"), "ghsdbn")
+            switch change {
+            case "other": XCTAssertEqual(result, "ghsdbn,6,0")
+            case "middle": XCTAssertTrue(["ghsdbn,4,0", "привіт,4,0", "привіт,6,0"].contains(result))
+            default: XCTAssertTrue(["ghsdbng,7,0", "привітg,7,0"].contains(result))
             }
         }
     }
