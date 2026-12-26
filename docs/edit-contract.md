@@ -25,6 +25,11 @@ the destination map.
 Deferred strokes belong to the submitted edit. A plain space during
 confirmation separates the words. If more letters arrive, the previous
 word and space must match exactly before the new word can be corrected.
+A deferred tail before that space must still be on the old map if a later
+key needs repair. Only the current word is eligible. After confirmation
+the first letter can request a snapshot without requesting a switch. A
+verified previous word and delimiter allow one 5 ms retry for a missing
+first letter.
 On macOS, cancelling an edit can leave a layout request in flight for up
 to 250 ms from dispatch. Only its exact destination can refresh the
 binding. That notification cannot revive the cancelled edit.
@@ -51,7 +56,26 @@ prevents further operations after expiry but cannot interrupt a blocking OS call
 Hosts retain responsibility for protected fields, focus identity, input collisions,
 range access, native undo and source switching.
 
+On macOS, editors advertising both `AXSharedTextElementForIndex` and
+`AXReplaceRangeWithText` use a single range write addressed to that element.
+A failed range write never falls back to keyboard injection. The provider
+does not combine focus and caret validation with the write. Other providers
+can still expose a live selection to incoming input or change focus before
+a global event arrives. A timeout cannot guarantee safe cancellation.
+
 ## Tests
+
+To exercise the live AppKit path from the repository root on a Mac with
+Accessibility access, run the following commands. The disposable window
+receives a local keyDown during validation and exercises native Undo,
+mid-word restoration and a focus change between identical fields.
+
+```sh
+cargo build --release --locked -p typeclaw-ffi
+fixture=$(mktemp -d)
+swiftc macos/Tests/Fixtures/SelectionEditor.swift -o "$fixture/editor"
+TYPECLAW_TEST_EDITOR="$fixture/editor" swift test --package-path macos -c release --filter LiveEditorTests
+```
 
 [Shared scenarios](edit-contract.tsv) run through the Windows flow and the Swift
 replacer. Each observation string uses `p` for pending, `c` for confirmed and

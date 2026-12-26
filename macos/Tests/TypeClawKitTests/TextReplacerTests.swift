@@ -169,6 +169,18 @@ final class TextReplacerTests: XCTestCase {
         }
     }
 
+    func testCaretMovedDuringMatchingContentReadInvalidatesSelection() {
+        let selected = CFRange(location: 2, length: 4)
+        let end = CFRange(location: 6, length: 0)
+        var current = selected
+        let result = EditorCaret.readback(from: end, "port", to: selected, "port",
+            selection: { current }, content: {
+                current = end
+                return ArraySlice("port".utf16)
+            })
+        XCTAssertEqual(result, .invalid)
+    }
+
     func testInsertionBetweenSelectionAndTextReadsRequiresExactNewCaretAndWord() {
         let selected = CFRange(location: 2, length: 4)
         let end = CFRange(location: 6, length: 0)

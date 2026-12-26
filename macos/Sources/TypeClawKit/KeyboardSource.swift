@@ -20,6 +20,14 @@ public final class InputSourceRequest {
         self.destination = destination
     }
 
+    public static func bindingCurrent(_ request: InputSourceRequest?, unchanged: () -> Bool,
+                                      reconcile: () -> Void) -> Bool {
+        if unchanged() { return true }
+        guard request != nil else { return false }
+        reconcile()
+        return unchanged()
+    }
+
     public func resolve(_ observed: UInt64, now: TimeInterval, generation: UInt64) -> Resolution {
         guard now - started < 0.25, observed != 0 else { return .reject }
         if observed == destination {

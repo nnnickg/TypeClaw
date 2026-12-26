@@ -1882,7 +1882,7 @@ fn deferred_space_separates_physical_letters_before_confirmation() {
         }
         assert!(typing.confirm(&mut engine, 2));
         let (before, original, replacement) = if next_word {
-            ("привіт g", "g", "п")
+            ("привbn g", "g", "п")
         } else {
             ("привbт ", "привbт ", "привіт ")
         };
@@ -2114,5 +2114,138 @@ fn crossed_input_cannot_survive_a_different_source_or_policy() {
         press(&mut typing, &mut engine, &[PhysicalKey::B, PhysicalKey::N]);
         assert!(typing.pending().is_none());
         assert!(typing.submit().is_none());
+    }
+}
+
+#[test]
+fn regression_deferred_tail_cannot_switch_back_across_space() {
+    use PhysicalKey::*;
+    for (text, ok) in [
+        ("привbn gр", true),
+        ("привbn gh", true),
+        ("привіт gр", false),
+        ("привbт gр", false),
+        ("привbn пр", false),
+        ("привbn пh", false),
+        ("непривbn gр", false),
+    ] {
+        let (mut engine, mut typing) = submitted_prefix();
+        assert!(typing.defer_letter(&engine, letter(B)));
+        assert!(typing.defer_letter(&engine, letter(N)));
+        assert!(typing.defer_space(&engine));
+        assert!(typing.defer_letter(&engine, letter(G)));
+        assert!(typing.defer_letter(&engine, letter(H)));
+        assert!(typing.confirm(&mut engine, 2));
+        let sample = Snapshot::new(text.into(), "");
+        assert_eq!(
+            typing.prepare(&engine, &sample, false).is_ok(),
+            ok,
+            "{text}"
+        );
+        if ok {
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.delete, 2);
+            assert_eq!(plan.text, "пр");
+        }
+    }
+}
+
+#[test]
+fn regression_only_retry_missing_first_letter_at_verified_space() {
+    let (mut engine, mut typing) = submitted_prefix();
+    assert!(typing.defer_space(&engine));
+    assert!(typing.defer_letter(&engine, letter(PhysicalKey::G)));
+    assert!(typing.confirm(&mut engine, 2));
+    for text in ["", "інше ", "прив  "] {
+        assert_eq!(
+            typing.prepare(&engine, &Snapshot::new(text.into(), ""), false),
+            Err(Check::Reject)
+        );
+    }
+    let stale = Snapshot::new("прив ".into(), "");
+    assert_eq!(typing.prepare(&engine, &stale, false), Err(Check::Wait(5)));
+    assert_eq!(typing.prepare(&engine, &stale, true), Err(Check::Reject));
+    typing
+        .prepare(&engine, &Snapshot::new("прив g".into(), ""), true)
+        .unwrap();
+}
+
+fn confirmed_space() -> (Engine, Typing) {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair));
+    press(&mut typing, &mut engine, &[G, H, S, D, B, N]);
+    typing.observe(&mut engine, Action::Space);
+    typing
+        .prepare(&engine, &Snapshot::new("ghsdbn ".into(), ""), false)
+        .unwrap();
+    typing.submit().unwrap();
+    assert!(typing.confirm(&mut engine, 2));
+    (engine, typing)
+}
+
+#[test]
+fn regression_first_letter_after_space_ack_needs_snapshot_before_proposing() {
+    use PhysicalKey::*;
+    for (text, ok) in [("привіт g", true), ("привіт п", false), ("інше g", false)]
+    {
+        let (mut engine, mut typing) = confirmed_space();
+        assert_eq!(
+            typing.observe(&mut engine, letter(G)),
+            ObservationAction::None
+        );
+        assert!(typing.pending().is_none());
+        let sample = Snapshot::new(text.into(), "");
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), ok);
+        if ok {
+            assert_eq!(typing.submit().unwrap().text, "п");
+        } else {
+            assert!(typing.submit().is_none());
+        }
+    }
+}
+
+#[test]
+fn after_space_probe_survives_typing_but_expires_on_navigation() {
+    use PhysicalKey::*;
+    for action in [letter(H), Action::Left, Action::Arm] {
+        let (mut engine, mut typing) = confirmed_space();
+        typing.observe(&mut engine, letter(G));
+        assert!(typing.probing());
+        typing.observe(&mut engine, action);
+        assert_eq!(typing.probing(), action == letter(H));
+        if action == letter(H) {
+            typing
+                .prepare(&engine, &Snapshot::new("привіт gр".into(), ""), false)
+                .unwrap();
+            assert_eq!(typing.submit().unwrap().text, "пр");
+            assert!(typing.confirm(&mut engine, 2));
+            typing.observe(&mut engine, Action::Manual);
+            typing
+                .prepare(&engine, &Snapshot::new("пр".into(), ""), false)
+                .unwrap();
+            assert_eq!(typing.submit().unwrap().text, "gh");
+        } else {
+            assert!(
+                typing
+                    .prepare(&engine, &Snapshot::new("привіт g".into(), ""), false)
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn space_can_finish_the_first_word_after_ack_before_the_read() {
+    for (text, expected) in [("привіт g ", true), ("привіт п ", false)] {
+        let (mut engine, mut typing) = confirmed_space();
+        typing.observe(&mut engine, letter(PhysicalKey::G));
+        typing.observe(&mut engine, Action::Space);
+        let sample = Snapshot::new(text.into(), "");
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), expected);
+        if expected {
+            assert_eq!(typing.submit().unwrap().text, "п ");
+        }
     }
 }

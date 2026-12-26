@@ -776,6 +776,11 @@ void typeclaw_engine_default_config(TcEngineConfig *out_config);
 TcEditFlow *typeclaw_edit_begin(void);
 
 /**
+ * A provider-bound range edit starts at Write without a live selection.
+ */
+TcEditFlow *typeclaw_edit_begin_range(void);
+
+/**
  * # Safety
  * Pass null or one owned, not previously freed flow with no active calls.
  */

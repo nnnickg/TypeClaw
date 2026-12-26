@@ -866,7 +866,7 @@ fn install_pack(source_dir: &Path, explicit_config: Option<&Path>) -> Result<(),
 
     let target_dir = install_root.join(&pack.id);
     reject_existing_symlink(&target_dir, "installed pack directory")?;
-    let temp_dir = create_pack_temp_dir(&install_root, &pack.id, "install")?;
+    let temp_dir = create_pack_dir(&install_root, &pack.id, "install")?;
     let install_result = (|| {
         copy_pack_file(&ngrams_src, &temp_dir.join(PACK_NGRAMS_FILE))?;
         copy_pack_file(&dict_src, &temp_dir.join(PACK_DICT_FILE))?;
@@ -1035,10 +1035,10 @@ fn prepare_install_root(path: &Path) -> Result<(), String> {
     reject_existing_symlink(path, "pack install root")
 }
 
-fn create_pack_temp_dir(parent: &Path, pack_id: &str, role: &str) -> Result<PathBuf, String> {
+fn create_pack_dir(parent: &Path, pack_id: &str, role: &str) -> Result<PathBuf, String> {
     for attempt in 0..100 {
         let path = parent.join(format!(
-            ".{pack_id}.{role}.{}.{}.tmp",
+            ".{pack_id}.{role}.{}.{}",
             std::process::id(),
             attempt
         ));
@@ -1050,7 +1050,7 @@ fn create_pack_temp_dir(parent: &Path, pack_id: &str, role: &str) -> Result<Path
     }
 
     Err(format!(
-        "could not create temporary pack directory for {pack_id} after 100 attempts"
+        "could not create pack directory for {pack_id} after 100 attempts"
     ))
 }
 
@@ -1074,42 +1074,23 @@ fn commit_pack_dir(temp_dir: &Path, target_dir: &Path) -> Result<(), String> {
         ));
     }
 
-    let parent = target_dir.parent().unwrap_or_else(|| Path::new("."));
-    let pack_id = target_dir
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| target_dir.as_os_str().to_string_lossy());
-    let backup_dir = create_pack_temp_dir(parent, &pack_id, "backup")?;
-    fs::remove_dir(&backup_dir).map_err(|e| format!("remove {}: {e}", backup_dir.display()))?;
-
-    fs::rename(target_dir, &backup_dir).map_err(|e| {
-        format!(
-            "rename {} -> {}: {e}",
-            target_dir.display(),
-            backup_dir.display()
-        )
-    })?;
-
-    if let Err(error) = fs::rename(temp_dir, target_dir) {
-        let restore_result = fs::rename(&backup_dir, target_dir);
-        return match restore_result {
-            Ok(()) => Err(format!(
-                "rename {} -> {}: {error}",
-                temp_dir.display(),
-                target_dir.display()
-            )),
-            Err(restore_error) => Err(format!(
-                "rename {} -> {}: {error}; restore {} -> {} failed: {restore_error}",
-                temp_dir.display(),
-                target_dir.display(),
-                backup_dir.display(),
-                target_dir.display()
-            )),
-        };
+    // Readers can still hold the old manifest. Keep its files immutable
+    // and publish the new generation with one atomic manifest replacement.
+    let mut manifest = LanguagePackManifest::read_from_dir(temp_dir).map_err(|e| e.to_string())?;
+    let version = create_pack_dir(target_dir, &manifest.id, "version")?;
+    let name = version.file_name().ok_or("missing version directory")?;
+    for artifact in [
+        &mut manifest.ngrams,
+        &mut manifest.dict,
+        &mut manifest.dict_prefix,
+    ] {
+        fs::rename(temp_dir.join(&*artifact), version.join(&*artifact)).map_err(io_str)?;
+        *artifact = Path::new(name).join(&*artifact);
     }
-
-    fs::remove_dir_all(&backup_dir).map_err(|e| format!("remove {}: {e}", backup_dir.display()))?;
-    Ok(())
+    manifest
+        .write_to_dir(target_dir)
+        .map_err(|e| e.to_string())?;
+    fs::remove_dir_all(temp_dir).map_err(io_str)
 }
 
 fn writable_config_path(explicit_config: Option<&Path>) -> Result<PathBuf, String> {
@@ -1559,4 +1540,30 @@ fn cli_respects_literal_arguments_and_active_layout() -> Result<(), Box<dyn std:
     );
     assert_eq!(exit_code_for_error("read config /tmp/test: missing"), 78);
     Ok(())
+}
+
+#[test]
+fn updating_pack_keeps_files_from_an_open_manifest_readable() -> Result<(), String> {
+    let root = create_pack_dir(&std::env::temp_dir(), "uk", "test")?;
+    let live = root.join("uk");
+    for version in ["old", "new"] {
+        let temp = create_pack_dir(&root, "uk", "install")?;
+        let mut manifest = LanguagePackManifest::embedded_ukrainian();
+        manifest.id = "test".into();
+        manifest.write_to_dir(&temp).map_err(|e| e.to_string())?;
+        for name in [PACK_DICT_FILE, PACK_DICT_PREFIX_FILE, PACK_NGRAMS_FILE] {
+            fs::write(temp.join(name), version).map_err(io_str)?;
+        }
+        commit_pack_dir(&temp, &live)?;
+    }
+    let published = LanguagePackManifest::read_from_dir(&live).map_err(|e| e.to_string())?;
+    assert_eq!(
+        fs::read_to_string(live.join(published.dict)).map_err(io_str)?,
+        "new"
+    );
+    assert_eq!(
+        fs::read_to_string(live.join(PACK_DICT_FILE)).map_err(io_str)?,
+        "old"
+    );
+    fs::remove_dir_all(root).map_err(io_str)
 }

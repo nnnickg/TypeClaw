@@ -186,10 +186,6 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn same_field(&self, ui: &IUIAutomation, field: u64) -> Option<bool> {
-        self.fields.same_field(ui, field)
-    }
-
     pub fn reject(&mut self, action: Action, reason: Reason) {
         self.armed = None;
         // A transient read failure loses this gesture, not the verified
@@ -302,6 +298,7 @@ impl Session {
             if !manual {
                 let decision = self.typing.observe(engine, request.action);
                 if request.action != Action::Arm
+                    && !self.typing.probing()
                     && !matches!(decision, ObservationAction::SwitchFutureLayout(_))
                 {
                     return Ok(false);
@@ -337,6 +334,7 @@ impl Session {
                 planned = true;
             }
             trace.stage = Stage::Plan;
+            let probing = self.typing.probing();
             let mut retried = false;
             let word = loop {
                 match self
@@ -357,6 +355,7 @@ impl Session {
                         trace.stage = Stage::Plan;
                         retried = true;
                     }
+                    Err(_) if probing => return Ok(false),
                     Err(reason) => {
                         trace.plan_error = Some(reason);
                         return Err(Reason::NoCorrectionPlan(request.hkl));

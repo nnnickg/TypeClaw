@@ -25,6 +25,14 @@ pub extern "C" fn typeclaw_edit_begin() -> *mut TcEditFlow {
     })
 }
 
+/// A provider-bound range edit starts at Write without a live selection.
+#[unsafe(no_mangle)]
+pub extern "C" fn typeclaw_edit_begin_range() -> *mut TcEditFlow {
+    ffi_guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(TcEditFlow(Transaction::new(false))))
+    })
+}
+
 /// # Safety
 /// Pass null or one owned, not previously freed flow with no active calls.
 #[unsafe(no_mangle)]

@@ -61,12 +61,12 @@ impl Replacement {
 
     // Both candidates share the verified prefix. The editor may have
     // switched between strokes, but never back to the old map.
-    fn matches_transition(&self, text: &str) -> bool {
+    fn matches_transition(text: &str, old: &str, new: &str) -> bool {
         let mut switched = false;
-        text != self.text
+        text != new
             && text
                 .chars()
-                .zip(self.inverse_text.chars().zip(self.text.chars()))
+                .zip(old.chars().zip(new.chars()))
                 .all(|(actual, (old, new))| {
                     switched |= actual != old;
                     !switched || actual == new
@@ -126,6 +126,9 @@ pub enum PlanError {
 enum Plan {
     #[default]
     None,
+    // A first key after a confirmed space is ordinary input until a
+    // snapshot proves that the editor still used the old map.
+    Probe(String),
     Pending(Replacement),
     Submitted(Replacement, Deferred),
     Confirmed(Replacement),
@@ -170,6 +173,12 @@ pub struct Typing {
     automatic_delay: Option<u32>,
 }
 
+fn follows_space(prefix: &str, previous: &str) -> bool {
+    prefix
+        .strip_suffix(previous)
+        .is_some_and(|before| before.is_empty() || before.ends_with(char::is_whitespace))
+}
+
 impl Typing {
     pub fn pair(&self) -> Option<&Pair> {
         self.binding.as_ref().map(|(_, pair)| pair)
@@ -198,7 +207,10 @@ impl Typing {
     }
 
     pub fn forget_toggle(&mut self) {
-        if matches!(self.plan, Plan::Confirmed(_) | Plan::Completed(_)) {
+        if matches!(
+            self.plan,
+            Plan::Confirmed(_) | Plan::Completed(_) | Plan::Probe(_)
+        ) {
             self.plan = Plan::None;
             self.continuation = Continuation::None;
             self.trailing = 0;
@@ -276,7 +288,14 @@ impl Typing {
     // Include a boundary character beyond the longest token and any
     // already typed delimiter. Both editor reads use this same radius.
     pub fn sample_radius(&self, engine: &Engine) -> usize {
+        let previous = match (&self.plan, &self.continuation) {
+            (Plan::Probe(previous), _) | (_, Continuation::AfterSwitch { previous }) => {
+                previous.encode_utf16().count()
+            }
+            _ => 0,
+        };
         engine.config().max_token_len
+            + previous
             + 1
             + usize::from(self.pending().is_some() && self.trigger == Trigger::AfterSpace)
     }
@@ -296,8 +315,12 @@ impl Typing {
         }
     }
 
+    pub fn probing(&self) -> bool {
+        matches!(self.plan, Plan::Probe(_))
+    }
+
     pub fn queued_automatic(&self) -> bool {
-        self.trigger == Trigger::Automatic && self.pending().is_some()
+        self.probing() || (self.trigger == Trigger::Automatic && self.pending().is_some())
     }
 
     pub fn resume(&mut self, engine: &mut Engine) -> bool {
@@ -398,6 +421,21 @@ impl Typing {
         // layout before processing it, even when the host omitted reset.
         if matches!(self.plan, Plan::Submitted(..)) {
             self.reset(engine);
+        }
+        if let Plan::Probe(previous) = &mut self.plan
+            && !matches!(action, Action::Letter(_))
+        {
+            if action == Action::Space && !engine.host_context().automatic_switching_disabled {
+                let target = engine.current_layout();
+                self.continuation = Continuation::AfterSwitch {
+                    previous: std::mem::take(previous),
+                };
+                self.plan = Plan::Pending(Replacement::capture(engine, target));
+                self.trigger = Trigger::AfterSpace;
+                engine.reset_token();
+                return SwitchFutureLayout(target);
+            }
+            self.plan = Plan::None;
         }
         // Source confirmation can precede the editor using the new map.
         // Keep the reversible edit intact until another physical letter arrives.
@@ -503,7 +541,20 @@ impl Typing {
             self.reset(engine);
             self.edited = matches!(action, Action::Letter(_));
         }
-        self.plan = Plan::None;
+        if let Action::Letter(stroke) = action
+            && !engine.host_context().automatic_switching_disabled
+            && (self.probing()
+                || self.trigger == Trigger::AfterSpace && matches!(self.plan, Plan::Completed(_)))
+            && let Some((_, pair)) = &self.binding
+            && pair.continuation(stroke, pair.active.layout).is_some()
+        {
+            if let Plan::Completed(plan) = &mut self.plan {
+                self.trigger = Trigger::Automatic;
+                self.plan = Plan::Probe(std::mem::take(&mut plan.text));
+            }
+        } else {
+            self.plan = Plan::None;
+        }
         self.disallow_empty = matches!(action, Action::Letter(_) | Action::Bypass);
         let output = match action {
             Action::Letter(stroke) => {
@@ -553,6 +604,7 @@ impl Typing {
             }
             self.plan = Plan::Pending(plan);
         } else if engine.token_len() == 0 {
+            self.plan = Plan::None;
             self.continuation = Continuation::None;
         }
         action
@@ -593,10 +645,47 @@ impl Typing {
         retry: bool,
     ) -> Result<Word<'a>, PlanError> {
         let limit = engine.config().max_token_len;
-        let plan = self.pending().ok_or(PlanError::NoToken)?;
         if engine.host_context().bypasses_engine() {
             return Err(PlanError::Snapshot);
         }
+        if let Plan::Probe(previous) = &mut self.plan {
+            let previous = std::mem::take(previous);
+            self.plan = Plan::None;
+            let word = sample.word(limit).ok_or(PlanError::Snapshot)?;
+            if engine.host_context().automatic_switching_disabled
+                || word.trailing != 0
+                || !follows_space(word.prefix, &previous)
+            {
+                return Err(PlanError::TokenMismatch);
+            }
+            let count = engine.token_len();
+            if !retry && count == 1 && word.text.is_empty() {
+                self.plan = Plan::Probe(previous);
+                return Err(PlanError::Wait(5));
+            }
+            let pair = self.pair().ok_or(PlanError::NoToken)?;
+            let candidates = engine.token_candidates();
+            let new = candidates.get(pair.active.layout);
+            if count != word.text.encode_utf16().count()
+                || !Replacement::matches_transition(
+                    word.text,
+                    candidates.get(pair.target.layout),
+                    new,
+                )
+            {
+                return Err(PlanError::TokenMismatch);
+            }
+            self.plan = Plan::Pending(Replacement {
+                target: pair.active.layout,
+                delete: count,
+                text: new.to_owned(),
+                inverse_text: word.text.to_owned(),
+                trailing: 0,
+            });
+            self.continuation = Continuation::AfterSwitch { previous };
+            return Ok(word);
+        }
+        let plan = self.pending().ok_or(PlanError::NoToken)?;
         if !retry && !self.trigger.manual() {
             let original = plan.inverse_text.as_str();
             let prior = match self.trigger {
@@ -622,10 +711,18 @@ impl Typing {
             sample.word(limit)
         }
         .ok_or(PlanError::Snapshot)?;
-        if let Continuation::AfterSwitch { previous } = &self.continuation
-            && !word.prefix.ends_with(previous)
-        {
-            return Err(PlanError::TokenMismatch);
+        if let Continuation::AfterSwitch { previous } = &self.continuation {
+            if !previous.is_empty() && !follows_space(word.prefix, previous) {
+                return Err(PlanError::TokenMismatch);
+            }
+            if !retry
+                && !previous.is_empty()
+                && self.trigger == Trigger::Automatic
+                && plan.delete == 1
+                && word.text.is_empty()
+            {
+                return Err(PlanError::Wait(5));
+            }
         }
         if self.trigger == Trigger::AfterSpace {
             let (offset, delimiter) = word
@@ -705,7 +802,10 @@ impl Typing {
                 .ok_or(PlanError::Snapshot);
         }
         if matches!(self.continuation, Continuation::AfterSwitch { .. }) {
-            if !snapshot || trailing != 0 || units != plan.delete || !plan.matches_transition(text)
+            if !snapshot
+                || trailing != 0
+                || units != plan.delete
+                || !Replacement::matches_transition(text, &plan.inverse_text, &plan.text)
             {
                 return Err(PlanError::TokenMismatch);
             }
@@ -939,7 +1039,9 @@ impl Typing {
             // The caret has reached the next word. The previous word can
             // only serve as a prefix check, never as a write target.
             for stroke in letters.by_ref().take(split) {
-                let Some(ch) = pair.active.output(stroke) else {
+                // A later stroke can need repair only if every earlier
+                // deferred stroke still used the original layout.
+                let Some(ch) = pair.target.output(stroke) else {
                     return false;
                 };
                 plan.text.push(ch);

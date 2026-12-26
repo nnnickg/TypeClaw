@@ -768,15 +768,6 @@ pub(super) struct Contexts {
 }
 
 impl Contexts {
-    // Diagnostic only. The worker samples UIA after the physical hook.
-    pub(super) fn same_field(&self, ui: &IUIAutomation, id: u64) -> Option<bool> {
-        let (_, _, earlier) = self.fields.iter().find(|(key, _, _)| *key == id)?;
-        unsafe {
-            let now = ui.GetFocusedElement().ok()?;
-            Some(ui.CompareElements(earlier, &now).ok()?.as_bool())
-        }
-    }
-
     // Discovery on the next Alt tap must still compare the UIA identity.
     pub(super) fn confirmed_window(&mut self, id: u64, hwnd: HWND) {
         if let Some((_, window, _)) = self.fields.front_mut().filter(|(key, _, _)| *key == id) {

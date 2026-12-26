@@ -25,13 +25,16 @@ use windows::{
     core::{Interface, PCWSTR, w},
 };
 
-enum Work {
-    Edit(Request),
-    Sample {
-        ticket: u64,
-        focus: crate::stages::Focus,
-        arrival: crate::stages::Arrival,
-    },
+// A diagnostic must never consume a queue slot or supersede an edit.
+struct Work {
+    request: Request,
+    sample: Option<Sample>,
+}
+
+struct Sample {
+    ticket: u64,
+    focus: crate::stages::Focus,
+    arrival: crate::stages::Arrival,
 }
 
 static WORK: OnceLock<SyncSender<Work>> = OnceLock::new();
@@ -258,17 +261,46 @@ fn alt_down_preempts_a_pending_burst_without_losing_the_request() -> Result<(), 
         alt_unverified: false,
     };
     let previous = request(Action::Backspace, 1);
-    tx.send(Work::Edit(request(Action::Arm, 2)))
-        .map_err(|_| "queue")?;
+    tx.send(Work {
+        request: request(Action::Arm, 2),
+        sample: None,
+    })
+    .map_err(|_| "queue")?;
     let mut next = None;
     assert_eq!(
         previous.wait_for_input(500, &rx, &mut next),
         Err(Reason::StaleRequest)
     );
-    let Some(Work::Edit(next)) = next else {
+    let Some(Work { request: next, .. }) = next else {
         return Err("lost Alt-down");
     };
     assert_eq!((next.action, next.generation), (Action::Arm, 2));
+
+    // One slot must be sufficient even when stage logging is active.
+    let focus = crate::stages::Focus::default();
+    let sample = Sample {
+        ticket: 2,
+        focus,
+        arrival: crate::stages::Arrival {
+            at: Instant::now(),
+            focus,
+            wait_us: 0,
+        },
+    };
+    tx.try_send(Work {
+        request: request(Action::from_position(6, false, false), 3),
+        sample: Some(sample),
+    })
+    .map_err(|_| "sample displaced key")?;
+    let mut queued = None;
+    assert_eq!(
+        next.wait_for_input(500, &rx, &mut queued),
+        Err(Reason::StaleRequest)
+    );
+    let work = queued.ok_or("lost key")?;
+    assert_eq!(work.request.generation, 3);
+    assert_eq!(work.sample.map(|s| s.ticket), Some(2));
+    assert!(rx.try_recv().is_err());
     Ok(())
 }
 
@@ -303,22 +335,31 @@ fn quick_release_keeps_the_pending_arm_valid_until_another_action() {
     assert_ne!(arm, next_generation(&counter, Action::Arm));
 }
 
-fn schedule(hwnd: HWND, action: Action, created: Instant, alt_unverified: bool) {
+fn schedule(
+    hwnd: HWND,
+    action: Action,
+    created: Instant,
+    alt_unverified: bool,
+    sample: Option<Sample>,
+) {
     let generation = next_generation(&GENERATION, action);
     if action == Action::Manual {
         MANUAL.store(generation, Ordering::Release);
     }
     if let Some(sender) = WORK.get()
         && sender
-            .try_send(Work::Edit(Request {
-                generation,
-                hkl: source(hwnd),
-                boundary: BOUNDARY.load(Ordering::Acquire),
-                focus: hwnd.0 as usize,
-                action,
-                alt_unverified,
-                created,
-            }))
+            .try_send(Work {
+                sample,
+                request: Request {
+                    generation,
+                    hkl: source(hwnd),
+                    boundary: BOUNDARY.load(Ordering::Acquire),
+                    focus: hwnd.0 as usize,
+                    action,
+                    alt_unverified,
+                    created,
+                },
+            })
             .is_err()
     {
         MANUAL.store(0, Ordering::Release);
@@ -471,22 +512,6 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         None
     };
     let sampled_at = sample.map(|_| Instant::now());
-    let report = || {
-        if let Some((ticket, focus)) = sample
-            && let Some(tx) = WORK.get()
-        {
-            let arrival = crate::stages::Arrival {
-                focus,
-                at: started,
-                wait_us: sampled_at.map_or(0, |time| time.elapsed().as_micros() as u64),
-            };
-            let _ = tx.try_send(Work::Sample {
-                ticket,
-                focus: crate::stages::Focus::current(),
-                arrival,
-            });
-        }
-    };
     if !injected && !extended && [VK_LMENU, VK_MENU].contains(&VIRTUAL_KEY(key.vkCode as u16)) {
         let hwnd = if held(&[
             VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN, VK_RMENU, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
@@ -507,7 +532,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
                 return false;
             }
             if let Some(hwnd) = hwnd {
-                schedule(hwnd, Action::Arm, started, false);
+                schedule(hwnd, Action::Arm, started, false, None);
             } else {
                 BOUNDARY.fetch_add(1, Ordering::AcqRel);
                 GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -521,13 +546,12 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             }
             let masked = mask && release_without_menu();
             if !ALT.with_borrow(|tap| tap.duplicate()) && (!mask || masked) {
-                schedule(hwnd, Action::Manual, started, !mask);
+                schedule(hwnd, Action::Manual, started, !mask, None);
             }
             return masked;
         }
     } else {
         let _input = down.then(|| crate::selection::EDIT.incoming());
-        report();
         ALT.with_borrow_mut(AltTap::cancel);
         if down
             && !injected
@@ -535,7 +559,16 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             && let Some(hwnd) = eligible_focus()
             && let Some(action) = action(key, extended, hwnd)
         {
-            schedule(hwnd, action, started, false);
+            let sample = sample.map(|(ticket, focus)| Sample {
+                ticket,
+                focus: crate::stages::Focus::current(),
+                arrival: crate::stages::Arrival {
+                    focus,
+                    at: started,
+                    wait_us: sampled_at.map_or(0, |time| time.elapsed().as_micros() as u64),
+                },
+            });
+            schedule(hwnd, action, started, false, sample);
         } else if down {
             BOUNDARY.fetch_add(1, Ordering::AcqRel);
             GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -622,25 +655,7 @@ fn worker(
     let mut attempts = crate::stages::Attempts::default();
     let mut next = None;
     while let Some(work) = next.take().or_else(|| rx.recv().ok()) {
-        let request = match work {
-            Work::Edit(request) => request,
-            Work::Sample {
-                ticket,
-                focus,
-                arrival,
-            } => {
-                if let Some(file) = log.as_mut()
-                    && attempts
-                        .next_key(file, ticket, focus, arrival, |field| {
-                            session.same_field(&ui, field)
-                        })
-                        .is_err()
-                {
-                    log = None;
-                }
-                continue;
-            }
-        };
+        let Work { request, sample } = work;
         crate::selection::EDIT.reset_collision();
         let result = session.handle(
             &request,
@@ -660,6 +675,17 @@ fn worker(
                 Err(_) => t.rejected.elapsed(request.created),
                 Ok(false) => {}
             }
+        }
+        // Reuse the editor identity from discovery. Never perform a second
+        // synchronous UIA query for tracing.
+        if let (Some(sample), Some(file)) = (sample, log.as_mut())
+            && attempts
+                .next_key(file, sample.ticket, sample.focus, sample.arrival, |field| {
+                    (session.trace.field != 0).then_some(session.trace.field == field)
+                })
+                .is_err()
+        {
+            log = None;
         }
         crate::stages::report(&mut log, &mut attempts, &request, session.trace, result);
         if let Err(reason) = result {

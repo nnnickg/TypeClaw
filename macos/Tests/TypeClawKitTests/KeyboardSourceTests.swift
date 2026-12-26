@@ -4,6 +4,19 @@ import XCTest
 import TypeClawFFI
 
 final class KeyboardSourceTests: XCTestCase {
+    func testDestinationPublishedDuringCancellationRebindsWithoutConfirming() {
+        let request = InputSourceRequest(revision: 4, started: 1, generation: 7, original: 1, destination: 2)
+        var bound: UInt64 = 1
+        XCTAssertEqual(request.resolve(bound, now: 1.01, generation: 7), .wait)
+        let observed: UInt64 = 2
+        XCTAssertTrue(InputSourceRequest.bindingCurrent(request, unchanged: { bound == observed }) {
+            XCTAssertEqual(request.resolve(observed, now: 1.02, generation: 8), .rebind)
+            bound = observed
+        })
+        XCTAssertEqual(bound, observed)
+        XCTAssertFalse(InputSourceRequest.bindingCurrent(nil, unchanged: { false }) { XCTFail() })
+    }
+
     private func native(_ suffix: String) throws -> [UInt32] {
         let all = KeyboardSource.available(includeDisabled: true)
         guard let source = all.first(where: { KeyboardSource.id($0) == "com.apple.keylayout." + suffix }) else {

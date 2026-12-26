@@ -622,9 +622,11 @@ private final class TypeClawAgent: NSObject {
         }
 
         switch action {
-        case .none, .resetToken:
+        case .resetToken:
             return
-        case .switchFutureLayout:
+        case .none where !engine.queuedAutomatic:
+            return
+        case .none, .switchFutureLayout:
             guard sourceRequest == nil, let focus = currentReplacementFocus else {
                 engine.resetToken()
                 return
@@ -632,7 +634,7 @@ private final class TypeClawAgent: NSObject {
             engineSwitchAwaitingSelection = true
             scheduleInputSourceSelection(
                 focus: focus,
-                source: source,
+                source: action == .none ? "probe" : source,
                 replacementGeneration: replacementGeneration
             )
         }
@@ -746,6 +748,10 @@ private final class TypeClawAgent: NSObject {
             return
         }
         guard check.ready != 0 else {
+            if source == "probe" {
+                engineSwitchAwaitingSelection = false
+                return
+            }
             abandonPendingLayoutSwitch(reason: "unverifiedWord")
             return
         }
@@ -911,13 +917,18 @@ private final class TypeClawAgent: NSObject {
         layoutTrace?.compareSystem(appStatus: status, owner: owner, failure: failure)
     }
 
+    private func bindingCurrent() -> Bool {
+        InputSourceRequest.bindingCurrent(sourceRequest, unchanged: { sourceSwitcher.sourceUnchanged },
+                                          reconcile: checkRequestedSource)
+    }
+
     @discardableResult
     private func syncLayoutWithCurrentInputSource(
         verifyField: Bool = false, path: LayoutTrace.Path = .context
     ) -> Bool {
         // AX focus notifications invalidate this binding. Live field and range
         // validation still gates every selection, write and source change.
-        if !verifyField, inputSourceStateReady, sourceSwitcher.sourceUnchanged {
+        if !verifyField, bindingCurrent(), inputSourceStateReady {
             layoutTrace?.record(path, .cached)
             return true
         }
@@ -966,12 +977,11 @@ private final class TypeClawAgent: NSObject {
         // A rejected word doesn't invalidate the keyboard map. The next
         // gesture still needs fresh field, policy and range verification.
         engine.resetToken()
-        inputSourceStateReady = sourceSwitcher.sourceUnchanged && policyElement != nil
+        inputSourceStateReady = bindingCurrent() && inputSourceStateReady && policyElement != nil
     }
 
     fileprivate func handleInputSourceChangedNotification(reload: Bool) {
-        if !reload, sourceRequest != nil, !sourceSwitcher.sourceUnchanged { checkRequestedSource() }
-        if reload || !sourceSwitcher.sourceUnchanged { input.invalidate() }
+        if reload || !bindingCurrent() { input.invalidate() }
         accessibilityRefresh.discardPrefix()
         if reload { sourceSwitcher.reload() }
         syncLayoutWithCurrentInputSource()

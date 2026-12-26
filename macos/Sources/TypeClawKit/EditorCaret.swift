@@ -161,6 +161,30 @@ public struct EditorCaret {
         return units[lower..<upper]
     }
 
+    // AppKit exposes the shared text system and a range setter. Do not
+    // assume web providers implement the same parameterized operation.
+    var supportsRangeWrite: Bool? {
+        var raw: CFArray?
+        guard AXUIElementCopyParameterizedAttributeNames(element, &raw) == .success,
+              let names = raw as? [String] else { return nil }
+        return names.contains("AXSharedTextElementForIndex") && names.contains("AXReplaceRangeWithText")
+    }
+
+    func writeRange(_ text: String, validate: () -> Bool, authorize: () -> Bool) -> Bool {
+        var range = word
+        guard range.length > 0, text.utf16.count == range.length,
+              let value = AXValueCreate(.cfRange, &range),
+              matches(original, location: position), validate(),
+              let owner = FocusLookup.owner(element), let focused = Self.focused(pid: owner),
+              CFEqual(element, focused),
+              let current = Self.selection(element), current.length == 0, current.location == position,
+              authorize() else { return false }
+        let parameters = ["AXReplacementRange": value, "AXReplacementText": text as CFString] as CFDictionary
+        var result: CFTypeRef?
+        return AXUIElementCopyParameterizedAttributeValue(element, "AXReplaceRangeWithText" as CFString,
+                                                           parameters, &result) == .success && result as? Bool == true
+    }
+
     func requestSelection(ifCurrent: () -> Bool) -> Bool {
         let length = original.utf16.count
         return length > 0 && matches(original, location: position)
@@ -203,8 +227,8 @@ public struct EditorCaret {
         guard wasPrior || atTarget, let units = content() else { return .invalid }
         let old = units.elementsEqual(before.utf16)
         let new = units.elementsEqual(after.utf16)
-        // Content can change between the two AX calls. Only recheck the
-        // destination caret when the word already matches exactly.
+        // Equal text does not prove that the selection survived the AX read.
+        if atTarget && new && !matches(selection(), expected) { return .invalid }
         let rechecked = !atTarget && !old && new && expected.length == 0 && matches(selection(), expected)
         switch typeclaw_edit_classify(wasPrior ? 1 : 0, atTarget ? 1 : 0, old ? 1 : 0,
                                      new ? 1 : 0, rechecked ? 1 : 0) {

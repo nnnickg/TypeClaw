@@ -39,8 +39,8 @@ enum EditReadback {
 // the queued work never runs. Rust never stores an AX handle or user text.
 private final class EditFlow {
     let raw: OpaquePointer
-    init?() {
-        guard let handle = typeclaw_edit_begin() else { return nil }
+    init?(direct: Bool) {
+        guard let handle = direct ? typeclaw_edit_begin_range() : typeclaw_edit_begin() else { return nil }
         raw = handle
     }
     deinit { typeclaw_edit_free(raw) }
@@ -122,7 +122,18 @@ public final class TypeClawTextReplacer {
         generation &+= 1
         let scheduledGeneration = generation
         let started = ProcessInfo.processInfo.systemUptime
-        guard !text.isEmpty, let flow = EditFlow() else {
+        let caret = range as? EditorCaret
+        let direct: Bool
+        if let caret {
+            guard let supported = caret.supportsRangeWrite else {
+                abandon(reason: "unknown_provider", didAbandon: didAbandon)
+                return
+            }
+            direct = supported
+        } else {
+            direct = false
+        }
+        guard !text.isEmpty, let flow = EditFlow(direct: direct) else {
             abandon(reason: "unverified_range", didAbandon: didAbandon)
             return
         }
@@ -157,6 +168,15 @@ public final class TypeClawTextReplacer {
                 case UInt8(TC_EDIT_CHECK_SELECTION):
                     observed = range.selectionState()
                 case UInt8(TC_EDIT_WRITE):
+                    if direct, let caret {
+                        guard caret.writeRange(text, validate: { current() && isStillValid() && current() },
+                                               authorize: { current() && authorizeWrite() }) else {
+                            guard generation == scheduledGeneration else { return }
+                            abandon(reason: "edit_failed", didAbandon: didAbandon)
+                            return
+                        }
+                        continue
+                    }
                     // Once posted, even a delayed readback must not move the caret.
                     let undo = undoSelection
                     undoSelection = nil
