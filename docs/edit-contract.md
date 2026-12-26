@@ -13,17 +13,19 @@ new automatic proposal needs a longer word in the same field and source.
 The editor must show the exact converted prefix followed by the newly
 observed letters. Unchanged input never authorizes replaying the write.
 
-After a verified write and a layout request, letters may arrive before
-the OS confirms the destination. They can extend the same word only after
-confirmation and a fresh read of the same field. A focus change, an unexpected
-source or an expired request cancels that continuation. A manual tap also
-requires a matching field, caret and bounded text sample at press and release.
+The editor can still use the old map after the OS confirms a switch.
+Letters arriving on either side of confirmation can extend a converted
+prefix. A fresh read must show that exact prefix and the observed strokes
+on the old map followed by zero or more on the new one. Already correct
+text requires no write. A different field, an unexpected source, expiry
+or starting the next word cancels the proposal.
 
-A fresh manual tap can repair a word with a single transition between
-maps. The prefix must meet the automatic minimum length. Each letter must
-belong to exactly one map and convert unambiguously. Only the complete
-reading on the prefix layout may be a dictionary word. A subsequent tap
-converts the clean word instead of restoring the mixed spelling.
+A manual tap requires a matching field, caret and bounded text sample at
+press and release. It can repair one contiguous run from the other map
+inside a word or at its end. The prefix must meet the automatic minimum
+length. Each letter must belong to exactly one map and convert unambiguously.
+Only the complete reading on the prefix layout may be a dictionary word.
+A subsequent tap converts the clean word instead of restoring the mixed spelling.
 
 Each edit has one `transaction::Transaction`. Windows drives it on its worker.
 Swift uses the same object through the C bridge and schedules reads asynchronously.

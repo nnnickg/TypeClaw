@@ -175,19 +175,24 @@ pub(crate) fn word_caps(text: &str) -> Option<bool> {
 }
 
 impl Engine {
-    // A manual tap can finish a converted prefix followed by letters from
-    // the old map. Accept only one transition and one complete dictionary word.
+    // The editor may return to the new map before the end of the word.
+    // Accept one contiguous run from the old map and one exact reading.
     pub(crate) fn repair_split_word(&self, pair: &Pair, text: &str) -> Option<(Layout, String)> {
         let reverse = pair.reversed();
-        let (first, last) = if pair.exclusive_letter(text.chars().next()?) {
+        let (first, other) = if pair.exclusive_letter(text.chars().next()?) {
             (pair, &reverse)
         } else {
             (&reverse, pair)
         };
         let split = text.find(|ch| !first.exclusive_letter(ch))?;
         let (prefix, suffix) = text.split_at(split);
+        let end = suffix
+            .find(|ch| !other.exclusive_letter(ch))
+            .unwrap_or(suffix.len());
+        let (foreign, tail) = suffix.split_at(end);
         if prefix.chars().count() < self.config().min_token_len
-            || !suffix.chars().all(|ch| last.exclusive_letter(ch))
+            || foreign.is_empty()
+            || !tail.chars().all(|ch| first.exclusive_letter(ch))
         {
             return None;
         }
@@ -196,12 +201,12 @@ impl Engine {
                 .map(|ch| pair.convert_edited_char(ch).filter(|c| c.is_alphabetic()))
                 .collect::<Option<String>>()
         };
-        let repaired = prefix.to_owned() + &map(last, suffix)?;
-        let alternative = map(first, prefix)? + suffix;
+        let repaired = prefix.to_owned() + &map(other, foreign)? + tail;
+        let alternative = map(first, prefix)? + foreign + &map(first, tail)?;
         let layout = first.active.layout;
         (self.score_text(layout, &repaired).exact_count > 0
             && self
-                .score_text(last.active.layout, &alternative)
+                .score_text(other.active.layout, &alternative)
                 .exact_count
                 == 0)
             .then_some((layout, repaired))

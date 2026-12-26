@@ -77,6 +77,22 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(engine.editDestination, 2)
     }
 
+    func testDelayedEditorMapAfterSourceConfirmation() throws {
+        let engine = try preparedAutomaticEdit()
+        XCTAssertTrue(engine.submitPendingReplacement())
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 0).ready, 1)
+        XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
+        for key: UInt8 in [1, 13] {
+            XCTAssertEqual(try engine.observe(physicalKey: key), .switchFutureLayout(.secondary))
+        }
+        XCTAssertEqual(engine.prepareEdit(Array("привbт".utf16), caret: 6).ready, 1)
+        let edit = try XCTUnwrap(engine.takePendingReplacement())
+        XCTAssertEqual(edit.inverseText, "привbт")
+        XCTAssertEqual(edit.text, "привіт")
+        XCTAssertEqual(engine.editDestination, 2)
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 0).ready, 1)
+    }
+
     func testInputDuringSourceSelectionUsesTheConfirmedNativeMaps() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()

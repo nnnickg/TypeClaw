@@ -389,6 +389,15 @@ impl Typing {
             self.reset(engine);
             return ResetToken;
         }
+        // Source confirmation can precede the editor using the new map.
+        // Keep the reversible edit intact until another physical letter arrives.
+        if matches!(action, Action::Letter(_))
+            && self.trigger == Trigger::Automatic
+            && matches!(self.plan, Plan::Confirmed(_) | Plan::Completed(_))
+            && matches!(self.continuation, Continuation::None)
+        {
+            self.interrupt_automatic(engine);
+        }
         if matches!(self.continuation, Continuation::AfterSwitch { .. })
             && let Action::Letter(stroke) = action
         {
@@ -404,6 +413,7 @@ impl Typing {
             && !(action == Action::Space && self.queued_automatic())
         {
             self.reset(engine);
+            self.edited = matches!(action, Action::Arm | Action::Manual);
         }
         // A literal can finish an existing proposal, never initiate one.
         // Include it in both sides so the snapshot must match it exactly.
@@ -759,10 +769,15 @@ impl Typing {
         } else {
             return Err(PlanError::Ambiguous);
         };
-        // A suffix observed in isolation can have a different reading
-        // in the full word. Only a proven literal tail can stay unchanged.
+        // A repair can keep the active map. In that case the observed
+        // suffix must survive exactly as typed.
+        let expected_suffix = if target == pair.active.layout {
+            &plan.inverse_text
+        } else {
+            &plan.text
+        };
         if suffix
-            && !converted.ends_with(&plan.text)
+            && !converted.ends_with(expected_suffix)
             && !crate::ending::literal_suffix(&plan.inverse_text, &converted)
         {
             return Err(PlanError::Ambiguous);

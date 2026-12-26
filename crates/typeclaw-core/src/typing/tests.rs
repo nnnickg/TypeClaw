@@ -1513,7 +1513,15 @@ fn manual_repair_requires_a_unique_complete_mixed_word() {
         }
         std::mem::swap(&mut pair.active, &mut pair.target);
     }
-    for bad in ["привzz", "привbт", "прив2n", "прив@bn", "привb"] {
+    for bad in [
+        "привzz",
+        "привbтn",
+        "прив2n",
+        "прив@bn",
+        "привb",
+        "propуx",
+        "prщper",
+    ] {
         let mut typing = Typing::default();
         typing.bind(&mut engine, 7, Some(pair.clone()));
         typing.observe(&mut engine, Action::Manual);
@@ -1522,6 +1530,46 @@ fn manual_repair_requires_a_unique_complete_mixed_word() {
                 .prepare(&engine, &Snapshot::new(bad.into(), ""), false)
                 .is_err()
         );
+    }
+}
+
+#[test]
+fn manual_repair_accepts_one_interior_run_with_a_unique_reading() {
+    let (mut engine, pair) = fixture().unwrap();
+    for pair in [pair.clone(), pair.reversed()] {
+        for (left, right, expected, id) in
+            [("propу", "r", "proper", 1), ("привbт", "", "привіт", 2)]
+        {
+            let mut typing = Typing::default();
+            typing.bind(&mut engine, 7, Some(pair.clone()));
+            typing.observe(&mut engine, Action::Arm);
+            typing.observe(&mut engine, Action::Manual);
+            let sample = Snapshot::new(format!("before {left}"), &format!("{right} after"));
+            typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!(typing.destination(), Some(id));
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.text, expected);
+            assert_eq!(plan.trailing, right.len());
+            assert!(typing.confirm(&mut engine, id));
+        }
+    }
+}
+
+#[test]
+fn manual_repair_must_preserve_a_verified_suffix_already_on_the_target_map() {
+    for (key, accepted) in [(PhysicalKey::R, true), (PhysicalKey::T, false)] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 7, Some(pair));
+        typing.observe(&mut engine, letter(key));
+        typing.observe(&mut engine, Action::Arm);
+        typing.observe(&mut engine, Action::Manual);
+        let sample = Snapshot::new("propуr".into(), "");
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), accepted);
+        if accepted {
+            assert_eq!(typing.destination(), Some(1));
+            assert_eq!(typing.submit().unwrap().text, "proper");
+        }
     }
 }
 
@@ -1705,7 +1753,7 @@ fn input_before_source_acknowledgement_needs_the_same_field_and_a_fresh_word() {
     }
 }
 
-fn crossed_switch() -> (Engine, Typing) {
+fn confirmed_prefix() -> (Engine, Typing) {
     use PhysicalKey::*;
     let (mut engine, pair) = fixture().unwrap();
     let mut typing = Typing::default();
@@ -1716,9 +1764,63 @@ fn crossed_switch() -> (Engine, Typing) {
         .unwrap();
     assert_eq!(typing.submit().unwrap().text, "прив");
     assert_eq!(typing.check_source(&mut engine, 2, 0), Ok(()));
+    (engine, typing)
+}
+
+fn crossed_switch() -> (Engine, Typing) {
+    let (mut engine, mut typing) = confirmed_prefix();
     assert!(typing.interrupt_automatic(&mut engine));
     assert!(typing.submit().is_none());
     (engine, typing)
+}
+
+#[test]
+fn a_letter_can_land_on_the_old_map_even_after_confirmation() {
+    use PhysicalKey::*;
+    for delimiter in ["", " "] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 7, Some(pair.reversed()));
+        press(&mut typing, &mut engine, &[P, R, O, P]);
+        typing
+            .prepare(&engine, &Snapshot::new("зкщз".into(), ""), false)
+            .unwrap();
+        assert_eq!(typing.submit().unwrap().text, "prop");
+        assert!(typing.confirm(&mut engine, 1));
+        for key in [E, R] {
+            assert_eq!(
+                typing.observe(&mut engine, letter(key)),
+                ObservationAction::SwitchFutureLayout(Layout::English)
+            );
+        }
+        if !delimiter.is_empty() {
+            typing.observe(&mut engine, Action::Space);
+        }
+        let sample = Snapshot::new(format!("before propуr{delimiter}"), " after");
+        typing.prepare(&engine, &sample, false).unwrap();
+        assert_eq!(typing.destination(), Some(1));
+        let edit = typing.submit().unwrap();
+        assert_eq!(edit.inverse_text, format!("propуr{delimiter}"));
+        assert_eq!(edit.text, format!("proper{delimiter}"));
+        assert!(typing.confirm(&mut engine, 1));
+    }
+}
+
+#[test]
+fn post_confirmation_evidence_expires_at_the_next_word() {
+    use PhysicalKey::*;
+    let (mut engine, mut typing) = confirmed_prefix();
+    press(&mut typing, &mut engine, &[B, N]);
+    assert!(typing.queued_automatic());
+    typing.observe(&mut engine, Action::Space);
+    typing.observe(&mut engine, letter(H));
+    assert!(typing.pending().is_none());
+    assert_eq!(engine.token_len(), 1);
+    press(&mut typing, &mut engine, &[E, L, L, O]);
+    typing
+        .prepare(&engine, &Snapshot::new("привbт руддщ".into(), ""), false)
+        .unwrap();
+    assert_eq!(typing.submit().unwrap().text, "hello");
 }
 
 #[test]
