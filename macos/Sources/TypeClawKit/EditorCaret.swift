@@ -12,6 +12,11 @@ public struct EditorSample {
     let count: Int
     let radius: Int
 
+    public func matches(_ other: EditorSample) -> Bool {
+        CFEqual(element, other.element) && position == other.position && count == other.count
+            && caret == other.caret && units == other.units
+    }
+
     public func addsOneUnit(to previous: EditorSample) -> Bool {
         guard follows(previous), count == previous.count + 1, caret > 0 else { return false }
         return units[..<(caret - 1)].elementsEqual(previous.units[..<previous.caret].suffix(caret - 1))

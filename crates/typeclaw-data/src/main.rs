@@ -10,12 +10,16 @@ use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use fst::MapBuilder;
 use serde::Deserialize;
+use typeclaw_core::KeyboardMap;
 use typeclaw_core::data::{
     CompiledLanguageData, DictionaryIndex, KeyboardManifest, LanguagePack, LanguagePackManifest,
     PACK_DICT_FILE, PACK_DICT_PREFIX_FILE, PACK_FORMAT_VERSION, PACK_NGRAMS_FILE,
     encode_compiled_language_data, encode_dictionary_index,
 };
-use typeclaw_core::{KeyboardMap, PhysicalKey};
+use typeclaw_core::data::{
+    encode_bigram, encode_trigram, pack_keyboard_map, validate_pack_id,
+    validate_punctuation_letter_keys,
+};
 
 const EN_OPUS_URL: &str = "https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/mono/en.txt.gz";
 const UK_OPUS_URL: &str = "https://object.pouta.csc.fi/OPUS-OpenSubtitles/v2018/mono/uk.txt.gz";
@@ -466,53 +470,9 @@ fn validate_pack_spec(spec: &PackBuildSpec) -> Result<()> {
     Ok(())
 }
 
-fn pack_keyboard_map(layout: &str, keyboard: Option<&KeyboardManifest>) -> Result<KeyboardMap> {
-    if let Some(keyboard) = keyboard {
-        return KeyboardMap::from_rows(keyboard.unshifted.as_str(), keyboard.shifted.as_str())
-            .context("invalid [keyboard] rows");
-    }
-
-    KeyboardMap::named(layout).ok_or_else(|| {
-        anyhow::anyhow!(
-            "unknown layout '{layout}'; set a built-in layout name or provide [keyboard] rows"
-        )
-    })
-}
-
 fn require_spec_field(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("spec field '{field}' must not be empty");
-    }
-    Ok(())
-}
-
-fn validate_pack_id(id: &str) -> Result<()> {
-    if id == "en" {
-        bail!("spec field 'id' cannot be 'en'; English is the fixed primary side");
-    }
-    if id == "uk" {
-        bail!("spec field 'id' cannot be 'uk'; Ukrainian is the embedded secondary side");
-    }
-    if !id
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        bail!("spec field 'id' must use ASCII letters, digits, '-' or '_'");
-    }
-    Ok(())
-}
-
-fn validate_punctuation_letter_keys(value: &str) -> Result<()> {
-    let mut seen = HashSet::new();
-    for character in value.chars() {
-        if !seen.insert(character) {
-            bail!("punctuation_letter_keys contains duplicate character {character:?}");
-        }
-        if PhysicalKey::from_char(character).is_none() || character.is_ascii_alphabetic() {
-            bail!(
-                "punctuation_letter_keys character {character:?} is not an English punctuation-position key"
-            );
-        }
     }
     Ok(())
 }
@@ -1286,56 +1246,22 @@ fn compile_ngrams(
         bail!("corpus produced no trigrams; check alphabet/corpus");
     }
 
-    let bigram_total: u64 = bigrams.values().sum();
-    let trigram_total: u64 = trigrams.values().sum();
-
-    let bigram_v = ngram_vocabulary_size(alphabet_len, 2)?;
-    let trigram_v = ngram_vocabulary_size(alphabet_len, 3)?;
-
-    let bigram_floor = ((1.0_f32) / (bigram_total as f32 + bigram_v)).log10();
-    let trigram_floor = ((1.0_f32) / (trigram_total as f32 + trigram_v)).log10();
-
-    let mut bigrams_vec: Vec<(String, f32)> = bigrams
-        .into_iter()
-        .map(|(key, count)| {
-            let prob = (count as f32 + 1.0) / (bigram_total as f32 + bigram_v);
-            (decode_bigram(key), prob.log10())
-        })
-        .collect();
-    bigrams_vec.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut trigrams_vec: Vec<(String, f32)> = trigrams
-        .into_iter()
-        .map(|(key, count)| {
-            let prob = (count as f32 + 1.0) / (trigram_total as f32 + trigram_v);
-            (decode_trigram(key), prob.log10())
-        })
-        .collect();
-    trigrams_vec.sort_by(|a, b| a.0.cmp(&b.0));
-
+    let (bigrams, bigram_floor) = typeclaw_core::data::smoothed_ngrams(bigrams, alphabet_len, 2)?;
+    let (trigrams, trigram_floor) =
+        typeclaw_core::data::smoothed_ngrams(trigrams, alphabet_len, 3)?;
     Ok(CompiledLanguageData {
         language_tag: language_tag.to_owned(),
-        bigrams: bigrams_vec,
-        trigrams: trigrams_vec,
+        bigrams: bigrams
+            .into_iter()
+            .map(|(k, p)| (decode_bigram(k), p))
+            .collect(),
+        trigrams: trigrams
+            .into_iter()
+            .map(|(k, p)| (decode_trigram(k), p))
+            .collect(),
         bigram_floor,
         trigram_floor,
     })
-}
-
-fn ngram_vocabulary_size(alphabet_len: usize, order: u32) -> Result<f32> {
-    let size = alphabet_len
-        .max(1)
-        .checked_pow(order)
-        .context("ngram smoothing vocabulary is too large")?;
-    Ok(size as f32)
-}
-
-fn encode_bigram(first: char, second: char) -> u64 {
-    ((first as u64) << 32) | second as u64
-}
-
-fn encode_trigram(first: char, second: char, third: char) -> u64 {
-    ((first as u64) << 42) | ((second as u64) << 21) | third as u64
 }
 
 fn decode_bigram(key: u64) -> String {
@@ -1361,7 +1287,7 @@ fn push_scalar(out: &mut String, value: u64) {
 
 fn write_ngram_artifact(path: &Path, value: &CompiledLanguageData) -> Result<()> {
     let bytes = encode_compiled_language_data(value)?;
-    fs::write(path, bytes)?;
+    typeclaw_core::atomic::write(path, &bytes).map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
@@ -1370,7 +1296,7 @@ fn write_dict_prefix_artifact(path: &Path, fst_path: &Path) -> Result<usize> {
     let dict = fst::Map::new(dict_bytes).with_context(|| format!("load {}", fst_path.display()))?;
     let index = DictionaryIndex::from_dict(&dict);
     let bytes = encode_dictionary_index(&index)?;
-    fs::write(path, bytes).with_context(|| format!("write {}", path.display()))?;
+    typeclaw_core::atomic::write(path, &bytes).map_err(anyhow::Error::msg)?;
     Ok(index.len())
 }
 
@@ -1424,12 +1350,16 @@ fn build_fst(
     entries.truncate(dict_top_k);
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let writer = io::BufWriter::new(File::create(fst_path)?);
-    let mut builder = MapBuilder::new(writer)?;
-    for (word, count) in &entries {
-        builder.insert(word.as_bytes(), *count)?;
-    }
-    builder.finish()?;
+    typeclaw_core::atomic::write_temp_then_rename(fst_path, |file| {
+        let mut builder = MapBuilder::new(io::BufWriter::new(file)).map_err(io::Error::other)?;
+        for (word, count) in &entries {
+            builder
+                .insert(word.as_bytes(), *count)
+                .map_err(io::Error::other)?;
+        }
+        builder.finish().map_err(io::Error::other)
+    })
+    .map_err(anyhow::Error::msg)?;
 
     Ok(entries.len())
 }

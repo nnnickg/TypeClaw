@@ -1,7 +1,5 @@
 use std::borrow::Cow;
-#[cfg(test)]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -637,7 +635,9 @@ impl LanguagePackManifest {
         self.validate()?;
         fs::create_dir_all(pack_dir)?;
         let manifest_text = toml::to_string_pretty(self)?;
-        fs::write(pack_dir.join(PACK_MANIFEST_FILE), manifest_text)?;
+        reject_symlink(pack_dir, "pack directory")?;
+        crate::atomic::write(&pack_dir.join(PACK_MANIFEST_FILE), manifest_text.as_bytes())
+            .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -661,19 +661,7 @@ impl LanguagePackManifest {
     }
 
     pub fn keyboard_map(&self) -> Result<KeyboardMap, BundleError> {
-        if let Some(keyboard) = &self.keyboard {
-            return Ok(KeyboardMap::from_rows(
-                keyboard.unshifted.as_str(),
-                keyboard.shifted.as_str(),
-            )?);
-        }
-
-        KeyboardMap::named(&self.layout).ok_or_else(|| {
-            BundleError::InvalidPack(format!(
-                "unknown keyboard layout '{}'; use a named built-in layout or provide [keyboard] rows",
-                self.layout
-            ))
-        })
+        pack_keyboard_map(&self.layout, self.keyboard.as_ref())
     }
 
     fn punctuation_letter_keys(&self, keyboard: &KeyboardMap) -> String {
@@ -1309,57 +1297,45 @@ fn synthetic_pack(
     }
 }
 
+/// Add-one smoothing uses all possible n-grams, including unseen ones.
+pub fn smoothed_ngrams(
+    counts: HashMap<u64, u64>,
+    alphabet_len: usize,
+    order: u32,
+) -> Result<(Vec<(u64, f32)>, f32), BundleError> {
+    let vocabulary = alphabet_len.max(1).checked_pow(order).ok_or_else(|| {
+        BundleError::InvalidPack("ngram smoothing vocabulary is too large".into())
+    })?;
+    let total = counts.values().sum::<u64>() as f32 + vocabulary as f32;
+    let mut entries: Vec<_> = counts
+        .into_iter()
+        .map(|(key, count)| (key, ((count as f32 + 1.0) / total).log10()))
+        .collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    Ok((entries, (1.0 / total).log10()))
+}
+
 #[cfg(test)]
 fn synthetic_model(tag: &str, words: &[(&str, u64)]) -> LanguageModel {
-    let mut bigrams: HashMap<String, u64> = HashMap::new();
-    let mut trigrams: HashMap<String, u64> = HashMap::new();
-
+    let mut bigrams = HashMap::new();
+    let mut trigrams = HashMap::new();
+    let mut alphabet = HashSet::new();
     for (word, count) in words {
         let chars: Vec<char> = word.chars().collect();
-        for window in chars.windows(2) {
-            let key: String = window.iter().collect();
-            *bigrams.entry(key).or_insert(0) += *count;
+        alphabet.extend(chars.iter().copied());
+        for w in chars.windows(2) {
+            *bigrams.entry(encode_bigram(w[0], w[1])).or_insert(0) += *count;
         }
-        for window in chars.windows(3) {
-            let key: String = window.iter().collect();
-            *trigrams.entry(key).or_insert(0) += *count;
+        for w in chars.windows(3) {
+            *trigrams
+                .entry(encode_trigram(w[0], w[1], w[2]))
+                .or_insert(0) += *count;
         }
     }
-
-    let bigram_total: u64 = bigrams.values().sum();
-    let trigram_total: u64 = trigrams.values().sum();
-    let bigram_v = bigrams.len().max(1) as f32;
-    let trigram_v = trigrams.len().max(1) as f32;
-
-    let bigram_floor = (1.0_f32 / (bigram_total as f32 + bigram_v)).log10();
-    let trigram_floor = (1.0_f32 / (trigram_total as f32 + trigram_v)).log10();
-
-    let bigram: HashMap<String, f32> = bigrams
-        .into_iter()
-        .map(|(key, count)| {
-            let p = (count as f32 + 1.0) / (bigram_total as f32 + bigram_v);
-            (key, p.log10())
-        })
-        .collect();
-
-    let trigram: HashMap<String, f32> = trigrams
-        .into_iter()
-        .map(|(key, count)| {
-            let p = (count as f32 + 1.0) / (trigram_total as f32 + trigram_v);
-            (key, p.log10())
-        })
-        .collect();
-
-    let mut bigram = bigram
-        .into_iter()
-        .filter_map(|(key, score)| bigram_key(&key).map(|key| (key, score)))
-        .collect::<Vec<_>>();
-    let mut trigram = trigram
-        .into_iter()
-        .filter_map(|(key, score)| trigram_key(&key).map(|key| (key, score)))
-        .collect::<Vec<_>>();
-    bigram.sort_unstable_by_key(|(key, _)| *key);
-    trigram.sort_unstable_by_key(|(key, _)| *key);
+    let (bigram, bigram_floor) =
+        smoothed_ngrams(bigrams, alphabet.len(), 2).expect("test alphabet");
+    let (trigram, trigram_floor) =
+        smoothed_ngrams(trigrams, alphabet.len(), 3).expect("test alphabet");
 
     LanguageModel {
         language_tag: tag.to_owned(),
@@ -1397,16 +1373,30 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), BundleError> {
     Ok(())
 }
 
-fn validate_pack_id(id: &str) -> Result<(), BundleError> {
+pub fn pack_keyboard_map(
+    layout: &str,
+    keyboard: Option<&KeyboardManifest>,
+) -> Result<KeyboardMap, BundleError> {
+    if let Some(keyboard) = keyboard {
+        return Ok(KeyboardMap::from_rows(
+            keyboard.unshifted.as_str(),
+            keyboard.shifted.as_str(),
+        )?);
+    }
+
+    KeyboardMap::named(layout).ok_or_else(|| {
+        BundleError::InvalidPack(format!(
+            "unknown keyboard layout '{}'; use a named built-in layout or provide [keyboard] rows",
+            layout
+        ))
+    })
+}
+
+pub fn validate_secondary_id(id: &str) -> Result<(), BundleError> {
     require_non_empty("id", id)?;
     if id == "en" {
         return Err(BundleError::InvalidPack(
             "id 'en' is reserved; English is the fixed primary side".to_owned(),
-        ));
-    }
-    if id == "uk" {
-        return Err(BundleError::InvalidPack(
-            "id 'uk' is reserved; Ukrainian is the embedded secondary side".to_owned(),
         ));
     }
     if !id
@@ -1420,7 +1410,16 @@ fn validate_pack_id(id: &str) -> Result<(), BundleError> {
     Ok(())
 }
 
-fn validate_punctuation_letter_keys(value: &str) -> Result<(), BundleError> {
+pub fn validate_pack_id(id: &str) -> Result<(), BundleError> {
+    if id == "uk" {
+        return Err(BundleError::InvalidPack(
+            "id 'uk' is reserved; Ukrainian is the embedded secondary side".to_owned(),
+        ));
+    }
+    validate_secondary_id(id)
+}
+
+pub fn validate_punctuation_letter_keys(value: &str) -> Result<(), BundleError> {
     let mut seen = HashSet::new();
     for character in value.chars() {
         if !seen.insert(character) {
@@ -1466,7 +1465,7 @@ fn resolve_pack_file(pack_dir: &Path, relative: &Path) -> Result<PathBuf, Bundle
     Ok(pack_dir.join(relative))
 }
 
-fn reject_symlink(path: &Path, label: &str) -> Result<(), BundleError> {
+pub fn reject_symlink(path: &Path, label: &str) -> Result<(), BundleError> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
         return Err(BundleError::InvalidPack(format!(
@@ -1720,11 +1719,11 @@ fn trigram_key(value: &str) -> Option<u64> {
     Some(encode_trigram(first, second, third))
 }
 
-fn encode_bigram(first: char, second: char) -> u64 {
+pub fn encode_bigram(first: char, second: char) -> u64 {
     ((first as u64) << 32) | second as u64
 }
 
-fn encode_trigram(first: char, second: char, third: char) -> u64 {
+pub fn encode_trigram(first: char, second: char, third: char) -> u64 {
     ((first as u64) << 42) | ((second as u64) << 21) | third as u64
 }
 

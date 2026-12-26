@@ -250,6 +250,13 @@ uint64_t typeclaw_engine_edit_destination(const TcEngine *engine);
 TcEditCheck typeclaw_engine_check_source(TcEngine *engine, uint64_t active, uint64_t elapsed_ms);
 
 /**
+ * Record a letter during OS confirmation. No text is dispatched.
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_engine_defer_letter(TcEngine *engine, uint8_t physical, uint8_t modifiers);
+
+/**
  * Discard an interrupted automatic submission. Only a longer word with
  * the expected converted prefix can qualify for a new correction.
  *
@@ -257,6 +264,13 @@ TcEditCheck typeclaw_engine_check_source(TcEngine *engine, uint64_t active, uint
  * The engine must be live and exclusively borrowed.
  */
 uint8_t typeclaw_engine_interrupt_automatic(TcEngine *engine);
+
+/**
+ * Start a native manual gesture. Only the host can verify its release.
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+void typeclaw_engine_arm_manual(TcEngine *engine);
 
 /**
  * Continue a pending native token only before the host has started editing.

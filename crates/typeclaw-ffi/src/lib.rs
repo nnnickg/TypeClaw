@@ -4,14 +4,12 @@ mod transaction;
 pub use transaction::*;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use typeclaw_core::data::LanguageBundle;
 use typeclaw_core::edit::Snapshot;
@@ -27,17 +25,19 @@ use typeclaw_host_config::{
 
 #[unsafe(no_mangle)]
 pub extern "C" fn typeclaw_readback_timeout_ms() -> u32 {
-    typeclaw_core::edit::READBACK_TIMEOUT_MS
+    ffi_guard(0, || typeclaw_core::edit::READBACK_TIMEOUT_MS)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn typeclaw_correction_delay_ms(manual: u8, interval_us: u64) -> u32 {
-    typeclaw_core::edit::correction_delay_ms(manual != 0, interval_us)
+    ffi_guard(0, || {
+        typeclaw_core::edit::correction_delay_ms(manual != 0, interval_us)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn typeclaw_readback_delay_ms(attempt: u32) -> u32 {
-    typeclaw_core::edit::readback_delay_ms(attempt)
+    ffi_guard(0, || typeclaw_core::edit::readback_delay_ms(attempt))
 }
 
 pub const TC_EVENT_LETTER: u8 = 0;
@@ -156,9 +156,6 @@ thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-static LANGUAGE_BUNDLE_CACHE: OnceLock<Mutex<HashMap<String, Arc<LanguageBundle>>>> =
-    OnceLock::new();
-
 fn set_last_error(message: impl Into<String>) {
     let message = message.into().replace('\0', "\\0");
     let error = CString::new(message).ok().or_else(|| {
@@ -201,68 +198,20 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-fn language_bundle_cache() -> &'static Mutex<HashMap<String, Arc<LanguageBundle>>> {
-    LANGUAGE_BUNDLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cached_language_bundle(
-    key: String,
-    load: impl FnOnce() -> Result<LanguageBundle, String>,
-) -> Result<Arc<LanguageBundle>, String> {
-    if let Some(bundle) = language_bundle_cache()
-        .lock()
-        .map_err(|_| "language bundle cache lock poisoned".to_owned())?
-        .get(&key)
-        .cloned()
-    {
-        return Ok(bundle);
-    }
-
-    let loaded = Arc::new(load()?);
-    let mut cache = language_bundle_cache()
-        .lock()
-        .map_err(|_| "language bundle cache lock poisoned".to_owned())?;
-    let bundle = match cache.entry(key) {
-        Entry::Occupied(entry) => Arc::clone(entry.get()),
-        Entry::Vacant(entry) => Arc::clone(entry.insert(loaded)),
-    };
-    Ok(bundle)
-}
-
 fn embedded_bundle() -> Result<Arc<LanguageBundle>, String> {
     LanguageBundle::embedded_shared().map_err(|error| format!("load embedded data: {error}"))
 }
 
 fn data_dir_bundle(path: &Path) -> Result<Arc<LanguageBundle>, String> {
-    let key = format!("data:{}", path.display());
-    cached_language_bundle(key, || {
-        LanguageBundle::from_data_dir(path)
-            .map_err(|error| format!("load data directory {}: {error}", path.display()))
-    })
+    LanguageBundle::from_data_dir(path)
+        .map(Arc::new)
+        .map_err(|error| format!("load data directory {}: {error}", path.display()))
 }
 
 fn pack_dir_bundle(path: &Path) -> Result<Arc<LanguageBundle>, String> {
-    let key = format!("pack:{}", path.display());
-    cached_language_bundle(key, || {
-        LanguageBundle::from_secondary_pack_dir(path)
-            .map_err(|error| format!("load pack {}: {error}", path.display()))
-    })
-}
-
-fn host_config_bundle(config: &ResolvedHostConfig) -> Result<Arc<LanguageBundle>, String> {
-    if let Some(data_directory) = config.data_directory.as_deref() {
-        return data_dir_bundle(data_directory);
-    }
-    if config.secondary_language == "uk" {
-        return embedded_bundle();
-    }
-    let pack_path = config.selected_pack_path().ok_or_else(|| {
-        format!(
-            "no pack directory resolved for secondary language '{}'",
-            config.secondary_language
-        )
-    })?;
-    pack_dir_bundle(&pack_path)
+    LanguageBundle::from_secondary_pack_dir(path)
+        .map(Arc::new)
+        .map_err(|error| format!("load pack {}: {error}", path.display()))
 }
 
 #[unsafe(no_mangle)]
@@ -435,7 +384,9 @@ pub unsafe extern "C" fn typeclaw_engine_recover_prefix(
 /// The engine must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_engine_queued_automatic(engine: *const TcEngine) -> u8 {
-    u8::from(unsafe { engine.as_ref() }.is_some_and(|e| e.typing.queued_automatic()))
+    ffi_guard(0, || {
+        u8::from(unsafe { engine.as_ref() }.is_some_and(|e| e.typing.queued_automatic()))
+    })
 }
 
 /// # Safety
@@ -445,7 +396,9 @@ pub unsafe extern "C" fn typeclaw_engine_delay_ms(
     engine: *const TcEngine,
     interval_us: u64,
 ) -> u32 {
-    unsafe { engine.as_ref() }.map_or(0, |e| e.typing.delay_ms(interval_us))
+    ffi_guard(0, || {
+        unsafe { engine.as_ref() }.map_or(0, |e| e.typing.delay_ms(interval_us))
+    })
 }
 
 #[repr(C)]
@@ -477,7 +430,9 @@ impl TcEditCheck {
 /// The engine must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_engine_sample_radius(engine: *const TcEngine) -> usize {
-    unsafe { engine.as_ref() }.map_or(0, |e| e.typing.sample_radius(&e.engine))
+    ffi_guard(0, || {
+        unsafe { engine.as_ref() }.map_or(0, |e| e.typing.sample_radius(&e.engine))
+    })
 }
 
 /// Verify the bounded editor sample before taking a native replacement.
@@ -525,9 +480,11 @@ pub unsafe extern "C" fn typeclaw_engine_prepare_edit(
 /// The engine must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_engine_edit_destination(engine: *const TcEngine) -> u64 {
-    unsafe { engine.as_ref() }
-        .and_then(|e| e.typing.destination())
-        .unwrap_or(0)
+    ffi_guard(0, || {
+        unsafe { engine.as_ref() }
+            .and_then(|e| e.typing.destination())
+            .unwrap_or(0)
+    })
 }
 
 /// # Safety
@@ -550,6 +507,31 @@ pub unsafe extern "C" fn typeclaw_engine_check_source(
     })
 }
 
+/// Record a letter during OS confirmation. No text is dispatched.
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_defer_letter(
+    engine: *mut TcEngine,
+    physical: u8,
+    modifiers: u8,
+) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        if modifiers & !(TC_MOD_SHIFT | TC_MOD_CAPS) != 0 {
+            return 0;
+        }
+        let action = Action::from_position(
+            physical,
+            modifiers & TC_MOD_SHIFT != 0,
+            modifiers & TC_MOD_CAPS != 0,
+        );
+        u8::from(e.typing.defer_letter(&e.engine, action))
+    })
+}
+
 /// Discard an interrupted automatic submission. Only a longer word with
 /// the expected converted prefix can qualify for a new correction.
 ///
@@ -562,6 +544,20 @@ pub unsafe extern "C" fn typeclaw_engine_interrupt_automatic(engine: *mut TcEngi
             return 0;
         };
         u8::from(e.typing.interrupt_automatic(&mut e.engine))
+    })
+}
+
+/// Start a native manual gesture. Only the host can verify its release.
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_arm_manual(engine: *mut TcEngine) {
+    ffi_guard_void(|| {
+        if let Some(e) = unsafe { engine.as_mut() }
+            && e.native
+        {
+            e.typing.observe(&mut e.engine, Action::Arm);
+        }
     })
 }
 
@@ -610,7 +606,9 @@ pub unsafe extern "C" fn typeclaw_engine_convert_edited_char(
 /// The engine must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_engine_needs_word(engine: *const TcEngine) -> u8 {
-    u8::from(unsafe { engine.as_ref() }.is_some_and(|e| e.typing.needs_word()))
+    ffi_guard(0, || {
+        u8::from(unsafe { engine.as_ref() }.is_some_and(|e| e.typing.needs_word()))
+    })
 }
 
 /// Validate or reconstruct the pending manual replacement against a whole word.
@@ -657,9 +655,11 @@ pub unsafe extern "C" fn typeclaw_engine_confirm_source(engine: *mut TcEngine, s
 /// The engine must be live and exclusively borrowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_engine_forget_toggle(engine: *mut TcEngine) {
-    if let Some(e) = unsafe { engine.as_mut() } {
-        e.typing.forget_toggle();
-    }
+    ffi_guard_void(|| {
+        if let Some(e) = unsafe { engine.as_mut() } {
+            e.typing.forget_toggle();
+        }
+    })
 }
 
 impl TcEngine {
@@ -1025,7 +1025,7 @@ pub unsafe extern "C" fn typeclaw_engine_new_from_host_config(
             set_last_error("typeclaw_engine_new_from_host_config received a null config pointer");
             return std::ptr::null_mut();
         };
-        let bundle = match host_config_bundle(&config.config) {
+        let bundle = match config.config.load_language_bundle() {
             Ok(bundle) => bundle,
             Err(error) => {
                 set_last_error(format!(
@@ -2589,6 +2589,23 @@ disable_bundle_ids = [
             .map(|hex| usize::from_str_radix(hex, 16))
             .unwrap_or_else(|| value.parse())
             .unwrap_or_else(|error| panic!("invalid header define {name}={value}: {error}"))
+    }
+
+    #[test]
+    fn recreated_engine_reads_the_current_artifacts() {
+        let dir = temp_dir("fresh-artifacts");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../typeclaw-core/data");
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+            }
+        }
+        let first = super::data_dir_bundle(&dir).unwrap();
+        fs::write(dir.join("uk.ngrams.bin"), b"invalid").unwrap();
+        assert!(super::data_dir_bundle(&dir).is_err());
+        drop(first);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> PathBuf {

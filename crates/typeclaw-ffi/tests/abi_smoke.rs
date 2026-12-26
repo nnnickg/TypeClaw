@@ -246,3 +246,40 @@ fn public_abi_accepts_explicit_config() {
         typeclaw_engine_free(engine);
     }
 }
+
+mod common;
+
+#[test]
+fn native_flow_requires_a_fresh_snapshot_after_delayed_confirmation() {
+    use typeclaw_ffi::{
+        typeclaw_engine_check_source, typeclaw_engine_defer_letter, typeclaw_engine_prepare_edit,
+    };
+    let engine = typeclaw_engine_new_embedded();
+    assert!(!engine.is_null());
+    assert!(unsafe { common::bind_native(engine) });
+    for key in [6, 7, 18, 3] {
+        observe(engine, letter(key));
+    }
+    let sample = |s: &str| {
+        let units: Vec<_> = s.encode_utf16().collect();
+        unsafe {
+            typeclaw_engine_prepare_edit(engine, units.as_ptr(), units.len(), units.len(), 0).ready
+        }
+    };
+    assert_eq!(sample("ghsd"), 1);
+    assert_eq!(
+        take_pending_replacement_text(engine).as_deref(),
+        Some("прив")
+    );
+    unsafe {
+        assert_eq!(typeclaw_engine_check_source(engine, 1, 1).retry_ms, 2);
+        assert_eq!(typeclaw_engine_defer_letter(engine, 1, 0), 1);
+        assert_eq!(typeclaw_engine_check_source(engine, 2, 4).ready, 1);
+    }
+    assert_eq!(sample("привb"), 1);
+    assert_eq!(
+        take_pending_replacement_text(engine).as_deref(),
+        Some("приві")
+    );
+    unsafe { typeclaw_engine_free(engine) };
+}

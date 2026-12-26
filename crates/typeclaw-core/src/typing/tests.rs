@@ -1634,6 +1634,77 @@ fn boundaries_cannot_replay_an_interrupted_prefix() {
     }
 }
 
+#[test]
+fn input_before_source_acknowledgement_needs_the_same_field_and_a_fresh_word() {
+    use PhysicalKey::*;
+    for mode in [
+        "mixed",
+        "both old",
+        "already correct",
+        "other field",
+        "third source",
+        "expired",
+        "late target",
+        "secure",
+    ] {
+        let (mut engine, pair) = fixture().unwrap();
+        let mut typing = Typing::default();
+        typing.bind(&mut engine, 7, Some(pair.clone()));
+        press(&mut typing, &mut engine, &[G, H, S, D]);
+        typing.submit().unwrap();
+        assert_eq!(typing.check_source(&mut engine, 1, 3), Err(Check::Wait(2)));
+        assert!(typing.defer_letter(&engine, letter(B)));
+        assert!(typing.defer_letter(&engine, letter(N)));
+        assert!(typing.pending().is_none());
+        if mode == "other field" {
+            typing.bind(&mut engine, 8, Some(pair));
+        }
+        if mode == "secure" {
+            engine.set_host_context(crate::HostContext {
+                secure_input: true,
+                ..Default::default()
+            });
+        }
+        let target = match mode {
+            "third source" => 37,
+            "expired" => 1,
+            _ => 2,
+        };
+        let result = typing.check_source(
+            &mut engine,
+            target,
+            if matches!(mode, "expired" | "late target") {
+                250
+            } else {
+                8
+            },
+        );
+        if matches!(
+            mode,
+            "other field" | "third source" | "expired" | "late target" | "secure"
+        ) {
+            assert_eq!(result, Err(Check::Reject));
+            assert!(typing.pending().is_none());
+            continue;
+        }
+        assert_eq!(result, Ok(()));
+        let text = match mode {
+            "mixed" => "привbт",
+            "both old" => "привbn",
+            _ => "привіт",
+        };
+        let sample = Snapshot::new(text.into(), "");
+        assert_eq!(
+            typing.prepare(&engine, &sample, false).is_ok(),
+            mode != "already correct"
+        );
+        if mode != "already correct" {
+            assert_eq!(typing.destination(), Some(2));
+            assert_eq!(typing.submit().unwrap().text, "привіт");
+        }
+    }
+}
+
 fn crossed_switch() -> (Engine, Typing) {
     use PhysicalKey::*;
     let (mut engine, pair) = fixture().unwrap();

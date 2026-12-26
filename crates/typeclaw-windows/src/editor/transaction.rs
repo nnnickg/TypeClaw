@@ -184,7 +184,8 @@ impl Edit<'_> {
                 window.replace(
                     word.text,
                     &plan.text,
-                    || {
+                    flow,
+                    |flow| {
                         self.current()?;
                         confirm_selection(self.field, selection, word.text)?;
                         self.request.current()?;

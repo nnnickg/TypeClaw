@@ -1,3 +1,4 @@
+use super::{ffi_guard, ffi_guard_void};
 use std::ffi::c_char;
 use typeclaw_core::transaction::{Observation, Operation, Transaction, classify};
 
@@ -19,16 +20,20 @@ pub const TC_READ_CONFIRMED: u8 = 2;
 /// One owned flow per selection-based edit. Release with typeclaw_edit_free.
 #[unsafe(no_mangle)]
 pub extern "C" fn typeclaw_edit_begin() -> *mut TcEditFlow {
-    Box::into_raw(Box::new(TcEditFlow(Transaction::new(true))))
+    ffi_guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(TcEditFlow(Transaction::new(true))))
+    })
 }
 
 /// # Safety
 /// Pass null or one owned, not previously freed flow with no active calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_edit_free(flow: *mut TcEditFlow) {
-    if !flow.is_null() {
-        drop(unsafe { Box::from_raw(flow) });
-    }
+    ffi_guard_void(|| {
+        if !flow.is_null() {
+            drop(unsafe { Box::from_raw(flow) });
+        }
+    })
 }
 
 /// Consume each setter exactly once. A failed setter must terminate the flow.
@@ -36,25 +41,27 @@ pub unsafe extern "C" fn typeclaw_edit_free(flow: *mut TcEditFlow) {
 /// The flow must be live and exclusively borrowed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_edit_take(flow: *mut TcEditFlow) -> u8 {
-    let Some(TcEditFlow(tx)) = (unsafe { flow.as_mut() }) else {
-        return TC_EDIT_STOP;
-    };
-    let op = tx.operation();
-    if op == Operation::Verified {
-        return TC_EDIT_VERIFIED;
-    }
-    if !tx.active() {
-        return TC_EDIT_STOP;
-    }
-    match op {
-        Operation::Select if tx.dispatch(op) => TC_EDIT_SELECT,
-        Operation::Write if tx.dispatch(op) => TC_EDIT_WRITE,
-        Operation::Restore if tx.dispatch(op) => TC_EDIT_RESTORE,
-        Operation::CheckSelection => TC_EDIT_CHECK_SELECTION,
-        Operation::CheckWrite => TC_EDIT_CHECK_WRITE,
-        Operation::CheckRestore => TC_EDIT_CHECK_RESTORE,
-        _ => TC_EDIT_STOP,
-    }
+    ffi_guard(TC_EDIT_STOP, || {
+        let Some(TcEditFlow(tx)) = (unsafe { flow.as_mut() }) else {
+            return TC_EDIT_STOP;
+        };
+        let op = tx.operation();
+        if op == Operation::Verified {
+            return TC_EDIT_VERIFIED;
+        }
+        if !tx.active() {
+            return TC_EDIT_STOP;
+        }
+        match op {
+            Operation::Select if tx.dispatch(op) => TC_EDIT_SELECT,
+            Operation::Write if tx.dispatch(op) => TC_EDIT_WRITE,
+            Operation::Restore if tx.dispatch(op) => TC_EDIT_RESTORE,
+            Operation::CheckSelection => TC_EDIT_CHECK_SELECTION,
+            Operation::CheckWrite => TC_EDIT_CHECK_WRITE,
+            Operation::CheckRestore => TC_EDIT_CHECK_RESTORE,
+            _ => TC_EDIT_STOP,
+        }
+    })
 }
 
 /// Returns a delay for another read, or -1 to take the next operation.
@@ -67,26 +74,30 @@ pub unsafe extern "C" fn typeclaw_edit_observe(
     restore: u8,
     read_ms: u32,
 ) -> i32 {
-    let Some(TcEditFlow(tx)) = (unsafe { flow.as_mut() }) else {
-        return -1;
-    };
-    let state = match state {
-        TC_READ_PENDING => Observation::Pending,
-        TC_READ_CONFIRMED => Observation::Confirmed,
-        _ => Observation::Invalid,
-    };
-    tx.observe(state, restore != 0, read_ms)
-        .map_or(-1, |d| d as i32)
+    ffi_guard(-1, || {
+        let Some(TcEditFlow(tx)) = (unsafe { flow.as_mut() }) else {
+            return -1;
+        };
+        let state = match state {
+            TC_READ_PENDING => Observation::Pending,
+            TC_READ_CONFIRMED => Observation::Confirmed,
+            _ => Observation::Invalid,
+        };
+        tx.observe(state, restore != 0, read_ms)
+            .map_or(-1, |d| d as i32)
+    })
 }
 
 /// # Safety
 /// The flow must be live. The returned static code is never freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn typeclaw_edit_status(flow: *const TcEditFlow) -> *const c_char {
-    unsafe { flow.as_ref() }
-        .map_or(Operation::Invalid, |t| t.0.operation())
-        .code()
-        .as_ptr()
+    ffi_guard(Operation::Invalid.code().as_ptr(), || {
+        unsafe { flow.as_ref() }
+            .map_or(Operation::Invalid, |t| t.0.operation())
+            .code()
+            .as_ptr()
+    })
 }
 
 /// Verify a newly selected suffix only after a same-length edit at field end.
@@ -102,37 +113,39 @@ pub unsafe extern "C" fn typeclaw_edit_confirms_completion(
     observed_len: usize,
     selected_units: usize,
 ) -> u8 {
-    let limit = typeclaw_core::MAX_CONFIG_TOKEN_LEN;
-    if before.is_null()
-        || replacement.is_null()
-        || observed.is_null()
-        || before_len > limit + 1
-        || replacement_len > limit
-        || observed_len > 2 * limit + 1
-    {
-        return 0;
-    }
-    let (before, replacement, observed) = unsafe {
-        (
-            std::slice::from_raw_parts(before, before_len),
-            std::slice::from_raw_parts(replacement, replacement_len),
-            std::slice::from_raw_parts(observed, observed_len),
+    ffi_guard(0, || {
+        let limit = typeclaw_core::MAX_CONFIG_TOKEN_LEN;
+        if before.is_null()
+            || replacement.is_null()
+            || observed.is_null()
+            || before_len > limit + 1
+            || replacement_len > limit
+            || observed_len > 2 * limit + 1
+        {
+            return 0;
+        }
+        let (before, replacement, observed) = unsafe {
+            (
+                std::slice::from_raw_parts(before, before_len),
+                std::slice::from_raw_parts(replacement, replacement_len),
+                std::slice::from_raw_parts(observed, observed_len),
+            )
+        };
+        let (Ok(before), Ok(replacement), Ok(observed)) = (
+            String::from_utf16(before),
+            String::from_utf16(replacement),
+            String::from_utf16(observed),
+        ) else {
+            return 0;
+        };
+        u8::from(
+            typeclaw_core::edit::Snapshot::new(before, "").confirms_completion(
+                &replacement,
+                &observed,
+                selected_units,
+            ),
         )
-    };
-    let (Ok(before), Ok(replacement), Ok(observed)) = (
-        String::from_utf16(before),
-        String::from_utf16(replacement),
-        String::from_utf16(observed),
-    ) else {
-        return 0;
-    };
-    u8::from(
-        typeclaw_core::edit::Snapshot::new(before, "").confirms_completion(
-            &replacement,
-            &observed,
-            selected_units,
-        ),
-    )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -143,13 +156,15 @@ pub extern "C" fn typeclaw_edit_classify(
     new: u8,
     rechecked: u8,
 ) -> u8 {
-    match classify(prior != 0, expected != 0, old != 0, new != 0, || {
-        rechecked != 0
-    }) {
-        Observation::Confirmed => TC_READ_CONFIRMED,
-        Observation::Pending => TC_READ_PENDING,
-        Observation::Invalid => TC_READ_INVALID,
-    }
+    ffi_guard(TC_READ_INVALID, || {
+        match classify(prior != 0, expected != 0, old != 0, new != 0, || {
+            rechecked != 0
+        }) {
+            Observation::Confirmed => TC_READ_CONFIRMED,
+            Observation::Pending => TC_READ_PENDING,
+            Observation::Invalid => TC_READ_INVALID,
+        }
+    })
 }
 
 #[test]

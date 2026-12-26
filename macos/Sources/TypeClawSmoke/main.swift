@@ -309,11 +309,29 @@ func verifyManualSwitchChangesFutureLayoutOnly() throws {
     }
 }
 
+func verifyNativeTyping() throws {
+    let engine = try TypeClawEngine()
+    let sources = KeyboardSource.available(includeDisabled: true)
+    engine.clearSources()
+    for (id, suffix) in [(1, "ABC"), (2, "Ukrainian")] {
+        guard let source = sources.first(where: { KeyboardSource.id($0) == "com.apple.keylayout." + suffix }),
+              let map = KeyboardSource.map(source) else { throw SmokeError.wrongOutput("missing native map") }
+        engine.addSource(id: UInt64(id), map: map)
+    }
+    guard engine.bindSource(context: 1, active: 1) == 2 else { throw SmokeError.wrongOutput("source binding") }
+    for key: UInt8 in [6, 7, 18, 3] { _ = try engine.observe(physicalKey: key) }
+    guard engine.prepareEdit(Array("ghsd".utf16), caret: 4).ready == 1,
+          engine.submitPendingReplacement(), engine.confirmSource(2) else {
+        throw SmokeError.wrongOutput("native transaction")
+    }
+}
+
 do {
     let config = TypeClawEngine.defaultConfig()
     guard config.max_token_len == 128 else {
         throw SmokeError.wrongDefaultMaxTokenLen(config.max_token_len)
     }
+    try verifyNativeTyping()
     try verifyHostConfigPrecedence()
     try verifyDataDirectoryPrecedenceForEmbeddedUkrainian()
     try verifyMissingDefaultHostConfigUsesDefaults()

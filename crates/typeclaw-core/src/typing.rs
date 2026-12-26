@@ -155,6 +155,7 @@ pub struct Typing {
     disallow_empty: bool,
     continuation: Continuation,
     automatic_delay: Option<u32>,
+    crossing: Vec<Stroke>,
 }
 
 impl Typing {
@@ -177,6 +178,7 @@ impl Typing {
         } else {
             engine.reset_token();
         }
+        self.crossing.clear();
         self.continuation = Continuation::None;
         self.edited = false;
         self.disallow_empty = false;
@@ -309,6 +311,9 @@ impl Typing {
         if engine.host_context().automatic_switching_disabled
             || engine.host_context().bypasses_engine()
         {
+            return false;
+        }
+        if !self.crossing.is_empty() {
             return false;
         }
         // Before dispatch the original token is still pending. The next
@@ -803,6 +808,29 @@ impl Typing {
         }
     }
 
+    /// The write is verified and the OS request is in flight. Keep only
+    /// mapped letters, never a second write permit or a synthetic event.
+    pub fn defer_letter(&mut self, engine: &Engine, action: Action) -> bool {
+        let (Plan::Submitted(plan), Action::Letter(stroke), Some(pair)) =
+            (&self.plan, action, self.pair())
+        else {
+            return false;
+        };
+        if engine.host_context().bypasses_engine()
+            || engine.host_context().automatic_switching_disabled
+            || self.trigger.manual()
+            || plan.target == pair.active.layout
+            || (self.trigger == Trigger::Automatic && !plan.can_continue())
+            || self.crossing.len() + plan.delete >= engine.config().max_token_len
+            || !pair.active.output(stroke).is_some_and(char::is_alphabetic)
+            || !pair.target.output(stroke).is_some_and(char::is_alphabetic)
+        {
+            return false;
+        }
+        self.crossing.push(stroke);
+        true
+    }
+
     /// The OS may acknowledge a switch before publishing the new source.
     /// Poll only the unchanged original source. A third source wins immediately.
     pub fn check_source(
@@ -811,6 +839,14 @@ impl Typing {
         active: u64,
         elapsed_ms: u64,
     ) -> Result<(), Check> {
+        if !self.crossing.is_empty()
+            && (elapsed_ms >= 250
+                || engine.host_context().bypasses_engine()
+                || engine.host_context().automatic_switching_disabled)
+        {
+            self.reset(engine);
+            return Err(Check::Reject);
+        }
         if matches!(self.plan, Plan::Submitted(_))
             && self.destination() != Some(active)
             && self.pair().is_some_and(|p| p.active.id == active)
@@ -828,7 +864,7 @@ impl Typing {
         if !matches!(self.plan, Plan::Submitted(_)) {
             return false;
         }
-        if self.destination() != Some(active) {
+        if self.destination() != Some(active) || engine.host_context().bypasses_engine() {
             self.reset(engine);
             return false;
         }
@@ -857,6 +893,22 @@ impl Typing {
             self.trailing = 0;
         } else if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
             self.plan = Plan::Confirmed(plan);
+        }
+        if !self.crossing.is_empty() {
+            let letters = std::mem::take(&mut self.crossing);
+            if !self.interrupt_automatic(engine) {
+                self.reset(engine);
+                return false;
+            }
+            for stroke in letters {
+                if self
+                    .extend_switched(stroke, engine.config().max_token_len)
+                    .is_none()
+                {
+                    self.reset(engine);
+                    return false;
+                }
+            }
         }
         true
     }

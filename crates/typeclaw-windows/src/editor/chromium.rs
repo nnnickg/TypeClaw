@@ -338,9 +338,7 @@ fn layout_case(ui: &IUIAutomation, hwnd: HWND, label: &str) -> Result<(), String
     env.home = env::var_os("USERPROFILE").map(Into::into).or(env.home);
     let config =
         ResolvedHostConfig::load_with_environment(None, &env).map_err(|e| e.to_string())?;
-    let bundle = std::sync::Arc::try_unwrap(config.load_language_bundle()?)
-        .map_err(|_| "shared fixture pack")?;
-    let mut engine = Engine::new(config.engine, bundle).map_err(|e| e.to_string())?;
+    let mut engine = config.build_engine()?;
     let mut layouts = Layouts::default();
     layouts.refresh(engine.bundle());
     let mut session = Session::default();

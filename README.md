@@ -112,7 +112,7 @@ the secondary language, put the unpacked [language pack](docs/pack-spec.md) in
 enable the matching keyboard in your OS and restart TypeClaw.
 
 Both apps use the same TOML file. Create it if needed. For exclusions,
-use bundle IDs on macOS and lowercase executable names on Windows.
+use bundle IDs on macOS and executable names (case-insensitive) on Windows.
 
 ```toml
 [language]

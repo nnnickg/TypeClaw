@@ -122,6 +122,10 @@ public final class TypeClawEngine {
         typeclaw_engine_prepare_edit(raw, sample, sample.count, caret, retry ? 1 : 0)
     }
 
+    public func deferLetter(_ physical: UInt8, modifiers: UInt8) -> Bool {
+        typeclaw_engine_defer_letter(raw, physical, modifiers) != 0
+    }
+
     public func checkSource(_ source: UInt64, elapsedMs: UInt64) -> TcEditCheck {
         typeclaw_engine_check_source(raw, source, elapsedMs)
     }
@@ -203,6 +207,10 @@ public final class TypeClawEngine {
 
     public func interruptAutomatic() -> Bool {
         typeclaw_engine_interrupt_automatic(raw) != 0
+    }
+
+    public func armManual() {
+        typeclaw_engine_arm_manual(raw)
     }
 
     public func resumeUncommittedToken() -> Bool {

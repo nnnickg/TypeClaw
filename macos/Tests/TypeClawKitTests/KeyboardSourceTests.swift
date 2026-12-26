@@ -52,6 +52,31 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(engine.checkSource(2, elapsedMs: 0).ready, 1)
     }
 
+    func testManualArmDoesNotDispatchOrForgetTheWord() throws {
+        let engine = try preparedAutomaticEdit()
+        engine.armManual()
+        XCTAssertNil(engine.pendingReplacement())
+        XCTAssertEqual(try engine.forceSwitchLayout(), .switchFutureLayout(.secondary))
+        XCTAssertEqual(engine.prepareEdit(Array("ghsd".utf16), caret: 4).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "прив")
+    }
+
+    func testInputBeforeConfirmationKeepsTheSubmittedEditUntilTheExactSourceArrives() throws {
+        let engine = try preparedAutomaticEdit()
+        XCTAssertTrue(engine.submitPendingReplacement())
+        XCTAssertEqual(engine.checkSource(1, elapsedMs: 1).retry_ms, 2)
+        XCTAssertTrue(engine.deferLetter(1, modifiers: 0))
+        XCTAssertFalse(engine.interruptAutomatic())
+        XCTAssertNil(engine.pendingReplacement())
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 6).ready, 1)
+        XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
+        XCTAssertTrue(engine.queuedAutomatic)
+        _ = try engine.observe(physicalKey: 13)
+        XCTAssertEqual(engine.prepareEdit(Array("привbт".utf16), caret: 6).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "привіт")
+        XCTAssertEqual(engine.editDestination, 2)
+    }
+
     func testInputDuringSourceSelectionUsesTheConfirmedNativeMaps() throws {
         let engine = try TypeClawEngine()
         engine.clearSources()
@@ -354,6 +379,10 @@ final class KeyboardSourceTests: XCTestCase {
                                 count: units.count, radius: 64)
         }
         let prior = sample("before g", " after")
+        XCTAssertTrue(prior.matches(sample("before g", " after")))
+        XCTAssertFalse(prior.matches(sample("before ", "g after")))
+        XCTAssertFalse(prior.matches(sample("before h", " after")))
+        XCTAssertFalse(prior.matches(sample("before g", " after", other: true)))
         XCTAssertTrue(sample("before gh", " after").addsOneUnit(to: prior))
         for stale in [prior, sample("before g ", "after"), sample("before ghs", " after"),
                       sample("before gh", " other"), sample("before xh", " after"),

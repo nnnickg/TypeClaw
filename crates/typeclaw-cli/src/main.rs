@@ -1,4 +1,4 @@
-mod atomic;
+use typeclaw_core::atomic;
 mod config;
 
 use std::collections::BTreeMap;
@@ -30,24 +30,9 @@ use typeclaw_host_config::{self as host_config, HostEnvironment, ResolvedHostCon
 
 use config::{Config, ConfigSource};
 
-struct CliArgs {
-    subcommand: Option<String>,
-    rest: Vec<String>,
-    config_path: Option<PathBuf>,
-}
-
 fn main() -> ExitCode {
-    let parsed = match parse_args() {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => {
-            let mut command = cli();
-            if let Err(error) = command.print_help() {
-                eprintln!("error: print help: {error}");
-                return ExitCode::from(1);
-            }
-            println!();
-            return ExitCode::from(0);
-        }
+    let matches = match cli().try_get_matches() {
+        Ok(matches) => matches,
         Err(error) => {
             let code = error.exit_code();
             if let Err(print_error) = error.print() {
@@ -56,19 +41,27 @@ fn main() -> ExitCode {
             return ExitCode::from(code as u8);
         }
     };
-
-    let result = match parsed.subcommand.as_deref() {
-        Some("type") => cmd_type(&parsed.rest, parsed.config_path.as_deref()),
-        Some("stream") => cmd_stream(&parsed.rest, parsed.config_path.as_deref()),
-        Some("repl") => cmd_repl(parsed.config_path.as_deref()),
-        Some("predict") => cmd_predict(&parsed.rest, parsed.config_path.as_deref()),
-        Some("eval") => cmd_eval(&parsed.rest, parsed.config_path.as_deref()),
-        Some("model") => cmd_model(&parsed.rest, parsed.config_path.as_deref()),
-        Some("pack") => cmd_pack(&parsed.rest, parsed.config_path.as_deref()),
-        Some("config") => cmd_config(&parsed.rest, parsed.config_path.as_deref()),
-        Some("completions") => cmd_completions(&parsed.rest),
-        Some(other) => Err(format!("unknown subcommand after clap parse: {other}")),
-        None => Ok(()),
+    let Some((command, args)) = matches.subcommand() else {
+        let mut command = cli();
+        if let Err(error) = command.print_help() {
+            eprintln!("error: print help: {error}");
+            return ExitCode::from(1);
+        }
+        println!();
+        return ExitCode::from(0);
+    };
+    let config_path = matches.get_one::<String>("config").map(Path::new);
+    let result = match command {
+        "type" => cmd_type(&string_values(args, "keys"), config_path),
+        "stream" => cmd_stream(&[], config_path),
+        "repl" => cmd_repl(config_path),
+        "predict" => cmd_predict(args, config_path),
+        "eval" => cmd_eval(args, config_path),
+        "model" => cmd_model(&[], config_path),
+        "pack" => cmd_pack(&pack_args_from_matches(args), config_path),
+        "config" => cmd_config(&config_args_from_matches(args), config_path),
+        "completions" => cmd_completions(&string_values(args, "shell")),
+        other => Err(format!("unknown subcommand after clap parse: {other}")),
     };
 
     match result {
@@ -78,11 +71,6 @@ fn main() -> ExitCode {
             ExitCode::from(exit_code_for_error(&error))
         }
     }
-}
-
-fn parse_args() -> Result<Option<CliArgs>, clap::Error> {
-    let matches = cli().try_get_matches()?;
-    Ok(cli_args_from_matches(&matches))
 }
 
 fn exit_code_for_error(error: &str) -> u8 {
@@ -100,9 +88,19 @@ fn exit_code_for_error(error: &str) -> u8 {
     {
         return EX_USAGE;
     }
-    if error.contains("config")
-        || error.contains("pack directory")
-        || error.contains("language.secondary")
+    if [
+        "read config ",
+        "parse config ",
+        "invalid engine config",
+        "invalid language.secondary",
+        "no pack directory",
+        "data.directory/",
+        "config ",
+        "cannot resolve config",
+        "write config ",
+    ]
+    .iter()
+    .any(|prefix| error.starts_with(prefix))
     {
         return EX_CONFIG;
     }
@@ -222,47 +220,6 @@ fn cli() -> Command {
         )
 }
 
-fn cli_args_from_matches(matches: &ArgMatches) -> Option<CliArgs> {
-    let config_path = matches.get_one::<String>("config").map(PathBuf::from);
-    let (subcommand, sub_matches) = matches.subcommand()?;
-
-    let rest = match subcommand {
-        "type" => string_values(sub_matches, "keys"),
-        "stream" | "repl" | "model" => Vec::new(),
-        "predict" => {
-            let mut rest = Vec::new();
-            if sub_matches.get_flag("json") {
-                rest.push("--json".to_owned());
-            }
-            rest.extend(string_values(sub_matches, "keys"));
-            rest
-        }
-        "eval" => eval_args_from_matches(sub_matches),
-        "pack" => pack_args_from_matches(sub_matches),
-        "config" => config_args_from_matches(sub_matches),
-        "completions" => required_string(sub_matches, "shell").into_iter().collect(),
-        _ => Vec::new(),
-    };
-
-    Some(CliArgs {
-        subcommand: Some(subcommand.to_owned()),
-        rest,
-        config_path,
-    })
-}
-
-fn eval_args_from_matches(matches: &ArgMatches) -> Vec<String> {
-    if matches.contains_id("generated") {
-        let mut args = vec!["--generated".to_owned()];
-        if let Some(limit) = matches.get_one::<String>("generated") {
-            args.push(limit.to_owned());
-        }
-        return args;
-    }
-
-    required_string(matches, "tsv").into_iter().collect()
-}
-
 fn pack_args_from_matches(matches: &ArgMatches) -> Vec<String> {
     let Some((subcommand, sub_matches)) = matches.subcommand() else {
         return Vec::new();
@@ -324,10 +281,7 @@ fn configured_pack_dir(config: &Config) -> Option<PathBuf> {
 }
 
 fn build_engine(config: &Config) -> Result<Engine, String> {
-    let resolved = resolve_runtime_config(config)?;
-    let bundle = resolved.load_language_bundle()?;
-    Engine::with_shared_bundle(resolved.engine, bundle)
-        .map_err(|error| format!("invalid engine config: {error}"))
+    resolve_runtime_config(config)?.build_engine()
 }
 
 fn resolve_runtime_config(config: &Config) -> Result<ResolvedHostConfig, String> {
@@ -474,22 +428,9 @@ fn input_event_for_char(engine: &Engine, character: char) -> InputEvent {
     engine.input_event_from_char(character)
 }
 
-fn cmd_predict(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
-    let mut json = false;
-    let mut tokens: Vec<&String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            other if other.starts_with("--") => {
-                return Err(format!("unknown flag for predict: {other}"));
-            }
-            _ => tokens.push(arg),
-        }
-    }
-    if tokens.is_empty() {
-        return Err("usage: typeclaw predict [--json] <KEYS>".into());
-    }
-
+fn cmd_predict(args: &ArgMatches, explicit_config: Option<&Path>) -> Result<(), String> {
+    let json = args.get_flag("json");
+    let tokens = string_values(args, "keys");
     let source = load_config(explicit_config)?;
     let mut engine = build_engine(&source.config)?;
 
@@ -549,7 +490,7 @@ struct EvalLengthStats {
     failed: usize,
 }
 
-fn cmd_eval(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
+fn cmd_eval(args: &ArgMatches, explicit_config: Option<&Path>) -> Result<(), String> {
     let source = load_config(explicit_config)?;
     let mut engine = build_engine(&source.config)?;
     let cases = eval_cases(args, &engine)?;
@@ -698,25 +639,24 @@ fn percentage(count: usize, total: usize) -> f64 {
     }
 }
 
-fn eval_cases(args: &[String], engine: &Engine) -> Result<Vec<EvalCase>, String> {
-    match args {
-        [] => Ok(builtin_eval_cases()),
-        [flag] if flag == "--generated" => generated_eval_cases(engine, 5_000),
-        [flag, limit] if flag == "--generated" => {
-            let limit = limit
-                .parse::<usize>()
-                .map_err(|e| format!("parse generated eval limit: {e}"))?;
-            if limit == 0 {
-                return Err("generated eval limit must be > 0".into());
-            }
-            generated_eval_cases(engine, limit)
+fn eval_cases(args: &ArgMatches, engine: &Engine) -> Result<Vec<EvalCase>, String> {
+    if args.contains_id("generated") {
+        let limit = args
+            .get_one::<String>("generated")
+            .map_or(Ok(5_000), |s| s.parse::<usize>())
+            .map_err(|e| format!("parse generated eval limit: {e}"))?;
+        if limit == 0 {
+            return Err("generated eval limit must be > 0".into());
         }
-        [path] if !path.starts_with("--") => read_eval_cases(Path::new(path)),
-        _ => Err("usage: typeclaw eval [--generated [limit-per-layout] | <tsv>]".into()),
+        return generated_eval_cases(engine, limit);
     }
+    if let Some(path) = args.get_one::<String>("tsv") {
+        return read_eval_cases(Path::new(path), token_label(engine, Layout::Secondary));
+    }
+    Ok(builtin_eval_cases())
 }
 
-fn read_eval_cases(path: &Path) -> Result<Vec<EvalCase>, String> {
+fn read_eval_cases(path: &Path, secondary: &str) -> Result<Vec<EvalCase>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let reader = io::BufReader::new(file);
     let mut cases = Vec::new();
@@ -739,7 +679,7 @@ fn read_eval_cases(path: &Path) -> Result<Vec<EvalCase>, String> {
         cases.push(EvalCase {
             name: format!("{}:{}", path.display(), idx + 1),
             keys: keys.to_owned(),
-            expected: parse_layout(expected)?,
+            expected: parse_layout(expected, secondary)?,
         });
     }
 
@@ -912,10 +852,12 @@ fn physical_keys_for_word(engine: &Engine, word: &str) -> Option<String> {
     Some(keys)
 }
 
-fn parse_layout(value: &str) -> Result<Layout, String> {
+fn parse_layout(value: &str, secondary: &str) -> Result<Layout, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "en" | "eng" | "english" => Ok(Layout::English),
-        "uk" | "ukr" | "ukrainian" | "secondary" => Ok(Layout::Secondary),
+        "secondary" => Ok(Layout::Secondary),
+        label if label.eq_ignore_ascii_case(secondary) => Ok(Layout::Secondary),
+        "ukr" | "ukrainian" if secondary == "uk" => Ok(Layout::Secondary),
         other => Err(format!("unknown expected layout: {other}")),
     }
 }
@@ -1006,7 +948,9 @@ fn install_pack(source_dir: &Path, explicit_config: Option<&Path>) -> Result<(),
         if installed_manifest.punctuation_letter_keys.is_empty() {
             installed_manifest.punctuation_letter_keys = pack.punctuation_letter_keys.clone();
         }
-        write_pack_manifest(&installed_manifest, &temp_dir)?;
+        installed_manifest
+            .write_to_dir(&temp_dir)
+            .map_err(|e| e.to_string())?;
 
         LanguagePack::from_pack_dir(&temp_dir)
             .map_err(|e| format!("validate staged pack {}: {e}", temp_dir.display()))?;
@@ -1082,7 +1026,7 @@ fn list_packs(explicit_config: Option<&Path>) -> Result<(), String> {
 }
 
 fn use_pack(id: &str, explicit_config: Option<&Path>) -> Result<(), String> {
-    validate_cli_pack_id(id)?;
+    typeclaw_core::data::validate_secondary_id(id).map_err(|e| e.to_string())?;
     let config_path = writable_config_path(explicit_config)?;
     let mut config = if config_path.is_file() {
         load_config(Some(&config_path))?.config
@@ -1264,21 +1208,6 @@ fn resolve_pack_reference(value: &str, install_root: &Path) -> Result<PathBuf, S
     }
 }
 
-fn validate_cli_pack_id(id: &str) -> Result<(), String> {
-    if id.trim().is_empty() {
-        return Err("pack id must not be empty".into());
-    }
-    if !id
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        return Err(format!(
-            "pack id '{id}' contains unsupported characters; use ASCII letters, digits, '-' or '_'"
-        ));
-    }
-    Ok(())
-}
-
 fn copy_pack_file(source: &Path, dest: &Path) -> Result<(), String> {
     reject_symlink(source, "pack artifact")?;
     if paths_same(source, dest) {
@@ -1288,12 +1217,7 @@ fn copy_pack_file(source: &Path, dest: &Path) -> Result<(), String> {
 }
 
 fn reject_symlink(path: &Path, label: &str) -> Result<(), String> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(|e| format!("stat {label} {}: {e}", path.display()))?;
-    if metadata.file_type().is_symlink() {
-        return Err(format!("{label} must not be a symlink: {}", path.display()));
-    }
-    Ok(())
+    typeclaw_core::data::reject_symlink(path, label).map_err(|error| error.to_string())
 }
 
 fn reject_existing_symlink(path: &Path, label: &str) -> Result<(), String> {
@@ -1305,12 +1229,6 @@ fn reject_existing_symlink(path: &Path, label: &str) -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("stat {label} {}: {error}", path.display())),
     }
-}
-
-fn write_pack_manifest(manifest: &LanguagePackManifest, target_dir: &Path) -> Result<(), String> {
-    let serialized = toml::to_string_pretty(manifest)
-        .map_err(|e| format!("serialize installed manifest: {e}"))?;
-    atomic::write(&target_dir.join(PACK_MANIFEST_FILE), serialized.as_bytes())
 }
 
 fn paths_same(left: &Path, right: &Path) -> bool {
@@ -1695,4 +1613,23 @@ fn margin_threshold(score: LayoutScore, config: &EngineConfig) -> (f32, &'static
 
 fn io_str(error: io::Error) -> String {
     format!("{error}")
+}
+
+#[test]
+fn cli_respects_literal_arguments_and_active_layout() -> Result<(), Box<dyn std::error::Error>> {
+    let matches = cli().try_get_matches_from(["typeclaw", "predict", "--", "--json", "--foo"])?;
+    let args = matches
+        .subcommand_matches("predict")
+        .ok_or("missing predict")?;
+    assert!(!args.get_flag("json"));
+    assert_eq!(string_values(args, "keys"), ["--json", "--foo"]);
+    assert_eq!(parse_layout("PL", "pl")?, Layout::Secondary);
+    assert_eq!(parse_layout("secondary", "pl")?, Layout::Secondary);
+    assert!(parse_layout("uk", "pl").is_err());
+    assert_eq!(
+        exit_code_for_error("read /home/me/.config/pack/file: missing"),
+        66
+    );
+    assert_eq!(exit_code_for_error("read config /tmp/test: missing"), 78);
+    Ok(())
 }

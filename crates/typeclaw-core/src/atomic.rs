@@ -15,11 +15,14 @@ pub fn copy(source: &Path, dest: &Path) -> Result<(), String> {
     .map_err(|e| format!("copy {} -> {}: {e}", source.display(), dest.display()))
 }
 
-fn write_temp_then_rename<F>(dest: &Path, write_temp: F) -> Result<(), String>
+pub fn write_temp_then_rename<F>(dest: &Path, write_temp: F) -> Result<(), String>
 where
     F: FnOnce(&mut File) -> io::Result<()>,
 {
     let parent = parent_dir(dest)?;
+    if dest.is_symlink() {
+        return Err(format!("refusing to replace symlink: {}", dest.display()));
+    }
     fs::create_dir_all(&parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
 
     let (temp_path, mut temp_file) = create_temp_file(dest, &parent)?;
@@ -104,4 +107,17 @@ fn sync_parent_best_effort(parent: &Path) {
             );
         }
     }
+}
+
+#[test]
+fn failed_stream_keeps_the_previous_artifact() -> Result<(), String> {
+    let path = std::env::temp_dir().join(format!("typeclaw-atomic-{}", std::process::id()));
+    write(&path, b"original")?;
+    let result = write_temp_then_rename(&path, |file| {
+        file.write_all(b"partial")?;
+        Err(io::Error::other("interrupted"))
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(&path).map_err(|e| e.to_string())?, b"original");
+    fs::remove_file(path).map_err(|e| e.to_string())
 }

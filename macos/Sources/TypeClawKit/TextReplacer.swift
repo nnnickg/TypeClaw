@@ -3,7 +3,21 @@ import Foundation
 import os
 import TypeClawFFI
 
-private let typeClawSyntheticEventMarker: Int64 = 0x5459464c4f57
+private let performanceLogger = Logger(
+    subsystem: "io.github.nnnickg.typeclaw.agent",
+    category: "Performance"
+)
+private let performanceLogAll = ProcessInfo.processInfo.environment["TYPECLAW_PERF_LOG_ALL"] == "1"
+
+public func logPerformance(name: String, started: TimeInterval, thresholdMs: Double = 0.25) {
+    let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+    guard performanceLogAll || elapsedMs >= thresholdMs else {
+        return
+    }
+    performanceLogger.notice(
+        "perf name=\(name, privacy: .public) durationMs=\(elapsedMs, privacy: .public) thresholdMs=\(thresholdMs, privacy: .public)"
+    )
+}
 
 protocol TypeClawTextEventPosting: AnyObject {
     func postUnicode(_ text: String, ifCurrent: () -> Bool) -> Bool
@@ -52,10 +66,6 @@ public final class TypeClawTextReplacer {
         category: "Replacement"
     )
     private let traceEnabled = ProcessInfo.processInfo.environment["TYPECLAW_STAGE_LOG"]?.isEmpty == false
-    private let performanceLogger = Logger(
-        subsystem: "io.github.nnnickg.typeclaw.agent",
-        category: "Performance"
-    )
     private let poster: TypeClawTextEventPosting
     private let scheduler: Scheduler
     private var pendingWorkItem: DispatchWorkItem?
@@ -227,17 +237,6 @@ public final class TypeClawTextReplacer {
         defer { logPerformance(name: name, started: started) }
         return body()
     }
-
-    private func logPerformance(name: String, started: TimeInterval) {
-        guard traceEnabled else { return }
-        let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
-        guard elapsedMs >= 0.25 else {
-            return
-        }
-        performanceLogger.notice(
-            "perf name=\(name, privacy: .public) durationMs=\(elapsedMs, privacy: .public) thresholdMs=0.25"
-        )
-    }
 }
 
 final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
@@ -256,8 +255,8 @@ final class TypeClawCGTextEventPoster: TypeClawTextEventPosting {
 
         keyDown.flags = []
         keyUp.flags = []
-        keyDown.setIntegerValueField(.eventSourceUserData, value: typeClawSyntheticEventMarker)
-        keyUp.setIntegerValueField(.eventSourceUserData, value: typeClawSyntheticEventMarker)
+        keyDown.setIntegerValueField(.eventSourceUserData, value: TapInput.syntheticEventMarker)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: TapInput.syntheticEventMarker)
         units.withUnsafeBufferPointer { buffer in
             guard let baseAddress = buffer.baseAddress else {
                 return

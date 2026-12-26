@@ -1,6 +1,6 @@
 use crate::diagnostics::Reason;
 use std::time::{Duration, Instant};
-use typeclaw_core::edit::{READBACK_TIMEOUT_MS, readback_delay_ms};
+use typeclaw_core::transaction::Readback;
 
 // Only an explicitly verified previous state returns None. Unknown ranges,
 // different text and focus changes fail immediately. Never pass a write here.
@@ -9,26 +9,24 @@ pub fn wait<T>(
     mut read: impl FnMut() -> Result<Option<T>, Reason>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<T, Reason> {
-    let deadline = Instant::now() + Duration::from_millis(READBACK_TIMEOUT_MS.into());
-    let mut attempt = 0;
-    loop {
-        if Instant::now() >= deadline {
-            return Err(timeout);
-        }
+    let mut budget = Readback::default();
+    while budget.active() {
+        let start = Instant::now();
         let observed = read()?;
-        if Instant::now() >= deadline {
+        if !budget.active() {
             return Err(timeout);
         }
         if let Some(result) = observed {
             return Ok(result);
         }
-        let delay = readback_delay_ms(attempt);
-        if delay == 0 {
-            return Err(timeout);
+        let delay = budget
+            .next_delay(start.elapsed().as_millis() as u32)
+            .ok_or(timeout)?;
+        if delay != 0 {
+            sleep(Duration::from_millis(delay.into()));
         }
-        sleep(Duration::from_millis(delay.into()));
-        attempt += 1;
     }
+    Err(timeout)
 }
 
 #[cfg(test)]

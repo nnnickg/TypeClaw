@@ -6,6 +6,7 @@ import Foundation
 /// main. Never carry a CGEvent (which may include Unicode or other payloads)
 /// across the thread boundary.
 public struct TapInput {
+    public static let syntheticEventMarker: Int64 = 0x5459464c4f57
     public let type: CGEventType
     public let keyCode: UInt16
     public let flags: CGEventFlags
@@ -36,6 +37,7 @@ public final class InputDelivery {
     private var delivered: UInt64 = 0
     private var queued = 0
     private var overflow = false
+    private var expired = false
 
     public init() {}
 
@@ -54,6 +56,9 @@ public final class InputDelivery {
             context &+= 1
             received &+= 1
             delivered = received
+            queued = 0
+            overflow = false
+            expired = false
             return drained
         }
     }
@@ -71,13 +76,18 @@ public final class InputDelivery {
             context &+= 1
             received &+= 1
             overflow = true
+            queued = 0
+            let epoch = context
             lock.unlock()
             DispatchQueue.main.async { [self] in
-                lock.withLock {
+                let valid = lock.withLock {
+                    guard epoch == context else { return false }
                     overflow = false
+                    expired = false
                     delivered = received
+                    return true
                 }
-                deliver(nil)
+                if valid { deliver(nil) }
             }
             return
         }
@@ -88,19 +98,17 @@ public final class InputDelivery {
         lock.unlock()
 
         DispatchQueue.main.async { [self] in
+            // Expiry ends the old token, not the focus epoch. Later keys
+            // still have their own deadlines and only the tail can edit.
+            let stale = DispatchTime.now().uptimeNanoseconds - arrival >= 250_000_000
             let valid = lock.withLock {
-                queued -= 1
                 guard epoch == context else { return false }
+                queued -= 1
                 delivered = revision
-                return true
+                defer { expired = stale }
+                return !stale || !expired
             }
-            guard valid else { return }
-            if DispatchTime.now().uptimeNanoseconds - arrival >= 250_000_000 {
-                invalidate()
-                deliver(nil)
-            } else {
-                deliver(input)
-            }
+            if valid { deliver(stale ? nil : input) }
         }
     }
 }

@@ -1,5 +1,8 @@
 #![no_main]
 
+#[path = "../../crates/typeclaw-ffi/tests/common/mod.rs"]
+mod common;
+
 use libfuzzer_sys::fuzz_target;
 use typeclaw_ffi::{
     TC_LAYOUT_ENGLISH, TC_OBSERVATION_NONE, TcEvent, TcObservation,
@@ -15,6 +18,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
+    let native = byte(data, 0) & 1 == 1;
+    if native {
+        assert!(unsafe { common::bind_native(engine) });
+    }
     let mut observation = empty_observation();
     for chunk in data.chunks(8).take(MAX_EVENTS_PER_INPUT) {
         let event = TcEvent {
@@ -32,6 +39,30 @@ fuzz_target!(|data: &[u8]| {
             typeclaw_engine_observe(engine, event, &mut observation);
         }
 
+        if native && byte(chunk, 7) & 2 != 0 {
+            let sample: Vec<u16> = chunk.iter().copied().map(u16::from).collect();
+            unsafe {
+                typeclaw_ffi::typeclaw_engine_prepare_edit(
+                    engine,
+                    sample.as_ptr(),
+                    sample.len(),
+                    sample.len(),
+                    0,
+                );
+                let mut out = [0; 1024];
+                typeclaw_ffi::typeclaw_engine_take_pending_replacement_utf8(
+                    engine,
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+                typeclaw_ffi::typeclaw_engine_defer_letter(engine, event.physical, event.modifiers);
+                typeclaw_ffi::typeclaw_engine_check_source(
+                    engine,
+                    u64::from(byte(chunk, 6) % 3),
+                    u64::from(byte(chunk, 5)),
+                );
+            }
+        }
         if byte(chunk, 7) & 0x01 != 0 {
             unsafe {
                 typeclaw_engine_force_switch_layout(engine, &mut observation);

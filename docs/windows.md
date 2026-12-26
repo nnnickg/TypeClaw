@@ -90,7 +90,7 @@ beside the executable. Quit and restart after edits.
 The default pair is English and Ukrainian. Left Alt is fixed. The pack
 directory is `%USERPROFILE%\.local\share\typeclaw\packs`. The usual
 `TYPECLAW_CONFIG`, `TYPECLAW_PACK_DIR` and `TYPECLAW_DATA_DIR` overrides apply.
-Use lowercase executable names in the shared app exclusion lists.
+Use executable names (case-insensitive) in the shared app exclusion lists.
 
 ```toml
 [apps]

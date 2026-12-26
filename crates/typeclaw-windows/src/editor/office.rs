@@ -56,7 +56,8 @@ impl Window {
         &self,
         old: &str,
         new: &str,
-        current: impl FnOnce() -> Result<(), Reason>,
+        flow: &mut flow::Flow,
+        current: impl FnOnce(&mut flow::Flow) -> Result<(), Reason>,
         validate: impl Fn() -> Result<(), Reason>,
     ) -> Result<(), Reason> {
         self.writable()?;
@@ -82,7 +83,7 @@ impl Window {
             cArgs: 1,
             cNamedArgs: 1,
         };
-        current()?;
+        current(flow)?;
         unsafe {
             range
                 .Invoke(
@@ -97,9 +98,9 @@ impl Window {
                 )
                 .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
         }
-        crate::readback::wait(
+        flow.poll(
             Reason::EditFailed(0),
-            || {
+            |_| {
                 validate()?;
                 match contents()?.as_str() {
                     value if value == new => Ok(Some(())),

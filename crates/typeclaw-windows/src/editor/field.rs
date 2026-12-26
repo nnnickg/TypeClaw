@@ -610,7 +610,7 @@ fn check_surface(
 ) -> Result<(), Reason> {
     if let Some(marker) = typeclaw_host_config::terminal_surface_marker(class) {
         trace.class_marker = Some(marker);
-        if marker != "shell" || !editor_ancestor() || shell_prompt(class) {
+        if !typeclaw_host_config::is_editor_container(class, marker, editor_ancestor) {
             trace.stage = Stage::AncestorClass;
             return Err(Reason::Excluded);
         }
@@ -645,26 +645,6 @@ fn check_surface(
         return Err(Reason::Excluded);
     }
     Ok(())
-}
-
-fn shell_prompt(class: &str) -> bool {
-    class
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| {
-            [
-                "prompt",
-                "command",
-                "session",
-                "interactive",
-                "input",
-                "repl",
-                "powershell",
-                "bash",
-                "zsh",
-            ]
-            .iter()
-            .any(|part| token.eq_ignore_ascii_case(part))
-        })
 }
 
 #[test]

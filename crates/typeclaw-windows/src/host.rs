@@ -7,14 +7,13 @@ use crate::{
 };
 use std::cell::RefCell;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
     mpsc::{self, SyncSender},
 };
 use std::thread;
 use std::time::{Duration, Instant};
 use typeclaw_core::typing::Action;
-use typeclaw_core::{Engine, data::LanguageBundle};
 use typeclaw_host_config::{HostEnvironment, ResolvedHostConfig};
 use windows::{
     Win32::{
@@ -339,7 +338,47 @@ fn shortcut() -> bool {
     held(&[VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN])
 }
 
+#[derive(Default)]
+struct CapsLock {
+    enabled: bool,
+    down: bool,
+}
+
+impl CapsLock {
+    fn update(&mut self, down: bool) {
+        if down && !self.down {
+            self.enabled = !self.enabled;
+        }
+        self.down = down;
+    }
+}
+
+fn shift_like(key: VIRTUAL_KEY) -> bool {
+    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CAPITAL].contains(&key)
+}
+
+#[test]
+fn casing_modifiers_preserve_generation_and_caps_toggles_once_per_press() {
+    for key in [VK_LSHIFT, VK_RSHIFT, VK_SHIFT, VK_CAPITAL] {
+        assert!(shift_like(key));
+    }
+    assert!(!shift_like(VK_MENU));
+    let mut caps = CapsLock::default();
+    for down in [true, true, false] {
+        caps.update(down);
+        assert!(caps.enabled);
+    }
+    caps.update(true);
+    assert!(!caps.enabled);
+}
+
 thread_local! {
+    // GetKeyState reflects the hook thread's queue. Seed once, then follow
+    // transitions directly, including key-up and auto-repeat.
+    static CAPS: RefCell<CapsLock> = RefCell::new(CapsLock {
+        enabled: unsafe { GetKeyState(VK_CAPITAL.0.into()) & 1 != 0 },
+        down: false,
+    });
     static ALT: RefCell<AltTap> = RefCell::new(AltTap::default());
 }
 
@@ -394,7 +433,7 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
         _ => Some(Action::from_position(
             layouts::position(key.scanCode)?,
             held(&[VK_SHIFT]),
-            unsafe { GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0 },
+            CAPS.with_borrow(|state| state.enabled),
         )),
     }
 }
@@ -405,6 +444,17 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         return block;
     }
     if injected && key.dwExtraInfo == MENU_MASK {
+        return false;
+    }
+    let vk = VIRTUAL_KEY(key.vkCode as u16);
+    if shift_like(vk) {
+        if vk == VK_CAPITAL {
+            CAPS.with_borrow_mut(|state| state.update(down));
+        }
+        if !injected && vk == VK_LSHIFT {
+            crate::batch::physical_shift(down);
+        }
+        ALT.with_borrow_mut(AltTap::cancel);
         return false;
     }
     let extended = key.flags.contains(LLKHF_EXTENDED);
@@ -458,6 +508,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
             if let Some(hwnd) = hwnd {
                 schedule(hwnd, Action::Arm, started, false);
             } else {
+                BOUNDARY.fetch_add(1, Ordering::AcqRel);
                 GENERATION.fetch_add(1, Ordering::AcqRel);
             }
         } else if ALT.with_borrow_mut(|tap| tap.release(id))
@@ -485,11 +536,7 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         {
             schedule(hwnd, action, started, false);
         } else if down {
-            if ![VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CAPITAL]
-                .contains(&VIRTUAL_KEY(key.vkCode as u16))
-            {
-                BOUNDARY.fetch_add(1, Ordering::AcqRel);
-            }
+            BOUNDARY.fetch_add(1, Ordering::AcqRel);
             GENERATION.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -517,7 +564,14 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 }
 
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let mut _input = None;
     if code == HC_ACTION as i32 && w.0 as u32 != WM_MOUSEMOVE {
+        if matches!(
+            w.0 as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        ) {
+            _input = crate::selection::EDIT.incoming();
+        }
         ALT.with_borrow_mut(AltTap::cancel);
         BOUNDARY.fetch_add(1, Ordering::AcqRel);
         GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -554,14 +608,8 @@ fn worker(
     mut log: Option<std::fs::File>,
     ready: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
-    let bundle = if config.secondary_language == "uk" && config.data_directory.is_none() {
-        LanguageBundle::embedded().map_err(|e| e.to_string())?
-    } else {
-        Arc::try_unwrap(config.load_language_bundle()?)
-            .map_err(|_| "Expected an owned language pack")?
-    };
     let mut layouts = Layouts::default();
-    let mut engine = Engine::new(config.engine, bundle).map_err(|e| e.to_string())?;
+    let mut engine = config.build_engine()?;
     let ui: IUIAutomation = unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
             .ok()
@@ -671,6 +719,7 @@ pub fn run() -> Result<(), String> {
 }
 
 fn message_loop() -> windows::core::Result<()> {
+    CAPS.with(|_| ());
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         let class = WNDCLASSW {

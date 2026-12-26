@@ -63,8 +63,43 @@ pub fn classify(
 
 pub struct Transaction {
     operation: Operation,
+    reads: Readback,
+}
+
+/// A provider read and the delay after it share the same interval. Nested
+/// checks in a transaction use the original deadline.
+pub struct Readback {
     started: Instant,
     attempt: u32,
+}
+
+impl Default for Readback {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            attempt: 0,
+        }
+    }
+}
+
+impl Readback {
+    pub fn active(&self) -> bool {
+        self.started.elapsed() < Duration::from_millis(READBACK_TIMEOUT_MS.into())
+    }
+
+    pub fn next_delay(&mut self, read_ms: u32) -> Option<u32> {
+        let delay = readback_delay_ms(self.attempt);
+        let elapsed = self.started.elapsed().as_millis();
+        if delay == 0 || elapsed >= READBACK_TIMEOUT_MS.into() {
+            return None;
+        }
+        self.attempt += 1;
+        Some(
+            delay
+                .saturating_sub(read_ms)
+                .min(READBACK_TIMEOUT_MS - elapsed as u32),
+        )
+    }
 }
 
 impl Transaction {
@@ -75,8 +110,7 @@ impl Transaction {
             } else {
                 Operation::Write
             },
-            started: Instant::now(),
-            attempt: 0,
+            reads: Readback::default(),
         }
     }
 
@@ -93,7 +127,7 @@ impl Transaction {
         if matches!(self.operation, Invalid | Timeout | Cancelled | Verified) {
             return false;
         }
-        if self.started.elapsed() >= Duration::from_millis(READBACK_TIMEOUT_MS.into()) {
+        if !self.reads.active() {
             self.operation = Timeout;
             return false;
         }
@@ -128,15 +162,12 @@ impl Transaction {
         {
             self.operation = Invalid;
         } else if state == Observation::Pending {
-            let delay = readback_delay_ms(self.attempt);
-            if delay == 0 {
-                self.operation = Timeout;
-            } else {
-                self.attempt += 1;
-                return Some(delay.saturating_sub(read_ms));
+            if let Some(delay) = self.reads.next_delay(read_ms) {
+                return Some(delay);
             }
+            self.operation = Timeout;
         } else {
-            self.attempt = 0;
+            self.reads.attempt = 0;
             self.operation = match self.operation {
                 CheckSelection => Write,
                 CheckWrite if restore => Restore,
@@ -192,7 +223,7 @@ mod tests {
                     }
                 }
                 4 => {
-                    t.started -= Duration::from_millis(151);
+                    t.reads.started -= Duration::from_millis(151);
                     assert!(!t.active());
                 }
                 _ => {
@@ -207,6 +238,16 @@ mod tests {
             assert!(!t.dispatch(Write));
         }
     }
+    #[test]
+    fn slow_reads_consume_poll_delay_without_extending_deadline() {
+        let mut reads = Readback::default();
+        assert_eq!(reads.next_delay(5), Some(0));
+        assert_eq!(reads.next_delay(1), Some(1));
+        reads.started -= Duration::from_millis(151);
+        assert!(!reads.active());
+        assert_eq!(reads.next_delay(0), None);
+    }
+
     #[test]
     fn readback_requires_matching_range_and_text() {
         use Observation::{Confirmed, Invalid as Mismatch, Pending};

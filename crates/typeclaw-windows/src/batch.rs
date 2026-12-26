@@ -7,7 +7,7 @@ use crate::{
 };
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use windows::Win32::{Foundation::*, UI::Input::KeyboardAndMouse::*};
@@ -36,6 +36,12 @@ struct Pending {
     decision: Option<Permit>,
     done: mpsc::SyncSender<Permit>,
 }
+static PHYSICAL_SHIFT: AtomicBool = AtomicBool::new(false);
+
+pub fn physical_shift(down: bool) {
+    PHYSICAL_SHIFT.store(down, Ordering::Release);
+}
+
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static ADMITTED: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -148,7 +154,12 @@ fn build(old: &str, new: &str, trailing: usize, marker: usize) -> Result<Vec<INP
 }
 
 fn prefix() -> usize {
-    (0x5443_0000usize | (std::process::id() as usize & 0xffff)) & (usize::MAX >> 16)
+    let pid = std::process::id() as usize;
+    if usize::BITS == 32 {
+        0x5400 | (pid & 0xff)
+    } else {
+        0x5443_0000 | (pid & 0xffff)
+    }
 }
 
 pub fn post(request: &Request, old: &str, new: &str, trailing: usize) -> Permit {
@@ -190,6 +201,29 @@ pub fn scratch_continue(request: &Request) -> Permit {
     })
 }
 
+fn unfinished_shift(prefix: &[INPUT]) -> bool {
+    prefix
+        .iter()
+        .rev()
+        .find_map(|event| {
+            // build() and the test fixtures only construct keyboard events.
+            let key = unsafe { event.Anonymous.ki };
+            (key.wVk == VK_LSHIFT).then(|| !key.dwFlags.contains(KEYEVENTF_KEYUP))
+        })
+        .unwrap_or(false)
+}
+
+#[test]
+fn partial_insertion_only_balances_a_down_without_its_up() -> Result<(), Reason> {
+    let batch = build("abcd", "wxyz", 1, 1)?;
+    for sent in 0..=batch.len() {
+        assert_eq!(unfinished_shift(&batch[..sent]), (3..12).contains(&sent));
+    }
+    assert_ne!(prefix(), 0);
+    assert_eq!(filter(0), None);
+    Ok(())
+}
+
 fn dispatch(request: &Request, make: impl FnOnce(usize) -> Result<Vec<INPUT>, Reason>) -> Permit {
     let marker = (prefix() << 16) | (NEXT.fetch_add(1, Ordering::Relaxed) & 0xffff);
     let batch = make(marker)?;
@@ -217,6 +251,7 @@ fn dispatch(request: &Request, make: impl FnOnce(usize) -> Result<Vec<INPUT>, Re
         rx.recv_timeout(std::time::Duration::from_millis(150))
             .unwrap_or(Err(Reason::EditFailed(0)))
     };
+    let mut release_shift = false;
     if result.is_err()
         && let Ok(mut slot) = PENDING.lock()
         && slot.as_ref().is_some_and(|p| p.marker == marker)
@@ -228,8 +263,16 @@ fn dispatch(request: &Request, make: impl FnOnce(usize) -> Result<Vec<INPUT>, Re
             .is_some_and(|p| matches!(p.decision, Some(Ok(_))))
         {
             ADMITTED.store(marker, Ordering::Release);
+            release_shift =
+                (sent as usize) < batch.len() && unfinished_shift(&batch[..sent as usize]);
         }
         slot.take();
+    }
+    // Never replay the write. Release only our admitted modifier, after
+    // dropping the slot lock so the hook can process its tagged key-up.
+    if release_shift && !PHYSICAL_SHIFT.load(Ordering::Acquire) {
+        let up = event(marker, VK_LSHIFT, 0, KEYEVENTF_KEYUP);
+        unsafe { SendInput(&[up], size_of::<INPUT>() as i32) };
     }
     result
 }

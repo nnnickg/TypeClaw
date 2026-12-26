@@ -303,9 +303,9 @@ impl ResolvedHostConfig {
             .map_err(|e| format!("invalid engine config: {e}"))?;
 
         let secondary_language = normalized_secondary_id(&source.config);
-        validate_secondary_id(&secondary_language)?;
+        typeclaw_core::data::validate_secondary_id(&secondary_language)
+            .map_err(|e| format!("invalid language.secondary: {e}"))?;
         let macos_input_sources = MacOSInputSourceConfig::from_config(&source.config);
-        validate_macos_secondary_input_source(&secondary_language, &macos_input_sources)?;
         let data_directory = configured_data_dir_with_environment(&source.config, environment);
         validate_data_directory_secondary(&secondary_language, data_directory.as_deref())?;
         let pack_directory = configured_pack_dir_with_environment(&source.config, environment);
@@ -337,6 +337,11 @@ impl ResolvedHostConfig {
     pub fn selected_pack_path(&self) -> Option<PathBuf> {
         let pack_directory = self.pack_directory.as_ref()?;
         Some(pack_directory.join(&self.secondary_language))
+    }
+
+    pub fn build_engine(&self) -> Result<typeclaw_core::Engine, String> {
+        typeclaw_core::Engine::with_shared_bundle(self.engine, self.load_language_bundle()?)
+            .map_err(|error| error.to_string())
     }
 
     pub fn load_language_bundle(&self) -> Result<Arc<LanguageBundle>, String> {
@@ -442,12 +447,14 @@ impl AppDisablePolicy {
     }
 
     pub fn disables_bundle(&self, bundle_id: &str) -> bool {
-        self.disable_bundle_ids.contains(bundle_id)
+        self.disable_bundle_ids
+            .contains(normalized_id(bundle_id).as_ref())
     }
 
     pub fn disables_automatic_processing(&self, bundle_id: &str) -> bool {
-        self.disable_bundle_ids.contains(bundle_id)
-            || self.disable_auto_bundle_ids.contains(bundle_id)
+        let id = normalized_id(bundle_id);
+        self.disable_bundle_ids.contains(id.as_ref())
+            || self.disable_auto_bundle_ids.contains(id.as_ref())
     }
 
     pub fn disable_bundle_count(&self) -> usize {
@@ -503,11 +510,26 @@ impl HostSurfaceFactsView<'_> {
             self.focused_element_role_description,
             self.focused_element_identifier,
             self.focused_element_description,
-            self.focused_element_context,
         ]
         .into_iter()
         .flatten()
         .any(|value| terminal_surface_marker(value).is_some())
+            || self.focused_element_context.is_some_and(|context| {
+                terminal_surface_marker(context).is_some_and(|marker| {
+                    // AX flattens ancestor roles, IDs and descriptions. Only
+                    // explicit container identifiers are safe to discount.
+                    !is_editor_container(context, marker, || {
+                        matches!(
+                            self.focused_element_role,
+                            Some("AXTextField" | "AXTextArea")
+                        ) && context.split_ascii_whitespace().all(|word| {
+                            terminal_surface_marker(word).is_none()
+                                || word.eq_ignore_ascii_case("app-shell")
+                                || word.eq_ignore_ascii_case("document-shell")
+                        })
+                    })
+                })
+            })
     }
 }
 
@@ -546,12 +568,46 @@ pub fn terminal_surface_marker(value: &str) -> Option<&'static str> {
     shell
 }
 
+/// A weak shell class only qualifies on an ancestor of a text control.
+/// A prompt, session or other terminal signal always wins.
+pub fn is_editor_container(class: &str, marker: &str, ancestor: impl FnOnce() -> bool) -> bool {
+    marker == "shell" && !shell_prompt(class) && ancestor()
+}
+
+fn shell_prompt(class: &str) -> bool {
+    class
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| {
+            [
+                "prompt",
+                "command",
+                "session",
+                "interactive",
+                "input",
+                "repl",
+                "powershell",
+                "bash",
+                "zsh",
+            ]
+            .iter()
+            .any(|part| token.eq_ignore_ascii_case(part))
+        })
+}
+
+fn normalized_id(id: &str) -> std::borrow::Cow<'_, str> {
+    if id.bytes().any(|c| c.is_ascii_uppercase()) {
+        id.to_ascii_lowercase().into()
+    } else {
+        id.into()
+    }
+}
+
 fn normalized_bundle_ids(bundle_ids: impl IntoIterator<Item = String>) -> HashSet<String> {
     bundle_ids
         .into_iter()
         .filter_map(|bundle_id| {
             let trimmed = bundle_id.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
         })
         .collect()
 }
@@ -641,21 +697,6 @@ pub fn normalized_secondary_id(config: &Config) -> String {
     }
 }
 
-fn validate_secondary_id(id: &str) -> Result<(), String> {
-    if id == "en" {
-        return Err("invalid language.secondary: 'en' is reserved for the primary side".to_owned());
-    }
-    if !id
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        return Err(format!(
-            "invalid language.secondary '{id}': use ASCII letters, digits, '-' or '_'"
-        ));
-    }
-    Ok(())
-}
-
 fn validate_data_directory_secondary(
     secondary_language: &str,
     data_directory: Option<&Path>,
@@ -666,29 +707,6 @@ fn validate_data_directory_secondary(
         ));
     }
     Ok(())
-}
-
-fn validate_macos_secondary_input_source(
-    secondary_language: &str,
-    input_sources: &MacOSInputSourceConfig,
-) -> Result<(), String> {
-    if secondary_language != "uk" {
-        return Ok(());
-    }
-    let Some(input_source_id) = input_sources.secondary_input_source_id.as_deref() else {
-        return Ok(());
-    };
-    if macos_input_source_looks_ukrainian(input_source_id) {
-        return Ok(());
-    }
-
-    Err(format!(
-        "macos.secondary_input_source_id '{input_source_id}' does not look like a Ukrainian input source, but language.secondary = 'uk' uses the embedded Ukrainian model; set language.secondary to the installed secondary pack id or choose a Ukrainian macOS input source"
-    ))
-}
-
-fn macos_input_source_looks_ukrainian(input_source_id: &str) -> bool {
-    input_source_id.to_ascii_lowercase().contains("ukrainian")
 }
 
 #[cfg(test)]
@@ -833,6 +851,25 @@ disable_bundle_id = ["com.example.Editor"]
         assert!(policy.disable_automatic_processing);
         assert!(policy.disable_manual_switch);
         assert!(policy.terminal_surface);
+    }
+
+    #[test]
+    fn only_weak_ancestor_markers_can_describe_editor_containers() {
+        for (context, blocked) in [
+            ("AXGroup app-shell", false),
+            ("AXGroup document-shell grid", false),
+            ("app-shell terminal", true),
+            ("document-shell prompt", true),
+            ("app-shell shell", true),
+            ("shell", true),
+        ] {
+            let facts = super::HostSurfaceFactsView {
+                focused_element_role: Some("AXTextArea"),
+                focused_element_context: Some(context),
+                ..Default::default()
+            };
+            assert_eq!(facts.is_terminal_surface(), blocked, "{context}");
+        }
     }
 
     #[test]
@@ -1029,27 +1066,28 @@ secondary = "{secondary}"
     }
 
     #[test]
-    fn resolved_host_config_rejects_embedded_ukrainian_macos_source_mismatch() {
-        let config = toml::from_str::<Config>(
-            r#"
-[language]
-secondary = "uk"
-
-[macos]
-secondary_input_source_id = "com.apple.keylayout.ABC"
-"#,
-        )
-        .unwrap();
-
-        let error = ResolvedHostConfig::from_source(
+    fn explicit_source_ids_are_opaque_until_keyboard_probe() {
+        let mut config = Config::default();
+        config.macos.secondary_input_source_id = Some("com.user.keylayout.uk-typographic".into());
+        let resolved = ResolvedHostConfig::from_source(
             ConfigSource { config, path: None },
             &HostEnvironment::default(),
         )
-        .unwrap_err();
+        .unwrap();
+        assert!(resolved.build_engine().is_ok());
+    }
 
-        assert!(error.contains("secondary_input_source_id"));
-        assert!(error.contains("embedded Ukrainian model"));
-        assert!(error.contains("installed secondary pack id"));
+    #[test]
+    fn exclusions_ignore_ascii_case_for_both_hosts() {
+        let policy = AppDisablePolicy::from_bundle_ids(
+            ["Code.exe".into(), "code.exe".into()],
+            ["com.Example.Test".into()],
+        );
+        assert_eq!(policy.disable_bundle_count(), 1);
+        assert!(policy.disables_bundle("CODE.exe"));
+        assert!(policy.disables_automatic_processing("code.exe"));
+        assert!(policy.disables_automatic_processing("COM.example.test"));
+        assert!(!policy.disables_bundle("com.example.test"));
     }
 
     #[test]

@@ -243,120 +243,126 @@ impl Session {
             self.crossing = None;
             request
         };
-        let hwnd = request.same_context()?;
-        let mut field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
-        let id = trace.field;
-        if self
-            .crossing
-            .as_ref()
-            .is_some_and(|switch| switch.field != id)
-        {
-            return Err(Reason::FocusChanged);
-        }
-        if field.office.is_some() {
-            trace.route = Route::Office;
-        }
-        trace.stage = Stage::Context;
-        request.same_context()?;
-        let policy = HostContext {
-            automatic_switching_disabled: !field.automatic,
-            ..Default::default()
-        };
-        if self.boundary != request.boundary || engine.host_context() != policy {
-            self.typing.reset(engine);
-            self.boundary = request.boundary;
-            self.armed = None;
-        }
-        engine.set_host_context(policy);
-        let pressed = self.armed.take();
-        let interval_us = self
-            .last_key
-            .replace((id, request.hkl, request.created))
-            .filter(|&(previous, layout, _)| previous == id && layout == request.hkl)
-            .map_or(u64::MAX, |(_, _, at)| {
-                request.created.saturating_duration_since(at).as_micros() as u64
-            });
-        if request.action != Action::Manual {
-            request.remember(request.hkl, None);
-        }
-        trace.stage = Stage::SourcePair;
-        layouts.refresh(engine.bundle());
-        if !layouts
-            .sources
-            .installed
-            .iter()
-            .any(|s| s.id == request.hkl as u64)
-        {
-            return Err(Reason::UnsupportedHkl(request.hkl));
-        }
-        let pair = layouts.sources.resolve(id, request.hkl as u64, [0, 0]);
-        if self.typing.bind(engine, id, pair) == 0 {
-            return Err(Reason::NoCorrectionPlan(request.hkl));
-        }
-        let manual = request.action == Action::Manual;
-        if !manual {
-            let decision = self.typing.observe(engine, request.action);
-            if request.action != Action::Arm
-                && !matches!(decision, ObservationAction::SwitchFutureLayout(_))
+        // A newer letter may have inherited an uncommitted proposal. If
+        // discovery itself times out, it must also go through failed_edit.
+        let mut planned = self.typing.pending().is_some();
+        let mut transaction = request.clone();
+        let result = (|| {
+            let hwnd = request.same_context()?;
+            let mut field = Field::discover(ui, hwnd, request, config, &mut self.fields, trace)?;
+            let id = trace.field;
+            if self
+                .crossing
+                .as_ref()
+                .is_some_and(|switch| switch.field != id)
             {
+                return Err(Reason::FocusChanged);
+            }
+            if field.office.is_some() {
+                trace.route = Route::Office;
+            }
+            trace.stage = Stage::Context;
+            request.same_context()?;
+            let policy = HostContext {
+                automatic_switching_disabled: !field.automatic,
+                ..Default::default()
+            };
+            if self.boundary != request.boundary || engine.host_context() != policy {
+                self.typing.reset(engine);
+                self.boundary = request.boundary;
+                self.armed = None;
+            }
+            engine.set_host_context(policy);
+            let pressed = self.armed.take();
+            let interval_us = self
+                .last_key
+                .replace((id, request.hkl, request.created))
+                .filter(|&(previous, layout, _)| previous == id && layout == request.hkl)
+                .map_or(u64::MAX, |(_, _, at)| {
+                    request.created.saturating_duration_since(at).as_micros() as u64
+                });
+            if request.action != Action::Manual {
+                request.remember(request.hkl, None);
+            }
+            trace.stage = Stage::SourcePair;
+            layouts.refresh(engine.bundle());
+            if !layouts
+                .sources
+                .installed
+                .iter()
+                .any(|s| s.id == request.hkl as u64)
+            {
+                return Err(Reason::UnsupportedHkl(request.hkl));
+            }
+            let pair = layouts.sources.resolve(id, request.hkl as u64, [0, 0]);
+            if self.typing.bind(engine, id, pair) == 0 {
+                return Err(Reason::NoCorrectionPlan(request.hkl));
+            }
+            let manual = request.action == Action::Manual;
+            if !manual {
+                let decision = self.typing.observe(engine, request.action);
+                if request.action != Action::Arm
+                    && !matches!(decision, ObservationAction::SwitchFutureLayout(_))
+                {
+                    return Ok(false);
+                }
+            }
+            // Arming and matching a gesture alone do not create a plan.
+            planned = !manual && request.action != Action::Arm;
+            request.current()?;
+            let mut edit = transaction::Edit {
+                request: &mut transaction,
+                config,
+                field: &mut field,
+                layouts,
+                limit: self.typing.sample_radius(engine) as i32,
+            };
+            if request.action == Action::Arm {
+                trace.stage = Stage::ManualArm;
+                let position = edit.capture()?;
+                self.armed = Some((id, request.generation, position));
                 return Ok(false);
             }
-        }
-        request.current()?;
-        let mut transaction = request.clone();
-        let mut edit = transaction::Edit {
-            request: &mut transaction,
-            config,
-            field: &mut field,
-            layouts,
-            limit: self.typing.sample_radius(engine) as i32,
-        };
-        if request.action == Action::Arm {
-            trace.stage = Stage::ManualArm;
-            let position = edit.capture()?;
-            self.armed = Some((id, request.generation, position));
-            return Ok(false);
-        }
-        trace.stage = Stage::Coalesce;
-        wait(request, self.typing.delay_ms(interval_us))?;
-        trace.stage = Stage::Caret;
-        let mut before = edit.capture()?;
-        if manual {
-            trace.stage = Stage::ManualMatch;
-            let (previous, sequence, position) = pressed.ok_or(Reason::StaleRequest)?;
-            if previous != id || sequence != request.generation || !before.matches(&position) {
-                return Err(Reason::StaleRequest);
+            trace.stage = Stage::Coalesce;
+            wait(request, self.typing.delay_ms(interval_us))?;
+            trace.stage = Stage::Caret;
+            let mut before = edit.capture()?;
+            if manual {
+                trace.stage = Stage::ManualMatch;
+                let (previous, sequence, position) = pressed.ok_or(Reason::StaleRequest)?;
+                if previous != id || sequence != request.generation || !before.matches(&position) {
+                    return Err(Reason::StaleRequest);
+                }
+                self.typing.observe(engine, Action::Manual);
+                planned = true;
             }
-            self.typing.observe(engine, Action::Manual);
-        }
-        trace.stage = Stage::Plan;
-        let mut retried = false;
-        let word = loop {
-            match self
-                .typing
-                .prepare_detailed(engine, &before.snapshot, retried)
-            {
-                Ok(word) => break word,
-                Err(PlanError::Wait(ms)) => {
-                    trace.stage = Stage::Word;
-                    std::thread::sleep(std::time::Duration::from_millis(ms.into()));
-                    let next = edit.capture()?;
-                    if !next.follows(&before) {
-                        self.typing.reset(engine);
-                        return Err(Reason::StaleRequest);
+            trace.stage = Stage::Plan;
+            let mut retried = false;
+            let word = loop {
+                match self
+                    .typing
+                    .prepare_detailed(engine, &before.snapshot, retried)
+                {
+                    Ok(word) => break word,
+                    Err(PlanError::Wait(ms)) => {
+                        trace.stage = Stage::Word;
+                        std::thread::sleep(std::time::Duration::from_millis(ms.into()));
+                        let next = edit.capture()?;
+                        if !next.follows(&before) {
+                            // A changed caret disqualifies even a queued successor.
+                            self.typing.reset(engine);
+                            return Err(Reason::StaleRequest);
+                        }
+                        before = next;
+                        trace.stage = Stage::Plan;
+                        retried = true;
                     }
-                    before = next;
-                    trace.stage = Stage::Plan;
-                    retried = true;
+                    Err(reason) => {
+                        trace.plan_error = Some(reason);
+                        return Err(Reason::NoCorrectionPlan(request.hkl));
+                    }
                 }
-                Err(reason) => {
-                    trace.plan_error = Some(reason);
-                    self.typing.reset(engine);
-                    return Err(Reason::NoCorrectionPlan(request.hkl));
-                }
-            }
-        };
-        let result = (|| {
+            };
             trace.stage = Stage::Revalidate;
             let pending = self
                 .typing
@@ -463,9 +469,11 @@ impl Session {
         })();
         if let Err(reason) = result {
             if matches!(trace.stage, Stage::LayoutRequest | Stage::LayoutConfirm) {
-                edit.request.remember(request.hkl, None);
+                transaction.remember(request.hkl, None);
             }
-            self.failed_edit(engine, reason, || request.superseded_in_context());
+            if planned {
+                self.failed_edit(engine, reason, || request.superseded_in_context());
+            }
             if let Some(t) = crate::timing::METRICS.get() {
                 t.failed.elapsed(request.created);
             }
@@ -503,6 +511,31 @@ mod tests {
             target: source(2, Layout::Secondary).ok_or("secondary")?,
         };
         Ok((Engine::new(EngineConfig::default(), bundle)?, pair))
+    }
+
+    #[test]
+    fn expiry_before_the_first_caret_read_restores_the_actual_layout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (mut engine, pair) = fixture()?;
+        let mut session = Session::default();
+        session.typing.bind(&mut engine, 7, Some(pair));
+        for key in [G, H, S, D] {
+            session.typing.observe(
+                &mut engine,
+                Action::Letter(Stroke {
+                    key,
+                    shift: false,
+                    caps: false,
+                }),
+            );
+        }
+        assert!(session.typing.queued_automatic());
+        session.failed_edit(&mut engine, Reason::StaleRequest, || false);
+        session.reject(Action::Space, Reason::StaleRequest);
+        assert_eq!(engine.current_layout(), Layout::English);
+        assert!(session.typing.pending().is_none());
+        assert!(!session.typing.resume(&mut engine));
+        Ok(())
     }
 
     #[test]

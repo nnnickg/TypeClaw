@@ -39,7 +39,8 @@ LEGAL_RESOURCES_DIR := $(APP_BUNDLE)/Contents/Resources/Legal
 ICON_TIFF_DIR := $(BUILD_DIR)/$(APP_NAME)-icon-tiffs
 ICON_MULTI_TIFF := $(BUILD_DIR)/$(APP_NAME)-icons.tiff
 APP_ICON_ICNS := $(APP_BUNDLE)/Contents/Resources/TypeClaw.icns
-APP_ICONS := $(APP_ICON_ICNS)
+ICON_SIZES := 16 32 48 128 256 512 1024
+ICON_TIFFS := $(foreach size,$(ICON_SIZES),$(ICON_TIFF_DIR)/icon_$(size).tiff)
 KIT_SOURCES := $(wildcard Sources/TypeClawKit/*.swift)
 SMOKE_SOURCES := $(KIT_SOURCES) $(wildcard Sources/TypeClawSmoke/*.swift)
 AGENT_SOURCES := $(KIT_SOURCES) $(wildcard Sources/TypeClawAgent/*.swift)
@@ -48,7 +49,7 @@ RUST_LINK_FLAGS := -Xlinker -force_load -Xlinker $(RUST_STATICLIB)
 AGENT_FRAMEWORK_FLAGS := -framework AppKit -framework ApplicationServices -framework Carbon -framework ServiceManagement -framework IOKit -framework UserNotifications
 KIT_FRAMEWORK_FLAGS := -framework ApplicationServices -framework Carbon
 
-.PHONY: all rust-staticlib smoke swift-package check-adhoc-codesign bundle release-universal install-user clean
+.PHONY: bundle-resources agent-executable all rust-staticlib smoke swift-package check-adhoc-codesign bundle release-universal install-user clean
 
 all: smoke bundle
 
@@ -66,22 +67,19 @@ swift-package: rust-staticlib
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) RUST_PROFILE=$(RUST_PROFILE) $(SWIFT) run --package-path . -c $(SWIFT_PACKAGE_CONFIG) typeclaw-staticlib-smoke
 	CARGO_TARGET_DIR=$(CARGO_TARGET_DIR) RUST_PROFILE=$(RUST_PROFILE) $(SWIFT) build --package-path . -c $(SWIFT_PACKAGE_CONFIG) --product TypeClaw
 
-$(APP_ICON_ICNS): $(ICON_SOURCE)
-	mkdir -p $(APP_BUNDLE)/Contents/Resources $(ICON_TIFF_DIR)
-	sips -s format tiff --resampleHeightWidth 16 16 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_16.tiff >/dev/null
-	sips -s format tiff --resampleHeightWidth 32 32 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_32.tiff >/dev/null
-	sips -s format tiff --resampleHeightWidth 48 48 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_48.tiff >/dev/null
-	sips -s format tiff --resampleHeightWidth 128 128 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_128.tiff >/dev/null
-	sips -s format tiff --resampleHeightWidth 256 256 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_256.tiff >/dev/null
-	sips -s format tiff --resampleHeightWidth 512 512 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_512.tiff >/dev/null
-	sips -s format tiff --resampleHeightWidth 1024 1024 $(ICON_SOURCE) --out $(ICON_TIFF_DIR)/icon_1024.tiff >/dev/null
-	tiffutil -cat $(ICON_TIFF_DIR)/icon_16.tiff $(ICON_TIFF_DIR)/icon_32.tiff $(ICON_TIFF_DIR)/icon_48.tiff $(ICON_TIFF_DIR)/icon_128.tiff $(ICON_TIFF_DIR)/icon_256.tiff $(ICON_TIFF_DIR)/icon_512.tiff $(ICON_TIFF_DIR)/icon_1024.tiff -out $(ICON_MULTI_TIFF) >/dev/null 2>/dev/null
+$(ICON_TIFF_DIR)/icon_%.tiff: $(ICON_SOURCE)
+	mkdir -p $(ICON_TIFF_DIR)
+	sips -s format tiff --resampleHeightWidth $* $* $< --out $@ >/dev/null
+
+$(APP_ICON_ICNS): $(ICON_TIFFS)
+	mkdir -p $(APP_BUNDLE)/Contents/Resources
+	tiffutil -cat $(ICON_TIFFS) -out $(ICON_MULTI_TIFF) >/dev/null 2>/dev/null
 	tiff2icns $(ICON_MULTI_TIFF) $(APP_ICON_ICNS)
 
 check-adhoc-codesign:
 	@test "$(CODESIGN_IDENTITY)" = "-" || { echo "error: TypeClaw packaging is ad-hoc only; set CODESIGN_IDENTITY=-" >&2; exit 2; }
 
-$(APP_EXECUTABLE): $(AGENT_SOURCES) $(APP_INFO_PLIST) $(APP_INFO_PLIST_STRINGS) $(APP_PKGINFO) $(APP_ICONS) TypeClawFFI/include/module.modulemap TypeClawFFI/include/typeclaw_shim.h rust-staticlib
+bundle-resources: $(APP_INFO_PLIST) $(APP_INFO_PLIST_STRINGS) $(APP_PKGINFO) $(APP_ICON_ICNS)
 	mkdir -p $(APP_BUNDLE)/Contents/MacOS $(APP_BUNDLE)/Contents/Resources/en.lproj $(LEGAL_RESOURCES_DIR) $(MODULE_CACHE_DIR)
 	cp $(APP_INFO_PLIST) $(APP_BUNDLE)/Contents/Info.plist
 	$(PLISTBUDDY) -c "Set :CFBundleShortVersionString $(TYPECLAW_VERSION)" $(APP_BUNDLE)/Contents/Info.plist
@@ -91,9 +89,13 @@ $(APP_EXECUTABLE): $(AGENT_SOURCES) $(APP_INFO_PLIST) $(APP_INFO_PLIST_STRINGS) 
 	cp $(APP_PKGINFO) $(APP_BUNDLE)/Contents/PkgInfo
 	cp $(ROOT_DIR)/LICENSE-MIT $(ROOT_DIR)/NOTICE.md $(ROOT_DIR)/DATA-LICENSE.md $(ROOT_DIR)/README.md $(LEGAL_RESOURCES_DIR)/
 	plutil -lint $(APP_BUNDLE)/Contents/Info.plist
-	$(SWIFTC) $(SWIFT_COMMON_FLAGS) $(AGENT_SOURCES) $(RUST_LINK_FLAGS) $(AGENT_FRAMEWORK_FLAGS) -o $(APP_EXECUTABLE)
 
-bundle: check-adhoc-codesign $(APP_EXECUTABLE)
+agent-executable: $(AGENT_SOURCES) TypeClawFFI/include/module.modulemap TypeClawFFI/include/typeclaw_shim.h
+	mkdir -p $(dir $(APP_EXECUTABLE)) $(MODULE_CACHE_DIR)
+	$(SWIFTC) $(SWIFT_TARGET_FLAGS) $(SWIFT_COMMON_FLAGS) $(AGENT_SOURCES) $(RUST_LINK_FLAGS) $(AGENT_FRAMEWORK_FLAGS) -o $(APP_EXECUTABLE)
+
+bundle: check-adhoc-codesign bundle-resources rust-staticlib
+	$(MAKE) agent-executable
 	plutil -p $(APP_BUNDLE)/Contents/Info.plist >/dev/null
 	$(CODESIGN) --force --sign "$(CODESIGN_IDENTITY)" $(CODESIGN_FLAGS) $(APP_BUNDLE)
 	$(CODESIGN) --verify --strict --verbose=2 $(APP_BUNDLE)

@@ -13,7 +13,7 @@ secondary = "uk"
 # directory = 'C:\TypeClaw\packs'
 
 [apps]
-# Use lowercase executable names, e.g. ["notepad.exe"].
+# Use executable names (case-insensitive), e.g. ["notepad.exe"].
 # Disable both manual and automatic corrections.
 disable_bundle_ids = []
 # Disable automatic corrections only. Left Alt still works.

@@ -61,6 +61,42 @@ final class InputDeliveryTests: XCTestCase {
         wait(for: [fresh], timeout: 2)
     }
 
+    func testExpiredBurstDoesNotDiscardFreshInputBehindIt() {
+        let input = InputDelivery()
+        let done = expectation(description: "reset then two fresh observations")
+        done.expectedFulfillmentCount = 3
+        var delivered: [Bool] = []
+        func enqueue() {
+            input.submit(key) { event in
+                delivered.append(event != nil)
+                done.fulfill()
+            }
+        }
+        enqueue()
+        enqueue()
+        Thread.sleep(forTimeInterval: 0.26)
+        enqueue()
+        enqueue()
+        wait(for: [done], timeout: 1)
+        XCTAssertEqual(delivered, [false, true, true])
+        XCTAssertNotNil(input.revision)
+    }
+
+    func testFocusChangeSupersedesPendingOverflowReset() {
+        let input = InputDelivery()
+        for _ in 0...32 {
+            input.submit(key) { _ in XCTFail("stale delivery crossed the focus boundary") }
+        }
+        XCTAssertFalse(input.invalidate())
+        let done = expectation(description: "new field")
+        input.submit(key) { event in
+            XCTAssertNotNil(event)
+            XCTAssertNotNil(input.revision)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 1)
+    }
+
     func testStalledMainThreadCannotReplayExpiredInput() {
         let input = InputDelivery()
         let reset = expectation(description: "one expiry boundary")
