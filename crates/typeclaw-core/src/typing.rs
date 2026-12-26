@@ -622,7 +622,7 @@ impl Typing {
         }
     }
 
-    /// Both adapters must validate the same bounded snapshot before dispatch.
+    /// The adapter must validate the same bounded snapshot before dispatch.
     /// The caller proves field identity and one UTF-16 unit of caret movement
     /// on the optional second read. No read retries are allowed after submit.
     pub fn prepare<'a>(

@@ -36,7 +36,7 @@ This contract applies to the Rust core and both native hosts.
   letters.
 - TypeClaw may update internal token state and inferred future layout on every
   key. It may perform one host token replacement when a switch decision is made.
-- Standalone Option and Left Alt use the same manual correction rules.
+- Standalone Option uses the same manual correction rules.
   A successful correction changes the real source for subsequent typing.
   Moving the caret within a tracked word preserves its verified offset.
   A click cancels pending work. Only a fresh manual tap with a verified

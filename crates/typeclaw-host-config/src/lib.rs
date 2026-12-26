@@ -1080,12 +1080,12 @@ secondary = "{secondary}"
     #[test]
     fn exclusions_ignore_ascii_case_for_both_hosts() {
         let policy = AppDisablePolicy::from_bundle_ids(
-            ["Code.exe".into(), "code.exe".into()],
+            ["com.microsoft.VSCode".into(), "com.microsoft.vscode".into()],
             ["com.Example.Test".into()],
         );
         assert_eq!(policy.disable_bundle_count(), 1);
-        assert!(policy.disables_bundle("CODE.exe"));
-        assert!(policy.disables_automatic_processing("code.exe"));
+        assert!(policy.disables_bundle("COM.MICROSOFT.VSCODE"));
+        assert!(policy.disables_automatic_processing("com.microsoft.vscode"));
         assert!(policy.disables_automatic_processing("COM.example.test"));
         assert!(!policy.disables_bundle("com.example.test"));
     }

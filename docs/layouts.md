@@ -1,13 +1,11 @@
 # Native layout checks
 
-Windows previously retained only the first US handle. macOS compared the current
-source against a single pair of IDs and rendered positions using the pack.
-Both now classify enabled sources by the two alphabet rows, then render each
+TypeClaw classifies enabled sources by the two alphabet rows, then renders each
 physical position using its actual native Shift and Caps Lock layers. The
 alphabet must match the pack's 26 letter positions as a set in each case.
 Unsupported positions, multi-unit output and dead slots break the token.
 A direct accented letter can convert. A multi-key composition without one
-corresponding destination stroke stays literal. AltGr and Option chords bypass
+corresponding destination stroke stays literal. Option chords bypass
 conversion.
 
 A punctuation key can produce a letter on the other layout. For a trailing
@@ -44,12 +42,11 @@ a partial match.
 
 The most recent exact source in the focused control wins. If it disappears,
 only a source with the same four output rows across the 48 probed positions is
-eligible. Choose the lowest unsigned HKL on Windows or the earliest registered
+eligible. Choose the earliest registered
 equivalent ID on macOS (initial registration by sorted TIS ID). With no
 history, a configured enabled Mac preference can break a tie. Otherwise all
 candidates must agree. A rejected switch is never retried against the edit.
-History is in memory, bounded to 64 source entries. Windows refreshes on
-requests and macOS refreshes on enabled-list changes. The hosts validate
+History is in memory, bounded to 64 source entries. macOS refreshes on enabled-list changes. The app validates
 focus, original text, selection, and replacement before requesting a switch.
 Editors that do not expose the required ranges are skipped.
 
@@ -62,7 +59,6 @@ skip that row.
 
 | Host | Editor | English sources | Tap |
 | --- | --- | --- | --- |
-| Windows 11 x64 | Notepad | US, second US profile, United Kingdom, Canadian Multilingual Standard | Left Alt |
 | macOS | TextEdit, plain text | ABC, U.S., British – PC, Canadian – CSA | Option |
 
 Start each row on **each English source**. Use physical keys. Pause after each
@@ -71,7 +67,7 @@ try the same physical positions with the secondary keyboard active and TypeClaw
 stopped. **EN** is the exact starting source. Use a recognized automatic
 word that switches before its last letter. With the embedded pack use
 `ghsd` followed by `bn`. Skip punctuation positions that do not map to letters.
-Use Ctrl+Z on Windows or Command+Z on macOS for Undo. Delete means Forward
+Use Command+Z on macOS for Undo. Delete means Forward
 Delete (Fn+Delete on a compact Mac keyboard). The bar marks the caret.
 Use separate fields A and B for focus checks. Never submit test drafts.
 
@@ -93,8 +89,8 @@ Use separate fields A and B for focus checks. Never submit test drafts.
 | 14 | A 2 B, tap. Then select the whole word and tap | `a2b` on EN, no edit or layout request in either case |
 | 15 | P O in A, click B, R T, tap | A stays `po`. Only B converts `rt`. Clicking B immediately after the automatic prefix in A must never write in B. |
 | 16 | P O, switch to another EN with the OS shortcut, R T, tap | `port` stays on the newly chosen EN |
-| 17 | Canadian variants. Key immediately right of P, E, tap. On Windows separately try AltGr+7 | Composed `ê` stays literal. AltGr gives normal output. Both keep EN. |
-| 18 | Windows shortcuts (Alt+Tab, Alt+F, Esc, Right Alt, Alt+click) or macOS Option+E then E on ABC | Native shortcuts, no TypeClaw edits or layout switch |
+| 17 | Canadian variants. Key immediately right of P, E, tap. | Composed `ê` stays literal. Keep EN. |
+| 18 | Option+E then E on ABC | Native shortcuts, no TypeClaw edits or layout switch |
 | 19 | Type the automatic word quickly without pausing in ten fresh fields | Exact secondary word each time. Record any mixed, dropped or repeated characters. |
 | 20 | In rich text, type P O R T between bold and italic words separated by spaces, tap, then Undo | Only the word changes. One Undo restores `port` and preserves neighboring styles. |
 | 21 | Type `port` 3, 8 and 12 times without spaces in separate fields, then tap twice | Exactly 3, 8 and 12 copies on the secondary source, then the full original on EN. Check both ends and the caret. |
@@ -114,7 +110,6 @@ Use separate fields A and B for focus checks. Never submit test drafts.
 | 35 | On the built-in pack, tap in `привbn`, then tap again. | First `привіт` on the secondary layout, then `ghsdbn` on the original English source. |
 
 For a failure record the stage, exact starting and ending IDs, and whether
-text matched. The optional Windows diagnostics contain codes and numeric
-OS metadata only. Short prefixes may normally give no_correction_plan.
+text matched. Short prefixes may normally give no_correction_plan.
 No live row is signed off until performed with physical keys in the running
 agent. The native probes and test doubles do not establish this.

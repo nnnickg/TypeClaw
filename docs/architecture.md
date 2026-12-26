@@ -2,7 +2,7 @@
 
 ## Shared editor contract
 
-Both hosts feed physical actions into the same [Rust typing session](../crates/typeclaw-core/src/typing.rs).
+The macOS host feeds physical actions into the [Rust typing session](../crates/typeclaw-core/src/typing.rs).
 It tracks the exact source pair, pending correction, edits and caret offset.
 Manual requests wait 15 ms. For automatic proposals, Rust compares the
 frequency of the proposed word with the combined frequency of longer words
@@ -24,7 +24,7 @@ can take up to 250 ms to settle. A different source cancels confirmation.
 The confirmed destination becomes the active map for subsequent keys.
 Space clears the previous word's toggle history and keeps the active map.
 
-When input overlaps a switch, both adapters report the overlap to Rust.
+When input overlaps a switch, the adapter reports the overlap to Rust.
 A fresh snapshot must match the converted prefix and every new stroke on
 the two bound maps, in order, with at most one transition to the destination.
 Across a space the previous edit must still be adjacent and only the new
@@ -32,9 +32,6 @@ word is eligible. Already correct text requires no write. A different field,
 source pair, caret or spelling invalidates recovery.
 
 macOS owns Accessibility, Unicode delivery and input-source selection.
-The [Windows adapter](windows.md#limits-and-privacy) owns UI Automation, native
-Edit messages, Word ranges, optional IAccessible2 range edits and HKL changes.
-It uses a whole-value setter only for an exact single-word plain field.
 
 ## macOS event flow
 

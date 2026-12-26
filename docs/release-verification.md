@@ -1,13 +1,13 @@
 # Release Verification
 
-Use optimized builds from the same commit for both hosts. For every change to
+Use optimized builds from the same commit. For every change to
 correction behavior, add a shared regression where possible and run matching
-cases on [macOS](host-test-matrix.md) and [Windows](windows-acceptance.md).
+cases on [macOS](host-test-matrix.md).
 Use the same pack, equivalent physical keys and the native shortcut. Check
 fast typing, exact source restoration, edits after deletion, caret position,
 Undo and focus changes. Record physical results separately from automated
 probes. Keep any unverified field explicit and resolve behavior gaps before
-claiming support on both platforms.
+claiming support.
 
 ## Version Contract
 

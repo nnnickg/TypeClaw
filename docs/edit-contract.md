@@ -1,6 +1,6 @@
 # Verified edits
 
-Both hosts use Rust's `Typing` to plan a correction and confirm its destination.
+The app uses Rust's `Typing` to plan a correction and confirm its destination.
 A reset within the same field can recover a verified word on a manual request.
 A changed binding or lost field identity requires fresh input before recovery.
 When observation starts partway through a word, a manual request may extend an
@@ -41,8 +41,8 @@ length. Each letter must belong to exactly one map and convert unambiguously.
 Only the complete reading on the prefix layout may be a dictionary word.
 A subsequent tap converts the clean word instead of restoring the mixed spelling.
 
-Each edit has one `transaction::Transaction`. Windows drives it on its worker.
-Swift uses the same object through the C bridge and schedules reads asynchronously.
+Each edit has one `transaction::Transaction`.
+Swift uses it through the C bridge and schedules reads asynchronously.
 
 1. Recheck the focused field, original word and caret.
 2. If the API requires a separate selection, select once and verify it.
@@ -53,7 +53,7 @@ Swift uses the same object through the C bridge and schedules reads asynchronous
 
 Only pending observations can be polled. All stages share one deadline. The deadline
 prevents further operations after expiry but cannot interrupt a blocking OS call.
-Hosts retain responsibility for protected fields, focus identity, input collisions,
+The host retains responsibility for protected fields, focus identity, input collisions,
 range access, native undo and source switching.
 
 On macOS, AppKit shared text editors and Chromium `AXTextArea` elements
@@ -107,23 +107,15 @@ TYPECLAW_TEST_STALE_RANGE=1 TYPECLAW_TEST_EDITOR="$fixture/editor" \
   swift test --package-path macos -c release --filter '(LiveEditorTests|ChromiumEditorTests)'
 ```
 
-[Shared scenarios](edit-contract.tsv) run through the Windows flow and the Swift
+[Shared scenarios](edit-contract.tsv) run through the Swift
 replacer. Each observation string uses `p` for pending, `c` for confirmed and
 `x` for invalid. A dash skips restoration. The final columns count writes,
 restorations and permission to proceed to the layout switch.
 
-Set `TYPECLAW_STAGE_LOG` to a file path to opt into Windows stage diagnostics.
-On macOS a nonempty value enables replacement diagnostics in unified logging.
+A nonempty `TYPECLAW_STAGE_LOG` enables replacement diagnostics in unified logging.
 The transaction result reports edit verification independently of source confirmation.
 
 These scenarios cannot prove how a particular provider handles real keyboard
 input. Check repeated toggles, continued typing, focus changes, surrounding text,
-caret and Undo in each target editor. Windows range batching is on by default.
-Set `TYPECLAW_RANGE_BATCH=0` to disable it. Measure hook and complete correction
+caret and Undo in each target editor. Measure hook and complete correction
 latency separately. The Chrome fixture's worker timing excludes the physical hook.
-
-On Windows, set `TYPECLAW_TIMINGS` to a new file path and quit normally to
-flush aggregate histograms. Use `physical_down` for the physical key-down
-budget, including collision waits. The broader `hook` metric includes key
-releases and injected events. Compare `confirmed` alongside failures, stale
-requests and queue drops when evaluating end-to-end latency.

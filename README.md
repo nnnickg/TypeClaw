@@ -7,13 +7,11 @@
 <p align="center">
   <strong>Wrong keyboard layout? Again?</strong><br>
   TypeClaw fixes the word you just typed and switches layouts for the next one.<br>
-  It runs offline in the background on macOS and Windows 11.
+  It runs offline in the background on macOS.
 </p>
 
 <p align="center">
   <a href="https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-macos-universal.zip"><img src=".github/assets/download-macos.svg" width="206" alt="Download for macOS · Apple Silicon and Intel"></a>
-  &nbsp;
-  <a href="https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-Windows11-x64.zip"><img src=".github/assets/download-windows.svg" width="206" alt="Download for Windows 11 · x64"></a>
 </p>
 
 <p align="center">
@@ -25,7 +23,7 @@
 | What you want | How it works |
 | --- | --- |
 | Fix a word as you type | Keep typing. TypeClaw corrects the word when it recognizes the wrong layout. |
-| Fix an earlier word | Click inside the word and tap <kbd>Option</kbd> on macOS or <kbd>Left Alt</kbd> on Windows. |
+| Fix an earlier word | Click inside the word and tap <kbd>Option</kbd>. |
 | Switch back | Tap the same key again. |
 
 Tap the key on its own. You can also use the arrow keys to move into a
@@ -69,19 +67,9 @@ xattr -d com.apple.quarantine "$app"
 open "$app"
 ```
 
-### Windows 11
-
-The app is unsigned. Check the [release checksum](https://github.com/nnnickg/TypeClaw/releases/latest/download/TypeClaw-Windows11-x64.zip.sha256),
-extract the ZIP and pick one way to run it as your regular user.
-
-- **Start at sign-in** — run `install-user.cmd`. It keeps your existing config.
-- **Portable** — run `typeclaw-windows.exe` from the extracted folder.
-
-Right-click the tray icon to quit. [Windows setup and removal](docs/windows.md)
-
 ### Try it
 
-Open a blank document in TextEdit or Notepad. With your secondary layout
+Open a blank document in TextEdit. With your secondary layout
 active, press the physical keys for `hello` on the English keyboard. You
 should see `hello` and be typing in English for the next word.
 
@@ -89,30 +77,26 @@ should see `hello` and be typing in English for the next word.
 
 TypeClaw checks the focused field, word and caret before editing. Support
 depends on the text ranges the editor exposes. Undo grouping varies by editor.
-See the [macOS field checks](docs/host-test-matrix.md) and
-[Windows field checks](docs/windows-acceptance.md) for coverage and limitations.
+See the [macOS field checks](docs/host-test-matrix.md) for coverage and limitations.
 
 ## Privacy
 
-Typing stays on your device. The desktop agents work offline and send no
+Typing stays on your device. The desktop agent works offline and sends no
 keystrokes, text, telemetry or crash reports. TypeClaw skips recognized
-password fields and terminals. Read about [macOS permissions](docs/privacy.md)
-and [Windows text access](docs/windows.md#limits-and-privacy).
+password fields and terminals. Read about [macOS permissions](docs/privacy.md).
 
 ## Configuration
 
 | Platform | Config file | Local packs |
 | --- | --- | --- |
 | macOS | `~/.config/typeclaw/config.toml` | `~/Library/Application Support/TypeClaw/packs/` |
-| Windows | `%USERPROFILE%\.config\typeclaw\config.toml` | `%USERPROFILE%\.local\share\typeclaw\packs\` |
 
 TypeClaw uses English and one secondary language at a time. To change
 the secondary language, put the unpacked [language pack](docs/pack-spec.md) in
 `<packs directory>/<pack ID>/`. Set `secondary` to the ID from `pack.toml`,
 enable the matching keyboard in your OS and restart TypeClaw.
 
-Both apps use the same TOML file. Create it if needed. For exclusions,
-use bundle IDs on macOS and executable names (case-insensitive) on Windows.
+Create the TOML file if needed. Use bundle IDs for exclusions.
 
 ```toml
 [language]
@@ -121,10 +105,10 @@ secondary = "uk"
 
 [apps]
 # Skip both automatic and manual switching.
-disable_bundle_ids = []  # e.g. ["dev.zed.Zed", "example.exe"]
+disable_bundle_ids = []  # e.g. ["dev.zed.Zed"]
 
 # Keep manual switching available.
-disable_auto_bundle_ids = []  # e.g. ["com.microsoft.VSCode", "notepad.exe"]
+disable_auto_bundle_ids = []  # e.g. ["com.microsoft.VSCode"]
 ```
 
 The shortcuts are fixed. You can adjust the [scoring settings](docs/engine.md).
@@ -145,7 +129,6 @@ typeclaw --help
 | --- | --- |
 | macOS app | `make -C macos bundle` |
 | macOS user install | `make -C macos install-user` |
-| Windows agent on Windows | `cargo build --release --locked -p typeclaw-windows` |
 | Workspace tests | `cargo test --workspace --locked` |
 
 <details>
@@ -190,8 +173,7 @@ compiled artifacts.
 <summary>Development and verification</summary>
 
 The [Rust core](crates/typeclaw-core) handles scoring and layout decisions.
-The [Windows agent](crates/typeclaw-windows) calls it directly. The
-[macOS agent](macos) uses the [C ABI](crates/typeclaw-ffi).
+The [macOS agent](macos) uses the [C ABI](crates/typeclaw-ffi).
 
 [Contributor checks and benchmarks](CONTRIBUTING.md) ·
 [Architecture](docs/architecture.md) · [Engine invariants](docs/invariants.md) ·
