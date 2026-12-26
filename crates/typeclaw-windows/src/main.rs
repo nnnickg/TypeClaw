@@ -2,7 +2,7 @@
 
 #[cfg(any(windows, test))]
 mod alt;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 mod batch;
 #[cfg(any(windows, test))]
 mod caps;

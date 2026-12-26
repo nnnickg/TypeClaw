@@ -129,81 +129,59 @@ impl Edit<'_> {
         trace: &mut Progress,
         flow: &mut Flow,
     ) -> Result<Selection<'static>, Reason> {
+        self.current()?;
         if !self.field.native && self.field.office.is_none() {
-            // Decide before dispatch. A failed write must never fall through
-            // to another adapter, even if the provider reports an RPC error.
-            if !range::plain_word(self.field, selection, word.text)? {
-                return self.replace_range(fresh, word, &plan.text, trace, flow);
-            }
-            // Some search boxes apply suggestions or reselect their value on
-            // SetValue. Prefer the same verified range operation as later
-            // words when enabled. A dispatched edit never falls back.
-            if crate::batch::enabled()
-                && crate::batch::supports(word.text, &plan.text, word.trailing)
+            // A shared HWND cannot identify a browser field. Only an editable
+            // range bound to the exact element can handle those surfaces.
+            if unsafe { self.field.element.CurrentNativeWindowHandle() }.ok()
+                != Some(self.field.hwnd)
+                || !range::plain_word(self.field, selection, word.text)?
             {
-                return self.replace_batch(fresh, word, &plan.text, trace, flow);
+                return self.replace_range(fresh, word, &plan.text, trace, flow);
             }
             return self.replace_value(fresh, selection, word, &plan.text, trace, flow);
         }
+        if self.field.native {
+            return self.replace_native(fresh, word, plan, trace, flow);
+        }
         let gate = EDIT.begin()?;
         self.request.current()?;
-        if let Some(pos) = fresh.native {
-            trace.stage = Stage::NativeEdit;
-            // EM_GETSEL is synchronous on the exact HWND. No UIA round trip
-            // between selecting a native word and EM_REPLACESEL.
-            replace(
-                self.field.hwnd,
-                pos,
-                word.trailing as u32,
-                plan,
-                |selected| {
+        let window = self.field.office.as_ref().ok_or(Reason::NoRange)?;
+        trace.stage = Stage::OfficeSelect;
+        let mut dispatched = false;
+        let result = (|| {
+            flow.dispatch(Operation::Select)?;
+            unsafe {
+                selection
+                    .Select()
+                    .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
+            }
+            self.wait(flow, || {
+                fresh.selection_ready(self.field, selection, word.text)
+            })?;
+            flow.confirmed(Operation::Write)?;
+            window.replace(
+                word.text,
+                &plan.text,
+                flow,
+                |flow| {
+                    self.current()?;
+                    confirm_selection(self.field, selection, word.text)?;
                     self.request.current()?;
-                    if selected {
-                        gate.commit()?;
-                        flow.dispatch(Operation::Write)?;
-                    }
+                    gate.commit()?;
+                    flow.dispatch(Operation::Write)?;
+                    dispatched = true;
+                    trace.stage = Stage::OfficeWrite;
                     Ok(())
                 },
-                || self.request.unchanged_input() == Ok(self.field.hwnd),
-            )?;
-        } else {
-            let window = self.field.office.as_ref().ok_or(Reason::NoRange)?;
-            trace.stage = Stage::OfficeSelect;
-            let mut dispatched = false;
-            let result = (|| {
-                flow.dispatch(Operation::Select)?;
-                unsafe {
-                    selection
-                        .Select()
-                        .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
-                }
-                self.wait(flow, || {
-                    fresh.selection_ready(self.field, selection, word.text)
-                })?;
-                flow.confirmed(Operation::Write)?;
-                window.replace(
-                    word.text,
-                    &plan.text,
-                    flow,
-                    |flow| {
-                        self.current()?;
-                        confirm_selection(self.field, selection, word.text)?;
-                        self.request.current()?;
-                        gate.commit()?;
-                        flow.dispatch(Operation::Write)?;
-                        dispatched = true;
-                        trace.stage = Stage::OfficeWrite;
-                        Ok(())
-                    },
-                    || self.current(),
-                )
-            })();
-            if let Err(reason) = result {
-                if !dispatched {
-                    let _ = self.cancel_selection(fresh, selection, word.text);
-                }
-                return Err(reason);
+                || self.current(),
+            )
+        })();
+        if let Err(reason) = result {
+            if !dispatched {
+                let _ = self.cancel_selection(fresh, selection, word.text);
             }
+            return Err(reason);
         }
         trace.stage = Stage::VerifyEdit;
         let after = self.inserted(selection, word, &plan.text, flow)?;
@@ -214,7 +192,7 @@ impl Edit<'_> {
             trace.stage = Stage::RestoreCaret;
             flow.confirmed(Operation::Restore)?;
             flow.dispatch(Operation::Restore)?;
-            let target = after.restore(self.field, word.trailing)?;
+            let target = after.restore(word.trailing)?;
             self.wait(flow, || {
                 let restored = Position::capture(self.field, self.limit)?;
                 if restored.same_ui_position(&after) {
@@ -226,6 +204,59 @@ impl Edit<'_> {
                 Ok(Some(()))
             })?;
         }
+        Ok(gate)
+    }
+
+    fn replace_native(
+        &self,
+        fresh: &Position,
+        word: &Word,
+        plan: &Replacement,
+        trace: &mut Progress,
+        flow: &mut Flow,
+    ) -> Result<Selection<'static>, Reason> {
+        let pos = fresh.native.ok_or(Reason::NoRange)?;
+        let gate = EDIT.begin()?;
+        self.request.current()?;
+        trace.stage = Stage::NativeEdit;
+        let range = native::Range::open(self.field.hwnd, pos, word)?;
+        let text = windows::core::BSTR::from(plan.text.as_str());
+        self.current()?;
+        fresh.check_caret(self.field)?;
+        range.verify(word.text)?;
+        self.current()?;
+        gate.commit()?;
+        flow.dispatch(Operation::Write)?;
+        range.write(&text)?;
+        // TOM may collapse the caret at the start of the replacement.
+        // Only move a collapsed caret after proving the new text.
+        trace.stage = Stage::VerifyEdit;
+        self.current()?;
+        let hwnd = self.field.hwnd;
+        let actual = super::selection(hwnd)?;
+        if actual != (pos, pos) {
+            if actual.0 != actual.1 || !range.at_boundary(actual.0) {
+                return Err(Reason::StaleRequest);
+            }
+            native::Range::open(hwnd, pos, word)?.verify(&plan.text)?;
+            self.current()?;
+            if EDIT.collision() != crate::selection::Collision::None
+                || super::selection(hwnd)? != actual
+            {
+                return Err(Reason::StaleRequest);
+            }
+            self.request.current()?;
+            trace.stage = Stage::RestoreCaret;
+            flow.confirmed(Operation::Restore)?;
+            flow.dispatch(Operation::Restore)?;
+            set_caret(hwnd, pos)?;
+        }
+        let after = self.capture()?;
+        if after.native != Some(pos) || !after.snapshot.confirms_restored(word, &plan.text) {
+            return Err(Reason::EditFailed(0));
+        }
+        after.check_caret(self.field)?;
+        self.current()?;
         Ok(gate)
     }
 
@@ -269,61 +300,6 @@ impl Edit<'_> {
         Ok(())
     }
 
-    fn replace_batch(
-        &self,
-        before: &Position,
-        word: &Word,
-        replacement: &str,
-        trace: &mut Progress,
-        flow: &mut Flow,
-    ) -> Result<Selection<'static>, Reason> {
-        trace.stage = Stage::BatchPrepare;
-        let current = self.capture()?;
-        if !current.matches(before)
-            || unsafe { self.field.element.CurrentControlType() }.ok()
-                != Some(UIA_EditControlTypeId)
-        {
-            return Err(Reason::StaleRequest);
-        }
-        let target = current.word_range(word, self.field)?;
-        if unsafe { target.GetChildren().and_then(|children| children.Length()) }.ok() != Some(0) {
-            return Err(Reason::NoRange);
-        }
-        self.current()?;
-        current.check_caret(self.field)?;
-        trace.stage = Stage::BatchDispatch;
-        let gate =
-            flow.batch(|| crate::batch::post(self.request, word.text, replacement, word.trailing))?;
-        trace.stage = Stage::BatchReadback;
-        // Only read after dispatch. UIA can expose a transient selection
-        // or a partial sequence before the target drains its input queue.
-        self.wait(flow, || {
-            match Position::capture(self.field, self.limit) {
-                Ok(pos) if pos.snapshot.confirms_restored(word, replacement) => {
-                    trace.stage = Stage::BatchCaret;
-                    self.current()?;
-                    pos.check_caret(self.field)?;
-                }
-                Err(Reason::SelectedRange) if word.trailing == 0 => {
-                    if !range::selected_completion(
-                        self.field,
-                        &before.snapshot,
-                        replacement,
-                        self.limit,
-                    )? {
-                        return Ok(None);
-                    }
-                    trace.stage = Stage::BatchCaret;
-                    self.current()?;
-                }
-                Ok(_) | Err(Reason::SelectedRange | Reason::NoRange) => return Ok(None),
-                Err(reason) => return Err(reason),
-            }
-            Ok(Some(()))
-        })?;
-        Ok(gate)
-    }
-
     fn replace_range(
         &mut self,
         before: &Position,
@@ -332,24 +308,7 @@ impl Edit<'_> {
         trace: &mut Progress,
         flow: &mut Flow,
     ) -> Result<Selection<'static>, Reason> {
-        let editor = match ia2::Editor::focused(self.field, trace) {
-            Ok(editor) => editor,
-            Err(Reason::RangeEditUnavailable)
-                if crate::batch::enabled()
-                    && matches!(
-                        trace.stage,
-                        Stage::RangeBridge
-                            | Stage::RangeBridgeIdentity
-                            | Stage::RangeText
-                            | Stage::RangeEditable
-                            | Stage::RangeClient
-                            | Stage::RangeFocus
-                    ) =>
-            {
-                return self.replace_batch(before, word, replacement, trace, flow);
-            }
-            Err(reason) => return Err(reason),
-        };
+        let editor = ia2::Editor::focused(self.field, trace)?;
         trace.stage = Stage::RangeCommit;
         let span = editor.span(&before.snapshot, word, self.limit)?;
         let current = self.capture()?;

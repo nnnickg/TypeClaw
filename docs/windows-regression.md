@@ -21,21 +21,22 @@ physical keys. Leave the console open. No installation is required.
 3. Right-click the test tray icon to stop. Record the label, first failing
    stage and outcome for each field. Clear drafts and restart the installed agent.
 
-### Keyboard range checks
+### Editor-bound range checks
 
-Run these tests in disposable fields with the default settings. Set
-`TYPECLAW_RANGE_BATCH=0` to compare with the keyboard fallback disabled.
-The agent tries one ordered batch of arrow movement, Shift selection, Unicode
-input and caret movement when a range writer is unavailable. It also uses
-this path for eligible single words in plain UIA fields to avoid calling
-`SetValue`. The choice is made before any write. This assumes
-ordinary left-to-right navigation. Custom key handling, partial delivery or
-a focus change during delivery can produce unintended edits. Input batching
-does not provide rollback. Check text, formatting, caret and Undo manually.
-For the ignored Chromium test also set `TYPECLAW_SCRATCH_CHROME=1` and leave
-the keyboard and mouse idle. A skipped range write fails this experiment.
+Use disposable controls and an English source. In a classic Edit containing
+`port`, pause the worker after validation and press physical X. Verify
+`portx` with no selection. Without a Text Object Model range, expect
+`range_edit_unavailable` and no change to the text, Undo stack or layout.
+In RichEdit, verify the replacement, collapsed caret, target HKL and one
+Undo restoring the original. Also check an interior caret.
 
-With the keyboard fallback and scratch profile enabled, `TYPECLAW_SCRATCH_LAYOUT=1` adds two third-word
+Run the ignored `chromium_provider` test with `TYPECLAW_SCRATCH_CHROME=1`.
+The focus case moves from `port` to `SAFE` in the same window after validation.
+Both values must survive. Shared-window fields require a verified IA2 writer.
+Without one, expect an unchanged field. Global keyboard replacement is disabled
+even if the old environment setting is present.
+
+With the scratch profile enabled, `TYPECLAW_SCRATCH_LAYOUT=1` adds two third-word
 tests and a single-word test where the first letter precedes observation
 and the remaining letters arrive after an idle interval. Set `TYPECLAW_TEST_AUTO` to the same dummy prefix and suffix used
 by the physical test. The scratch editor uses the configured language pack
@@ -67,7 +68,7 @@ contents, window handles and timestamps.
 | RangeSimpleChild / RangeClient / RangeFocus | No independent accessible object for this editor. Parent edits are prohibited. |
 | RangeBridge / RangeBridgeIdentity | The focused MSAA object could not be mapped back to the same UIA field. The two interface flags describe only the candidate object. |
 | RangeText / RangeEditable / RangeIdentity | Missing IA2 reading or editing interface, or the interfaces have different COM identities. No write. |
-| BatchPrepare / BatchDispatch / BatchReadback / BatchCaret | Keyboard fallback. Recheck the range, submit one input batch and verify text, context and caret. Never retry a write. |
+| NativeEdit | Request an independent range from the native control. Skip unsupported editors. |
 | RangeCommit / RangeWrite / RangeReadback | Cross-check the provider offsets and UIA caret, replace one interval, then verify the result and surrounding text |
 | ValuePattern / ValueExtent / ValueCompare | No safe setter, target is not the whole field, or the value differs from the word |
 | ValueIdentity | A post-write HWND change requires the same root, process, thread, nested windows, UIA element and owner, then a fresh field safety check. Unknown identity stops recovery. |
@@ -86,12 +87,9 @@ sample (`Snapshot`), and a conversion without a unique mapping (`Ambiguous`).
 of the layout. Compare `requested`, `observed` and `confirmed` on that line
 with `next_hkl` on the matching `NextTyping` line. This one-shot sample
 uses the first mapped typing key without a shortcut modifier. A standalone
-modifier or space cannot consume it. A new switch supersedes an unused sample. For keyboard batches the watch starts at admission,
-before UIA readback. `arrival_hkl` is the focused thread layout at hook entry.
+modifier or space cannot consume it. A new switch supersedes an unused sample. `arrival_hkl` is the focused thread layout at hook entry.
 `next_hkl` is the layout after input coordination and before passing the key on.
-`guard_us` measures time around coordination in microseconds. A key arriving
-during a committed batch can wait up to the 150 ms readback budget. Ordinary
-typing and native controls do not use this longer collision deadline.
+`guard_us` measures time around coordination in microseconds.
 `same_window_during_wait` compares both the focus window and thread. `after_confirmation=false` means the key arrived before the worker
 confirmed a switch or the switch never confirmed. Compare `same_hwnd` and
 `same_thread` as well. A browser can share these across fields.
@@ -117,7 +115,7 @@ string. Check the final stage and result even when the container passed.
 
 To isolate the class rule in Chrome, use the last two fixtures in
 `windows-fields.html`. In each, type `port` and tap Left Alt. The ordinary
-composer should convert. The embedded prompt fixture must keep `port` and
+composer should reach range discovery if allowed. The embedded prompt fixture must keep `port` and
 the original source. Check the marker in each report. A browser that omits
 the class from its accessibility tree cannot verify that rule.
 
@@ -129,8 +127,8 @@ means the same UIA element temporarily reported no keyboard focus.
 An unverified focus, value or selection never authorizes a second write.
 
 The UI Automation value setter requires the entire verified word to equal the
-field value. Fields with other content need a verified range writer or the
-keyboard fallback. If neither is available, the edit is skipped.
+field value and the element to own the focused HWND. Other fields need a
+verified range writer. If none is available, the edit is skipped.
 An unchanged word is a miss. A timed-out provider may complete late.
 Undo grouping depends on the editor.
 

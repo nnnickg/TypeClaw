@@ -1,6 +1,7 @@
 mod field;
 mod flow;
 mod ia2;
+mod native;
 mod office;
 mod range;
 mod transaction;
@@ -26,7 +27,7 @@ use windows::{
         System::Threading::*,
         UI::{
             Accessibility::*,
-            Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL, EM_SETSEL},
+            Controls::{EM_GETPASSWORDCHAR, EM_GETSEL, EM_SETSEL},
             WindowsAndMessaging::*,
         },
     },
@@ -79,8 +80,7 @@ fn editable(hwnd: HWND) -> Option<()> {
     }
 }
 
-// These edit messages are below WM_USER. Windows marshals the buffers to the
-// target process. A timeout is ambiguous, so never retry a write.
+// Windows marshals EM_GETSEL buffers across processes.
 unsafe fn edit_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Result<(), Reason> {
     unsafe { SetLastError(ERROR_SUCCESS) };
     let sent =
@@ -108,70 +108,8 @@ fn selection(hwnd: HWND) -> Result<(u32, u32), Reason> {
         .ok_or(Reason::EditFailed(0))
 }
 
-fn select(hwnd: HWND, start: u32, end: u32) -> Result<(), Reason> {
-    unsafe {
-        edit_message(
-            hwnd,
-            EM_SETSEL,
-            WPARAM(start as usize),
-            LPARAM(end as isize),
-        )
-    }
-}
-
-fn replace(
-    hwnd: HWND,
-    caret: u32,
-    trailing: u32,
-    plan: &Replacement,
-    mut current: impl FnMut(bool) -> Result<(), Reason>,
-    mut unchanged_input: impl FnMut() -> bool,
-) -> Result<(), Reason> {
-    let end = caret.checked_add(trailing).ok_or(Reason::EditFailed(0))?;
-    let start = u32::try_from(plan.delete)
-        .ok()
-        .and_then(|n| end.checked_sub(n))
-        .ok_or(Reason::EditFailed(0))?;
-    let text: Vec<u16> = plan.text.encode_utf16().chain([0]).collect();
-    if text.len() != plan.delete + 1 || text[..plan.delete].contains(&0) {
-        return Err(Reason::EditFailed(0));
-    }
-    editable(hwnd).ok_or(Reason::EditorRejected)?;
-    if selection(hwnd)? != (caret, caret) {
-        return Err(Reason::StaleRequest);
-    }
-    current(false)?;
-    select(hwnd, start, end)?;
-    if selection(hwnd)? != (start, end) {
-        return Err(Reason::EditFailed(0));
-    }
-    if let Err(reason) = current(true) {
-        // Only undo our own selection before dispatch. Never roll back a
-        // delivered or timed-out write, or move a selection made by the user.
-        if unchanged_input()
-            && editable(hwnd).is_some()
-            && selection(hwnd) == Ok((start, end))
-            && unchanged_input()
-        {
-            select(hwnd, caret, caret)?;
-        }
-        return Err(reason);
-    }
-    if selection(hwnd)? != (start, end) || !unchanged_input() {
-        return Err(Reason::StaleRequest);
-    }
-    // One undoable edit, addressed to the verified control. No VK_PACKET queue.
-    unsafe {
-        edit_message(
-            hwnd,
-            EM_REPLACESEL,
-            WPARAM(1),
-            LPARAM(text.as_ptr() as isize),
-        )?;
-    }
-    (selection(hwnd)? == (end, end))
-        .then_some(())
-        .ok_or(Reason::EditFailed(0))
+fn set_caret(hwnd: HWND, pos: u32) -> Result<(), Reason> {
+    unsafe { edit_message(hwnd, EM_SETSEL, WPARAM(pos as usize), LPARAM(pos as isize)) }
 }
 
 #[derive(Default)]
@@ -383,7 +321,6 @@ impl Session {
                     .ok_or(Reason::NoCorrectionPlan(request.hkl))?;
             }
             let _selection = applied?;
-            let batch = trace.stage == Stage::BatchCaret;
             trace.replaced = edited;
             trace.stage = Stage::BeforeLayout;
             edit.current()?;
@@ -403,11 +340,7 @@ impl Session {
                 observed: None,
                 confirmed: None,
             });
-            // Batch admission armed this before the edit became visible.
-            // Re-arming here could report the second key as the first.
-            if !batch {
-                crate::stages::watch(request.generation);
-            }
+            crate::stages::watch(request.generation);
             // The OS may change HKL before the worker sees confirmation.
             // Only the menu hint spans that gap. Edit authorization never does.
             if target != request.hkl {
@@ -492,7 +425,7 @@ mod tests {
     };
     use windows::core::w;
 
-    fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
+    pub(super) fn fixture() -> Result<(Engine, Pair), Box<dyn std::error::Error>> {
         let bundle = LanguageBundle::embedded()?;
         let source = |id, layout| {
             let mut m = [0; MAP_LEN];
@@ -678,227 +611,6 @@ mod tests {
                 DestroyWindow(hwnd)?;
                 assert_eq!(accepted, allowed);
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn late_prefix_cancellation_leaves_all_physical_input_and_no_selection()
-    -> windows::core::Result<()> {
-        unsafe {
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                w!("EDIT"),
-                w!("ghsd"),
-                WS_POPUP,
-                0,
-                0,
-                240,
-                25,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            let plan = Replacement {
-                target: Layout::Secondary,
-                delete: 4,
-                text: "прив".into(),
-                inverse_text: "ghsd".into(),
-                trailing: 0,
-            };
-            assert_eq!(select(hwnd, 4, 4), Ok(()));
-            let result = replace(
-                hwnd,
-                4,
-                0,
-                &plan,
-                |selected| {
-                    if selected {
-                        Err(Reason::StaleRequest)
-                    } else {
-                        Ok(())
-                    }
-                },
-                || true,
-            );
-            assert_eq!(result, Err(Reason::StaleRequest));
-            assert_eq!(selection(hwnd), Ok((4, 4)));
-            for key in b"bn" {
-                SendMessageW(hwnd, WM_CHAR, Some(WPARAM(*key as usize)), Some(LPARAM(1)));
-            }
-            let mut buf = [0; 32];
-            let len = GetWindowTextW(hwnd, &mut buf);
-            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "ghsdbn");
-            assert_eq!(selection(hwnd), Ok((6, 6)));
-            let plan = Replacement {
-                target: Layout::Secondary,
-                delete: 6,
-                text: "привіт".into(),
-                inverse_text: "ghsdbn".into(),
-                trailing: 0,
-            };
-            assert_eq!(replace(hwnd, 6, 0, &plan, |_| Ok(()), || true), Ok(()));
-            let len = GetWindowTextW(hwnd, &mut buf);
-            assert_eq!(String::from_utf16_lossy(&buf[..len as usize]), "привіт");
-            assert_eq!(selection(hwnd), Ok((6, 6)));
-            // Never erase an intervening user selection, even in the same HWND.
-            let _ = replace(
-                hwnd,
-                6,
-                0,
-                &plan,
-                |selected| {
-                    if selected {
-                        select(hwnd, 1, 3)?;
-                        return Err(Reason::StaleRequest);
-                    }
-                    Ok(())
-                },
-                || true,
-            );
-            assert_eq!(selection(hwnd), Ok((1, 3)));
-            // A click can reselect the identical range during the final read.
-            assert_eq!(select(hwnd, 6, 6), Ok(()));
-            let mut checks = 0;
-            let result = replace(
-                hwnd,
-                6,
-                0,
-                &plan,
-                |selected| {
-                    if selected {
-                        Err(Reason::StaleRequest)
-                    } else {
-                        Ok(())
-                    }
-                },
-                || {
-                    checks += 1;
-                    if checks == 2 {
-                        assert_eq!(select(hwnd, 0, 6), Ok(()));
-                        return false;
-                    }
-                    true
-                },
-            );
-            assert_eq!(result, Err(Reason::StaleRequest));
-            assert_eq!(checks, 2);
-            assert_eq!(selection(hwnd), Ok((0, 6)));
-            DestroyWindow(hwnd)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn replaces_only_the_verified_range_and_supports_undo() -> windows::core::Result<()> {
-        use windows::Win32::UI::Controls::EM_UNDO;
-        unsafe {
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                w!("EDIT"),
-                w!("prefix port suffix"),
-                WS_POPUP,
-                0,
-                0,
-                240,
-                25,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            let plan = Replacement {
-                target: Layout::Secondary,
-                delete: 4,
-                text: "зщке".into(),
-                inverse_text: "port".into(),
-                trailing: 0,
-            };
-            assert!(select(hwnd, 11, 11).is_ok());
-            assert_eq!(
-                replace(hwnd, 3, 0, &plan, |_| Ok(()), || true),
-                Err(Reason::EditFailed(0))
-            );
-            assert_eq!(
-                replace(hwnd, 10, 0, &plan, |_| Ok(()), || true),
-                Err(Reason::StaleRequest)
-            );
-            let mut checks = 0;
-            assert_eq!(
-                replace(
-                    hwnd,
-                    11,
-                    0,
-                    &plan,
-                    |_| {
-                        checks += 1;
-                        (checks == 1).then_some(()).ok_or(Reason::FocusChanged)
-                    },
-                    || false
-                ),
-                Err(Reason::FocusChanged)
-            );
-            assert_eq!(selection(hwnd), Ok((7, 11)));
-            assert!(select(hwnd, 11, 11).is_ok());
-            // The final EM_GETSEL can return our range after input changed.
-            assert_eq!(
-                replace(hwnd, 11, 0, &plan, |_| Ok(()), || false),
-                Err(Reason::StaleRequest)
-            );
-            assert_eq!(selection(hwnd), Ok((7, 11)));
-            assert!(select(hwnd, 11, 11).is_ok());
-            assert!(replace(hwnd, 11, 0, &plan, |_| Ok(()), || true).is_ok());
-            let read = || {
-                let mut buf = [0; 64];
-                let len = GetWindowTextW(hwnd, &mut buf);
-                String::from_utf16_lossy(&buf[..len as usize])
-            };
-            assert_eq!(read(), "prefix зщке suffix");
-            SendMessageW(hwnd, EM_UNDO, None, None);
-            assert_eq!(read(), "prefix port suffix");
-            assert!(select(hwnd, 9, 9).is_ok());
-            assert!(replace(hwnd, 9, 2, &plan, |_| Ok(()), || true).is_ok());
-            assert_eq!(read(), "prefix зщке suffix");
-            SendMessageW(hwnd, EM_UNDO, None, None);
-            assert_eq!(read(), "prefix port suffix");
-
-            let (mut engine, pair) = fixture().map_err(|_| E_FAIL)?;
-            for (initial, caret, original, trailing, result) in [
-                (w!("ghsdbn,ghsdbn"), 11, "ghsdbn", 2, "ghsdbn,привіт"),
-                (
-                    w!("#[derive(Debug, PartialEq, Eq)]"),
-                    20,
-                    "PartialEq",
-                    5,
-                    "#[derive(Debug, ЗфкешфдУй, Eq)]",
-                ),
-            ] {
-                SetWindowTextW(hwnd, initial)?;
-                let before = read();
-                assert!(select(hwnd, caret, caret).is_ok());
-                let mut typing = Typing::default();
-                typing.bind(&mut engine, 1, Some(pair.clone()));
-                typing.observe(&mut engine, Action::Arm);
-                typing.observe(&mut engine, Action::Manual);
-                let sample = typeclaw_core::edit::Snapshot::from_utf16(
-                    &before.encode_utf16().collect::<Vec<_>>(),
-                    caret as usize,
-                )
-                .ok_or(E_FAIL)?;
-                let word = typing
-                    .prepare(&engine, &sample, false)
-                    .map_err(|_| E_FAIL)?;
-                let plan = typing.submit().ok_or(E_FAIL)?;
-                assert_eq!((word.text, plan.trailing), (original, trailing));
-                assert!(
-                    replace(hwnd, caret, plan.trailing as u32, plan, |_| Ok(()), || true).is_ok()
-                );
-                assert_eq!(read(), result);
-                SendMessageW(hwnd, EM_UNDO, None, None);
-                assert_eq!(read(), before);
-            }
-            DestroyWindow(hwnd)?;
         }
         Ok(())
     }

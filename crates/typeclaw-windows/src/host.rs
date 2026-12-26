@@ -482,6 +482,7 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool, hwnd: HWND) -> Option<Action> {
 
 fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     let injected = key.flags.contains(LLKHF_INJECTED);
+    #[cfg(test)]
     if injected && let Some(block) = crate::batch::filter(key.dwExtraInfo) {
         return block;
     }
@@ -492,9 +493,6 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
     if shift_like(vk) {
         if vk == VK_CAPITAL {
             CAPS.with_borrow_mut(|state| state.update(down));
-        }
-        if !injected && vk == VK_LSHIFT {
-            crate::batch::physical_shift(down);
         }
         ALT.with_borrow_mut(AltTap::cancel);
         return false;

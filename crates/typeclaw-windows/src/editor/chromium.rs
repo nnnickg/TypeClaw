@@ -1,5 +1,4 @@
-// Disposable profiles only. The batch experiment additionally requires an
-// explicit local opt-in before sending input to the foreground scratch field.
+// Disposable profiles only. Generated typing is restricted to opt-in fixtures.
 use super::*;
 use std::{
     env, fs,
@@ -18,7 +17,8 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("set TYPECLAW_SCRATCH_CHROME=1 to launch a disposable Chrome profile".into());
     }
-    let _hook = if crate::batch::enabled() {
+    let scratch = env::var("TYPECLAW_SCRATCH_LAYOUT").as_deref() == Ok("1");
+    let _hook = if scratch {
         if env::var("TYPECLAW_SCRATCH_CHROME").as_deref() != Ok("1") {
             return Err("keyboard fixture requires explicit local opt-in".into());
         }
@@ -40,6 +40,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
     };
     let ui = unsafe { crate::host::automation_client().map_err(|e| e.to_string())? };
     for (label, value, offset) in [
+        ("focus", "port", 4),
         ("idle-layout", "", 0),
         ("manual-layout", "", 0),
         ("auto-layout", "", 0),
@@ -50,13 +51,21 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
         ("end", "port", 4),
         ("middle", "port", 3),
     ] {
-        if label == "sequence" && !crate::batch::enabled() {
+        if label == "sequence" && !scratch {
             continue;
         }
         let path = root.join(format!("{label}.html"));
-        if label.ends_with("-layout") {
-            if !crate::batch::enabled() || env::var("TYPECLAW_SCRATCH_LAYOUT").as_deref() != Ok("1")
-            {
+        if label == "focus" {
+            fs::write(
+                &path,
+                r#"<!doctype html><title>TypeClaw scratch</title>
+            <input id="a" aria-label="TypeClaw scratch" value="port">
+            <input id="b" aria-label="Second scratch" value="SAFE">
+            <button onclick="b.focus()">Switch scratch</button>
+            <script>a.focus();a.setSelectionRange(4,4)</script>"#,
+            )?;
+        } else if label.ends_with("-layout") {
+            if !scratch {
                 continue;
             }
             let html = if label == "idle-layout" {
@@ -119,6 +128,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
         let mut browser = Command::new(&chrome)
             .arg(format!("--user-data-dir={}", root.join(label).display()))
             .args([
+                "--force-renderer-accessibility",
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
@@ -138,7 +148,16 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 && unsafe { element.CurrentName() }.is_ok_and(|n| n == "TypeClaw scratch")
                 && unsafe { element.CurrentControlType() }.ok() == Some(UIA_EditControlTypeId)
             {
-                break Some(hwnd);
+                if label == "focus" {
+                    // Establish the browser's accessibility focus anchor before arming.
+                    unsafe { element.SetFocus() }.map_err(|e| e.to_string())?;
+                }
+                // Wait for Chrome to finish moving focus from the frame to
+                // its renderer before recording the initial HWND.
+                std::thread::sleep(Duration::from_millis(350));
+                if crate::host::focus() == Some(hwnd) {
+                    break Some(hwnd);
+                }
             }
             if ready.elapsed() > Duration::from_secs(10) {
                 break None;
@@ -179,8 +198,7 @@ fn chromium_provider() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     11 - offset
                 },
-                value != "port",
-                label == "sequence",
+                label,
             ),
             (None, _) => Err("no verified scratch browser focus".into()),
             (_, None) => Err("could not verify scratch browser elevation".into()),
@@ -207,9 +225,10 @@ fn run_case(
     config: &ResolvedHostConfig,
     layouts: &Layouts,
     trailing: usize,
-    extra: bool,
-    sequence: bool,
+    label: &str,
 ) -> Result<(), String> {
+    let sequence = label == "sequence";
+    let extra = !matches!(label, "end" | "middle" | "focus");
     let mut fields = field::Contexts::default();
     // Repeated interior toggles exercise asynchronous caret restoration.
     let mut prefix = String::from("before ");
@@ -255,9 +274,76 @@ fn run_case(
                 target: Layout::Secondary,
             };
             let verified = edit.revalidate(&before, &word, &plan, &mut trace)?;
-            let applied = edit.apply(verified, &word, &plan, &mut trace, &mut edit.flow());
-            if extra
-                && !crate::batch::enabled()
+            let mut flow = edit.flow();
+            if label == "focus" {
+                let first = &edit.field.element;
+                let second = unsafe {
+                    ui.ControlViewWalker()
+                        .and_then(|w| w.GetNextSiblingElement(first))
+                }
+                .map_err(|_| Reason::ElementUnavailable)?;
+                let value = |element: &IUIAutomationElement| unsafe {
+                    element
+                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .and_then(|p| p.CurrentValue())
+                        .map_err(|_| Reason::NoRange)
+                };
+                let first = first.clone();
+                if value(&first)? != "port"
+                    || value(&second)? != "SAFE"
+                    || !unsafe { second.CurrentName() }.is_ok_and(|n| n == "Second scratch")
+                {
+                    return Err(Reason::NoRange);
+                }
+                // Use the page's own focus() so UIA SetFocus cannot change
+                // the native window anchor and mask the same-HWND race.
+                unsafe {
+                    let button = ui
+                        .ControlViewWalker()
+                        .and_then(|w| w.GetNextSiblingElement(&second))
+                        .map_err(|_| Reason::ElementUnavailable)?;
+                    if !button
+                        .CurrentName()
+                        .is_ok_and(|name| name == "Switch scratch")
+                    {
+                        return Err(Reason::ElementChanged);
+                    }
+                    button
+                        .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                        .and_then(|p| p.Invoke())
+                        .map_err(|_| Reason::FocusUnavailable)?;
+                }
+                crate::readback::wait(
+                    Reason::FocusUnavailable,
+                    || {
+                        let focused = unsafe {
+                            ui.GetFocusedElement()
+                                .and_then(|now| ui.CompareElements(&now, &second))
+                        }
+                        .map_err(|_| Reason::ElementUnavailable)?;
+                        Ok(focused.as_bool().then_some(()))
+                    },
+                    std::thread::sleep,
+                )?;
+                // The HWND, generation and layout still match. Only the field changed.
+                crate::readback::wait(
+                    Reason::WindowChanged,
+                    || Ok((crate::host::focus() == Some(edit.field.hwnd)).then_some(())),
+                    std::thread::sleep,
+                )?;
+                edit.request.current()?;
+                let result = edit.apply(verified, &word, &plan, &mut trace, &mut flow);
+                if !matches!(result, Err(Reason::ElementChanged)) || flow.write_dispatched() {
+                    return Err(Reason::EditFailed(0));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                if value(&first)? != "port" || value(&second)? != "SAFE" {
+                    return Err(Reason::EditFailed(0));
+                }
+                return Ok(false);
+            }
+            let applied = edit.apply(verified, &word, &plan, &mut trace, &mut flow);
+            if !flow.write_dispatched()
                 && matches!(applied, Err(Reason::RangeEditUnavailable))
                 && edit.capture()?.matches(&before)
             {
@@ -265,9 +351,6 @@ fn run_case(
                 return Ok(false);
             }
             let _guard = applied?;
-            if !extra && crate::batch::enabled() && trace.stage != Stage::BatchCaret {
-                return Err(Reason::EditFailed(0));
-            }
             if extra {
                 let doc = unsafe {
                     edit.field

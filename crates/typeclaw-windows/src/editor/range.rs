@@ -203,59 +203,6 @@ pub(super) fn entire_word(
     field.writable(&doc)
 }
 
-// Only for post-write readback. Leave the provider's new selection alone.
-pub(super) fn selected_completion(
-    field: &Field,
-    before: &Snapshot,
-    replacement: &str,
-    limit: i32,
-) -> Result<bool, Reason> {
-    if !before.at_unclipped_end(limit as usize) {
-        return Ok(false);
-    }
-    let suffix = selected(&field.pattern)?;
-    if collapsed(&suffix)? {
-        return Ok(false);
-    }
-    let doc = unsafe { field.pattern.DocumentRange() }.map_err(|_| Reason::NoRange)?;
-    if compare(&suffix, END, &doc, END)? != 0
-        || compare(&suffix, START, &doc, START)? <= 0
-        || unsafe { doc.GetChildren().and_then(|c| c.Length()) }.ok() != Some(0)
-    {
-        return Ok(false);
-    }
-    field.writable(&doc)?;
-    if let Ok(pattern) = unsafe {
-        field
-            .element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
-    } {
-        let mut active = Default::default();
-        let caret = unsafe { pattern.GetCaretRange(&mut active) }.map_err(|_| Reason::NoRange)?;
-        if !active.as_bool() || !collapsed(&caret)? || compare(&caret, START, &suffix, START)? != 0
-        {
-            return Ok(false);
-        }
-    }
-    let extra = read(&suffix, limit - 1)?;
-    let value = read(&doc, 2 * limit)?;
-    if !value.ends_with(&extra)
-        || !before.confirms_completion(replacement, &value, extra.encode_utf16().count())
-    {
-        return Ok(false);
-    }
-    let current = selected(&field.pattern)?;
-    let fresh = unsafe { field.pattern.DocumentRange() }.map_err(|_| Reason::NoRange)?;
-    if !same_range(&current, &suffix)
-        || compare(&current, END, &fresh, END)? != 0
-        || read(&current, limit - 1)? != extra
-        || read(&fresh, 2 * limit)? != value
-    {
-        return Err(Reason::StaleRequest);
-    }
-    Ok(true)
-}
-
 pub(super) enum Observation {
     Caret(Position),
     Selected(String),
@@ -536,29 +483,17 @@ impl Position {
         unsafe { self.point.Select().map_err(|_| Reason::EditFailed(0)) }
     }
 
-    pub fn restore(
-        &self,
-        field: &Field,
-        trailing: usize,
-    ) -> Result<IUIAutomationTextRange, Reason> {
+    pub fn restore(&self, trailing: usize) -> Result<IUIAutomationTextRange, Reason> {
         let point = moved(&self.point, trailing as i32, 0)?;
         unsafe {
             point
                 .MoveEndpointByRange(END, &point, START)
                 .map_err(|_| Reason::NoRange)?;
         }
-        if let Some(end) = self.native {
-            let caret = end.checked_sub(trailing as u32).ok_or(Reason::NoRange)?;
-            select(field.hwnd, caret, caret)?;
-            if selection(field.hwnd)? != (caret, caret) {
-                return Err(Reason::EditFailed(0));
-            }
-        } else {
-            unsafe {
-                point
-                    .Select()
-                    .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
-            }
+        unsafe {
+            point
+                .Select()
+                .map_err(|e| Reason::EditFailed(e.code().0 as u32))?;
         }
         Ok(point)
     }

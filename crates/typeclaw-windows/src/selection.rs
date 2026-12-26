@@ -140,6 +140,7 @@ impl Selection<'_> {
         self.admit(WRITING)
     }
 
+    #[cfg(test)]
     pub fn commit_batch(&self) -> Result<(), Reason> {
         self.admit(BATCH)
     }

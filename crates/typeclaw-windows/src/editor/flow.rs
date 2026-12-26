@@ -35,17 +35,6 @@ impl Flow {
         }
     }
 
-    // A stale batch is rejected by the hook before the first event.
-    // A transport error, in contrast, may have delivered input.
-    pub fn batch<T>(&mut self, post: impl FnOnce() -> Result<T, Reason>) -> Result<T, Reason> {
-        self.dispatch(Operation::Write)?;
-        let result = post();
-        if matches!(result, Err(Reason::StaleRequest)) {
-            self.write_dispatched = false;
-        }
-        result
-    }
-
     // Require the specific next command. An incomplete write can never
     // transition directly to layout selection.
     pub fn confirmed(&mut self, next: Operation) -> Result<(), Reason> {
@@ -160,14 +149,4 @@ fn shared_edit_contract() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(tested > 0);
     Ok(())
-}
-
-#[test]
-fn only_rejected_batches_can_resume_the_original_word() {
-    for (reason, dispatched) in [(Reason::StaleRequest, false), (Reason::EditFailed(0), true)] {
-        let mut flow = Flow::new(false);
-        assert_eq!(flow.batch(|| Err::<(), _>(reason)), Err(reason));
-        flow.end(reason);
-        assert_eq!(flow.write_dispatched(), dispatched);
-    }
 }
