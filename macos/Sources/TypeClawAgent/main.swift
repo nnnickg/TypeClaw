@@ -848,7 +848,7 @@ private final class TypeClawAgent: NSObject {
     }
 
     private func recordFallback(_ status: Int32, _ owner: pid_t?, _ failure: LayoutTrace.FocusFailure?) {
-        accessibilityActivation.recordFallback()
+        accessibilityActivation.recordFallback(appStatus: status, failure: failure)
         layoutTrace?.compareSystem(appStatus: status, owner: owner, failure: failure)
     }
 

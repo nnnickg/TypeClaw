@@ -24,6 +24,50 @@ final class AccessibilityActivationTests: XCTestCase {
         return result
     }
 
+    func testChromiumBrowserAndEmbeddedRuntimeEvidence() {
+        let ext = ["UTTypeIdentifier": "org.chromium.extension"]
+        let shortcut = ["UTTypeIdentifier": "org.chromium.shortcut"]
+        XCTAssertTrue(Activation.advertisesChromium(["ChromiumBaseVersion": "123"]))
+        XCTAssertTrue(Activation.advertisesChromium(["UTExportedTypeDeclarations": [shortcut, ext]]))
+        XCTAssertFalse(Activation.advertisesChromium(["UTImportedTypeDeclarations": [ext, shortcut]]))
+        XCTAssertFalse(Activation.advertisesChromium(["UTExportedTypeDeclarations": [ext]]))
+        XCTAssertFalse(Activation.advertisesChromium(nil))
+    }
+
+    func testVisibleNativeControlDoesNotExhaustDiscoveryForMissingWebEditor() {
+        let activation = Activation()
+        let native = expectation(description: "native control published")
+        let published = expectation(description: "web editor published")
+        var steps: [Activation.Step] = []
+        activation.begin(probe: { step in
+            steps.append(step)
+            if step == .manual { return .next(.enhanced(manualEnabled: false)) }
+            return .refresh
+        }, refresh: {
+            if steps.count == 2 { native.fulfill() } else { published.fulfill() }
+        })
+        wait(for: [native], timeout: 2)
+        activation.stopProbing()
+        let missing = AXError.noValue.rawValue
+        activation.recordFallback(appStatus: missing, failure: .secureField)
+        activation.recordFallback(appStatus: AXError.cannotComplete.rawValue, failure: .lookup(missing))
+        XCTAssertFalse(activation.isProbing)
+        activation.recordFallback(appStatus: missing, failure: .lookup(missing))
+        wait(for: [published], timeout: 2)
+        XCTAssertEqual(steps, [.manual, .enhanced(manualEnabled: false), .enhanced(manualEnabled: false)])
+        activation.recordFallback(appStatus: missing, failure: .lookup(missing))
+        XCTAssertFalse(activation.isProbing)
+    }
+
+    func testDeferredDiscoveryCannotCrossActivation() {
+        let activation = Activation()
+        activation.begin(probe: { _ in .refresh }, refresh: { XCTFail("stale activation") })
+        activation.reset()
+        let missing = AXError.noValue.rawValue
+        activation.recordFallback(appStatus: missing, failure: .lookup(missing))
+        XCTAssertFalse(activation.isProbing)
+    }
+
     func testDelayedTreeRequestsEachFlagOnceThenOnlyReadsFocus() {
         let check = Activation.Step.enhanced(manualEnabled: true)
         XCTAssertEqual(probe(.manual, [], flags: ["AXManualAccessibility"]), .next(check))
@@ -52,7 +96,7 @@ final class AccessibilityActivationTests: XCTestCase {
     func testSystemFallbackRequiresVerificationForTheRestOfTheActivation() {
         let activation = Activation()
         XCTAssertFalse(activation.requiresVerifiedFocus)
-        activation.recordFallback()
+        activation.recordFallback(appStatus: AXError.noValue.rawValue, failure: nil)
         activation.stopProbing()
         XCTAssertTrue(activation.requiresVerifiedFocus)
         activation.reset()

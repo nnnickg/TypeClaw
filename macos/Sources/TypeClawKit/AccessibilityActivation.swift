@@ -6,20 +6,29 @@ import Foundation
 /// to publish focus is read-only and never blocks the event tap.
 public final class AccessibilityActivation {
     private let worker = AccessibilityRefresh()
+    private var deferredProbe: (() -> Void)?
+    var isProbing: Bool { worker.isPending }
     public private(set) var requiresVerifiedFocus = false
 
     public init() {}
 
-    public func recordFallback() {
+    public func recordFallback(appStatus: Int32, failure: LayoutTrace.FocusFailure?) {
         // Even a successful system read means the app's tree was unreliable.
         // Keep validating subsequent app reads until the next activation.
         requiresVerifiedFocus = true
+        // Native browser controls can be visible before the web editor.
+        // Resume discovery once, only if both focus queries now have no value.
+        guard appStatus == AXError.noValue.rawValue, failure == .lookup(appStatus),
+              !isProbing, let resume = deferredProbe else { return }
+        deferredProbe = nil
+        resume()
     }
 
     public func stopProbing() { worker.invalidate() }
 
     public func reset() {
         stopProbing()
+        deferredProbe = nil
         requiresVerifiedFocus = false
     }
 
@@ -28,7 +37,7 @@ public final class AccessibilityActivation {
         guard pid > 0 else { return }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.02)
-        run(probe: { step in
+        begin(probe: { step in
             func allowed() -> Bool {
                 active() && AXIsProcessTrusted() && !IsSecureEventInputEnabled()
             }
@@ -39,9 +48,24 @@ public final class AccessibilityActivation {
                 // Native apps can expose this flag too. Require evidence of
                 // Chromium before requesting its delayed accessibility tree.
                 guard let bundleURL else { return false }
-                return Bundle(url: bundleURL)?.object(forInfoDictionaryKey: "ChromiumBaseVersion") is String
+                return Self.advertisesChromium(Bundle(url: bundleURL)?.infoDictionary)
             }, request: { Self.request($0, on: app, allowed: allowed) }, pid: pid)
         }, refresh: { if active() { refresh() } })
+    }
+
+    static func advertisesChromium(_ info: [String: Any]?) -> Bool {
+        if info?["ChromiumBaseVersion"] is String { return true }
+        // Chromium browsers can export their file types without a base version.
+        guard let types = info?["UTExportedTypeDeclarations"] as? [[String: Any]] else { return false }
+        let ids = types.compactMap { $0["UTTypeIdentifier"] as? String }
+        return ids.contains("org.chromium.extension") && ids.contains("org.chromium.shortcut")
+    }
+
+    func begin(probe: @escaping (Step) -> Outcome, refresh: @escaping () -> Void) {
+        deferredProbe = { [weak self] in
+            self?.run(step: .enhanced(manualEnabled: false), probe: probe, refresh: refresh)
+        }
+        run(probe: probe, refresh: refresh)
     }
 
     enum Step: Equatable {
@@ -58,10 +82,13 @@ public final class AccessibilityActivation {
         guard let delay = delays.first else { return }
         worker.request(after: delay, read: { probe(step) }) { [weak self] outcome in
             switch outcome {
-            case .stop: return
+            case .stop: self?.deferredProbe = nil
             case .refresh: refresh()
             case .next(let next):
-                if next == .poll { self?.requiresVerifiedFocus = true }
+                if next == .poll {
+                    self?.deferredProbe = nil
+                    self?.requiresVerifiedFocus = true
+                }
                 self?.run(delays: delays.dropFirst(), step: next, probe: probe, refresh: refresh)
             }
         }

@@ -219,7 +219,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "typeclaw-core"
-version = "3.2.4"
+version = "3.2.5"
 dependencies = [
  "fst",
  "serde",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-ffi"
-version = "3.2.4"
+version = "3.2.5"
 dependencies = [
  "typeclaw-core",
  "typeclaw-host-config",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "typeclaw-host-config"
-version = "3.2.4"
+version = "3.2.5"
 dependencies = [
  "serde",
  "toml",

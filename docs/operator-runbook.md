@@ -48,8 +48,11 @@ or a source change. Verify the next character in the same field.
 
 TypeClaw checks for a writable `AXManualAccessibility` on activation, even
 when the app cannot send focus notifications. If both focus APIs still
-report `-25212`, only hosts advertising `ChromiumBaseVersion` qualify for
-`AXEnhancedUserInterface`. Both flags require readback. TypeClaw checks
+report `-25212`, TypeClaw checks for `ChromiumBaseVersion` or both exported
+Chromium file types (`org.chromium.extension` and `org.chromium.shortcut`)
+before requesting `AXEnhancedUserInterface`. If a native control appeared
+first, a missing page editor can trigger that check once in the same
+foreground app. Both flags require readback. TypeClaw checks
 for delayed focus in the background for about four seconds and cancels
 pending checks when you switch apps. Fresh input can still discover a
 field later. A recovered field must pass two focus reads and the normal
