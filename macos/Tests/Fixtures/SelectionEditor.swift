@@ -23,6 +23,19 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { output("ready") }
 DispatchQueue.global().async {
     while let line = readLine() {
         DispatchQueue.main.sync {
+            if line == "reset" {
+                window.makeFirstResponder(editor)
+                editor.string = "ghsdbn"
+                editor.setSelectedRange(NSRange(location: 6, length: 0))
+            }
+            if line == "rewrite" {
+                guard window.firstResponder === editor else {
+                    output("focus changed")
+                    return
+                }
+                editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 6), with: "planet")
+                editor.setSelectedRange(NSRange(location: 6, length: 0))
+            }
             if line == "other" { window.makeFirstResponder(second) }
             if line == "first" { window.makeFirstResponder(editor) }
             if line == "middle" { editor.setSelectedRange(NSRange(location: 4, length: 0)) }

@@ -152,6 +152,7 @@ public final class TypeClawTextReplacer {
                 }
                 let readStarted = ProcessInfo.processInfo.systemUptime
                 let observed: EditReadback
+                var restore = range.needsRestoration
                 switch typeclaw_edit_take(flow.raw) {
                 case UInt8(TC_EDIT_SELECT):
                     guard range.requestSelection(ifCurrent: current) else {
@@ -170,7 +171,7 @@ public final class TypeClawTextReplacer {
                 case UInt8(TC_EDIT_WRITE):
                     if direct, let caret {
                         guard caret.writeRange(text, validate: { current() && isStillValid() && current() },
-                                               authorize: { current() && authorizeWrite() }) else {
+                                               authorize: { current() && authorizeWrite() }, isCurrent: current) else {
                             guard generation == scheduledGeneration else { return }
                             abandon(reason: "edit_failed", didAbandon: didAbandon)
                             return
@@ -190,7 +191,11 @@ public final class TypeClawTextReplacer {
                     }
                     continue
                 case UInt8(TC_EDIT_CHECK_WRITE):
-                    observed = range.insertionState(text)
+                    if direct, let caret {
+                        (observed, restore) = caret.rangeInsertionState(text)
+                    } else {
+                        observed = range.insertionState(text)
+                    }
                 case UInt8(TC_EDIT_RESTORE):
                     guard range.restore(text, ifCurrent: current) else {
                         guard generation == scheduledGeneration else { return }
@@ -215,7 +220,7 @@ public final class TypeClawTextReplacer {
                 }
                 guard generation == scheduledGeneration else { return }
                 let elapsed = UInt32((ProcessInfo.processInfo.systemUptime - readStarted) * 1000)
-                let delay = typeclaw_edit_observe(flow.raw, observed.signal, range.needsRestoration ? 1 : 0, elapsed)
+                let delay = typeclaw_edit_observe(flow.raw, observed.signal, restore ? 1 : 0, elapsed)
                 if delay >= 0 {
                     enqueue(Int(delay))
                     return

@@ -56,9 +56,10 @@ prevents further operations after expiry but cannot interrupt a blocking OS call
 Hosts retain responsibility for protected fields, focus identity, input collisions,
 range access, native undo and source switching.
 
-On macOS, editors advertising both `AXSharedTextElementForIndex` and
-`AXReplaceRangeWithText` use a single range write addressed to that element.
-A failed range write never falls back to keyboard injection. The provider
+On macOS, AppKit shared text editors and Chromium `AXTextArea` elements
+use `AXReplaceRangeWithText` when supported. Chromium text areas without
+this operation skip correction. A failed range write never falls back to
+keyboard injection. The provider
 does not combine focus and caret validation with the write. Other providers
 can still expose a live selection to incoming input or change focus before
 a global event arrives. A timeout cannot guarantee safe cancellation.
@@ -75,6 +76,35 @@ cargo build --release --locked -p typeclaw-ffi
 fixture=$(mktemp -d)
 swiftc macos/Tests/Fixtures/SelectionEditor.swift -o "$fixture/editor"
 TYPECLAW_TEST_EDITOR="$fixture/editor" swift test --package-path macos -c release --filter LiveEditorTests
+```
+
+To test Chrome with Node.js on PATH, run the command below. The test
+launches a disposable profile, uses a local page and sends key events
+through a private DevTools pipe. It inspects both fields after each write.
+The last group injects changes after the final AX checks, assuming the input
+revision still looks current. A range edit can land at its original offset
+in this interval even if the caret moves.
+
+```sh
+TYPECLAW_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  swift test --package-path macos -c release --filter ChromiumEditorTests
+```
+
+### Same-length overwrite repro
+
+After compiling the AppKit fixture above, run the following opt-in test.
+It deliberately fails on affected providers. The final input-revision callback
+pauses the write after the last AX read. The editor changes `ghsdbn` to
+`planet`, keeps the same field and leaves the caret collapsed at UTF-16
+offset 6. The assertion requires `planet` to survive. AppKit NSTextView,
+Chrome textarea and Chrome contenteditable all accepted the stale range
+write and showed `привіт` instead. A successful readback of `привіт`
+cannot establish which text was overwritten.
+
+```sh
+TYPECLAW_TEST_STALE_RANGE=1 TYPECLAW_TEST_EDITOR="$fixture/editor" \
+  TYPECLAW_TEST_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  swift test --package-path macos -c release --filter '(LiveEditorTests|ChromiumEditorTests)'
 ```
 
 [Shared scenarios](edit-contract.tsv) run through the Windows flow and the Swift
