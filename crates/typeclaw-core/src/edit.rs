@@ -1,4 +1,4 @@
-//! Bounded editor snapshots and timing shared by both native hosts.
+//! Bounded editor snapshots and timing for the macOS host.
 pub const READBACK_TIMEOUT_MS: u32 = 150;
 const BURST_DELAY_MS: u32 = 80;
 pub(crate) const EDIT_DELAY_MS: u32 = 15;
@@ -103,11 +103,6 @@ impl Snapshot {
             trailing: 0,
             limit: limit + 2,
         })
-    }
-
-    /// A whole-value setter can reset the caret to either boundary.
-    pub fn whole_trailing(&self, expected: &str) -> Option<usize> {
-        (self.text == expected).then(|| self.text[self.caret..].encode_utf16().count())
     }
 
     pub fn word(&self, limit: usize) -> Option<Word<'_>> {
@@ -314,10 +309,6 @@ mod tests {
                 .ok_or("empty")?
                 .text,
             ""
-        );
-        assert_eq!(
-            Snapshot::new(String::new(), "word ").whole_trailing("word "),
-            Some(5)
         );
         Ok(())
     }

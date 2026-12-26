@@ -20,9 +20,54 @@ window.makeFirstResponder(editor)
 app.activate(ignoringOtherApps: true)
 func output(_ text: String) { FileHandle.standardOutput.write(Data((text + "\n").utf8)) }
 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { output("ready") }
+var typed = false
 DispatchQueue.global().async {
     while let line = readLine() {
+        if line == "typed" || line == "word" {
+            DispatchQueue.main.sync {
+                typed = true
+                window.makeFirstResponder(editor)
+                editor.string = ""
+                editor.setSelectedRange(NSRange(location: 0, length: 0))
+                second.string = line == "word" ? "ghsdbn" : "ghsdbn "
+                second.setSelectedRange(NSRange(location: second.string.utf16.count, length: 0))
+                editor.breakUndoCoalescing()
+                editor.undoManager?.removeAllActions()
+            }
+        }
+        if line == "g" || line == "typed" || line == "word" {
+            let keys = line == "typed" ? "ghsdbn " : line == "word" ? "ghsdbn" : "g"
+            for (char, code) in zip(keys, [5, 4, 1, 2, 11, 45, 49] as [UInt16]) {
+                DispatchQueue.main.sync {
+                    let key = NSEvent.keyEvent(
+                        with: .keyDown, location: .zero, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, characters: String(char), charactersIgnoringModifiers: String(char),
+                        isARepeat: false, keyCode: code)!
+                    window.sendEvent(key)
+                }
+                if line == "typed" || line == "word" { Thread.sleep(forTimeInterval: 0.025) }
+            }
+        }
         DispatchQueue.main.sync {
+            if line == "formatted" || line == "formatted-space" {
+                window.makeFirstResponder(editor)
+                editor.isRichText = true
+                editor.string = line == "formatted" ? "left ghsdbn right" : "left ghsdbn  right"
+                let n = editor.string.utf16.count
+                editor.textStorage?.addAttribute(.foregroundColor, value: NSColor.red, range: NSRange(location: 0, length: 4))
+                editor.textStorage?.addAttribute(.foregroundColor, value: NSColor.blue, range: NSRange(location: n-5, length: 5))
+                editor.setSelectedRange(NSRange(location: n-6, length: 0))
+            }
+            if line == "styles" {
+                let n = editor.string.utf16.count
+                func color(_ i: Int) -> NSColor? {
+                    editor.textStorage?.attribute(.foregroundColor, at: i, effectiveRange: nil) as? NSColor
+                }
+                output((0..<4).allSatisfy { color($0) == .red } && ((n-5)..<n).allSatisfy { color($0) == .blue }
+                       ? editor.string : "lost formatting")
+                return
+            }
             if line == "reset" {
                 window.makeFirstResponder(editor)
                 editor.string = "ghsdbn"
@@ -34,7 +79,7 @@ DispatchQueue.global().async {
                     return
                 }
                 editor.textStorage?.replaceCharacters(in: NSRange(location: 0, length: 6), with: "planet")
-                editor.setSelectedRange(NSRange(location: 6, length: 0))
+                editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
             }
             if line == "other" { window.makeFirstResponder(second) }
             if line == "first" { window.makeFirstResponder(editor) }
@@ -45,12 +90,12 @@ DispatchQueue.global().async {
             }
             if line == "end" { editor.setSelectedRange(NSRange(location: 6, length: 0)) }
             if line == "undo" { editor.undoManager?.undo() }
-            if line == "g" {
-                let key = NSEvent.keyEvent(
-                    with: .keyDown, location: .zero, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, characters: "g", charactersIgnoringModifiers: "g", isARepeat: false, keyCode: 5)!
-                window.sendEvent(key)
+            if typed {
+                let active = window.firstResponder as? NSTextView
+                let range = active?.selectedRange() ?? NSRange()
+                let field = active === editor ? "a" : active === second ? "b" : "none"
+                output("\(editor.string),\(second.string),\(field),\(range.location),\(NSMaxRange(range))")
+                return
             }
             let range = editor.selectedRange()
             output("\(editor.string),\(range.location),\(range.length)")
@@ -58,5 +103,5 @@ DispatchQueue.global().async {
     }
     exit(0)
 }
-DispatchQueue.main.asyncAfter(deadline: .now() + 15) { exit(2) }
+DispatchQueue.main.asyncAfter(deadline: .now() + 45) { exit(2) }
 app.run()

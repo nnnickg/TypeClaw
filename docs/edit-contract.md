@@ -59,12 +59,18 @@ range access, native undo and source switching.
 On macOS, AppKit shared text editors and Chromium `AXTextArea` elements
 use `AXReplaceRangeWithText` when supported. Chromium text areas without
 this operation skip correction. A failed range write never falls back to
-keyboard injection. The provider
-does not combine focus and caret validation with the write. Other providers
+keyboard injection. TypeClaw checks the frontmost process and focused element
+before writing and restoring the caret. Input revision checks bracket the last
+AX reads. The provider does not combine focus and caret validation with the
+write. An accepted Chrome operation can still target the newly focused field,
+even after cancellation. Other providers
 can still expose a live selection to incoming input or change focus before
 a global event arrives. A timeout cannot guarantee safe cancellation.
 
 ## Tests
+
+Run the [newly typed word acceptance cases](automatic-acceptance.md) on macOS.
+Prefilled words have a different Undo history.
 
 To exercise the live AppKit path from the repository root on a Mac with
 Accessibility access, run the following commands. The disposable window

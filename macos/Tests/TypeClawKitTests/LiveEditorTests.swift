@@ -38,8 +38,10 @@ final class LiveEditorTests: XCTestCase {
             XCTAssertEqual(command("read"), "ghsdbn,6,0")
             let target = try capture()
             var during = ""
+            var checks = 0
             let accepted = target.writeRange("привіт", validate: { true }, authorize: { true }, isCurrent: {
-                during = command("rewrite")
+                checks += 1
+                if checks == 2 { during = command("rewrite") }
                 return true
             })
             let result = command("read")
@@ -122,13 +124,13 @@ final class LiveEditorTests: XCTestCase {
         // published. The provider now owns the outcome of the range write.
         for change in ["other", "middle", "g"] {
             XCTAssertEqual(command("reset"), "ghsdbn,6,0")
-            var hit = false
+            var checks = 0
             _ = try capture().writeRange("привіт", validate: { true }, authorize: { true }, isCurrent: {
-                hit = true
-                _ = command(change)
+                checks += 1
+                if checks == 2 { _ = command(change) }
                 return true
             })
-            XCTAssertTrue(hit)
+            XCTAssertEqual(checks, 2)
             let result = command("read")
             XCTAssertEqual(command("second"), "ghsdbn")
             switch change {

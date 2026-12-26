@@ -62,6 +62,7 @@ final class ChromiumEditorTests: XCTestCase {
                 }
                 var current = true, done = false, posted = false, hit = false
                 var barrier = "", changed = ""
+                var checks = 0
                 func valid() -> Bool {
                     guard browser.isActive, let active = EditorCaret.focused(pid: pid) else { return false }
                     return CFEqual(active, field)
@@ -71,7 +72,8 @@ final class ChromiumEditorTests: XCTestCase {
                 // The provider can still apply the original range or decline it.
                 if scenario.hasPrefix("last-") {
                     let accepted = caret.writeRange("привіт", validate: valid, authorize: { true }, isCurrent: {
-                        changed = command(String(scenario.dropFirst(5)))
+                        checks += 1
+                        if checks == 2 { changed = command(String(scenario.dropFirst(5))) }
                         return true
                     })
                     XCTAssertFalse(changed.isEmpty)

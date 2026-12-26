@@ -1078,7 +1078,7 @@ secondary = "{secondary}"
     }
 
     #[test]
-    fn exclusions_ignore_ascii_case_for_both_hosts() {
+    fn exclusions_ignore_ascii_case_for_bundle_ids() {
         let policy = AppDisablePolicy::from_bundle_ids(
             ["com.microsoft.VSCode".into(), "com.microsoft.vscode".into()],
             ["com.Example.Test".into()],

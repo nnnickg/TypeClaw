@@ -1,6 +1,6 @@
 # Core Invariants
 
-This contract applies to the Rust core and both native hosts.
+This contract applies to the Rust core and the macOS host.
 
 ## Language Pair
 

@@ -182,9 +182,15 @@ public struct EditorCaret {
         return supported ? true : nil
     }
 
+    private func ownsFocus() -> Bool {
+        guard let owner = FocusLookup.owner(element),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == owner,
+              let focused = Self.focused(pid: owner) else { return false }
+        return CFEqual(element, focused)
+    }
+
     private func ownsCaret() -> Bool {
-        guard let owner = FocusLookup.owner(element), let focused = Self.focused(pid: owner),
-              CFEqual(element, focused), let current = Self.selection(element) else { return false }
+        guard ownsFocus(), let current = Self.selection(element) else { return false }
         return current.length == 0 && current.location == position
     }
 
@@ -194,7 +200,8 @@ public struct EditorCaret {
               let value = AXValueCreate(.cfRange, &range),
               matches(original, location: position), validate(), ownsCaret(), authorize() else { return false }
         // The provider can move focus or the caret without a new input revision.
-        guard matches(original, location: position), ownsCaret(), isCurrent() else { return false }
+        // A key can arrive while AX is reading. Check the revision on both sides.
+        guard isCurrent(), ownsCaret(), matches(original, location: position), isCurrent() else { return false }
         let parameters = ["AXReplacementRange": value, "AXReplacementText": text as CFString] as CFDictionary
         var result: CFTypeRef?
         return AXUIElementCopyParameterizedAttributeValue(element, "AXReplaceRangeWithText" as CFString,
@@ -310,7 +317,7 @@ public struct EditorCaret {
     var needsRestoration: Bool { position != end }
 
     func restore(_ text: String, ifCurrent: () -> Bool) -> Bool {
-        matches(text, location: end) && setSelection(position, 0, ifCurrent: ifCurrent)
+        ownsFocus() && matches(text, location: end) && setSelection(position, 0, ifCurrent: ifCurrent)
     }
 
     func restoredState(_ text: String) -> EditReadback {
