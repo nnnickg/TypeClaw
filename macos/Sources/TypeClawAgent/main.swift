@@ -152,7 +152,7 @@ private final class TypeClawAgent: NSObject {
     /// completed yet. Every path that drops that selection must re-sync the
     /// engine with the real input source or the two diverge silently.
     private var engineSwitchAwaitingSelection = false
-    private var sourceRequest: (revision: UInt64, started: TimeInterval)?
+    private var sourceRequest: InputSourceRequest?
     private var currentReplacementFocus: ReplacementFocus?
     private var policyElement: AXUIElement?
     private var inputSourceStateReady = false
@@ -387,15 +387,19 @@ private final class TypeClawAgent: NSObject {
         }
 
         let keyCode = event.keyCode
-        if let request = sourceRequest, processStarted - request.started < 0.25,
-           inputSourceStateReady, currentFrontmostApplication?.isActive == true,
-           !IsSecureEventInputEnabled(), !shouldBypassHost(event.flags),
-           let physical = TypeClawMacKeyCode.position(for: keyCode),
-           engine.deferLetter(physical, modifiers: ffiModifiers(from: event.flags)) {
-            // Keep polling the issued request. The next write still needs
-            // a fresh range from the same editor under the confirmed source.
-            return
+        if let request = sourceRequest, request.generation == replacementGeneration,
+           processStarted - request.started < 0.25, inputSourceStateReady,
+           currentFrontmostApplication?.isActive == true,
+           !IsSecureEventInputEnabled(), !shouldBypassHost(event.flags) {
+            if Int(keyCode) == kVK_Space, !event.flags.contains(.maskShift), engine.deferSpace() {
+                return
+            }
+            if let physical = TypeClawMacKeyCode.position(for: keyCode),
+               engine.deferLetter(physical, modifiers: ffiModifiers(from: event.flags)) {
+                return
+            }
         }
+        if sourceRequest != nil, !sourceSwitcher.sourceUnchanged { checkRequestedSource() }
         // Supersede only queued work. Rust consumes the next action against
         // the pending proposal before any range has been selected.
         if let pending = pendingSelection, engineSwitchAwaitingSelection,
@@ -407,7 +411,7 @@ private final class TypeClawAgent: NSObject {
         if sourceRequest == nil, engineSwitchAwaitingSelection, pendingSelection == nil {
             interruptAutomatic()
         }
-        cancelPendingReplacement(reason: "keyDown", clearsManualToggle: false)
+        cancelPendingReplacement(reason: "keyDown", contextBoundary: false)
         resetPendingManualSwitch()
 
         let flags = event.flags
@@ -505,6 +509,7 @@ private final class TypeClawAgent: NSObject {
         // them would drop an in-flight token replacement scheduled a few
         // events earlier (e.g. Shift pressed for the next capitalized word).
         accessibilityRefresh.modifierChanged(event)
+        if sourceRequest != nil, !sourceSwitcher.sourceUnchanged { checkRequestedSource() }
         if !event.shiftLike {
             if event.isOption, event.flags.contains(.maskAlternate),
                let pending = pendingSelection, pending == currentReplacementFocus,
@@ -512,7 +517,7 @@ private final class TypeClawAgent: NSObject {
                 engineSwitchAwaitingSelection = false
                 cancelPendingInputSourceSelection(reason: "manualArm")
             }
-            cancelPendingReplacement(reason: "flagsChanged", clearsManualToggle: false)
+            cancelPendingReplacement(reason: "flagsChanged", contextBoundary: false)
         }
 
         guard event.isOption else {
@@ -620,7 +625,7 @@ private final class TypeClawAgent: NSObject {
         case .none, .resetToken:
             return
         case .switchFutureLayout:
-            guard let focus = currentReplacementFocus else {
+            guard sourceRequest == nil, let focus = currentReplacementFocus else {
                 engine.resetToken()
                 return
             }
@@ -800,6 +805,8 @@ private final class TypeClawAgent: NSObject {
     private func selectFutureLayout(revision: UInt64) {
         let generation = replacementGeneration
         let started = ProcessInfo.processInfo.systemUptime
+        let request = InputSourceRequest(revision: revision, started: started, generation: generation,
+                                         original: sourceSwitcher.active, destination: engine.editDestination)
         guard sourceSwitcher.requestSelection(ifCurrent: {
             generation == replacementGeneration && !IsSecureEventInputEnabled() && input.revision == revision
         }) else {
@@ -808,39 +815,49 @@ private final class TypeClawAgent: NSObject {
             abandonPendingLayoutSwitch(reason: "inputSourceSelectionFailed")
             return
         }
-        sourceRequest = (revision, started)
+        sourceRequest = request
         checkRequestedSource()
     }
 
     // A key can arrive inside TISSelectInputSource. Observing an already
     // requested switch is safe. Any further edit needs a new input revision.
     private func checkRequestedSource() {
-        guard let request = sourceRequest, engineSwitchAwaitingSelection else { return }
-        let elapsed = ProcessInfo.processInfo.systemUptime - request.started
-        guard elapsed < 0.25, !IsSecureEventInputEnabled(), currentFrontmostApplication?.isActive == true else {
+        guard let request = sourceRequest else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let observed = sourceSwitcher.current
+        let resolution = request.resolve(observed, now: now, generation: replacementGeneration)
+        guard resolution != .reject, !IsSecureEventInputEnabled(), inputSourceStateReady,
+              currentFrontmostApplication?.isActive == true else {
             sourceRequest = nil
             abandonPendingLayoutSwitch(reason: "sourceRequestExpired")
             return
         }
-        let observed = sourceSwitcher.current
-        let check = engine.checkSource(observed, elapsedMs: UInt64(elapsed * 1000))
-        if check.retry_ms > 0 {
-            let generation = replacementGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(check.retry_ms))) { [weak self] in
-                guard let self, generation == self.replacementGeneration else { return }
+        if resolution == .wait {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(2)) { [weak self] in
+                guard let self, self.sourceRequest === request else { return }
                 self.checkRequestedSource()
             }
             return
         }
         sourceRequest = nil
-        guard check.ready != 0, let field = sourceSwitcher.field, sourceSwitcher.bind(field),
+        // A cancelled edit can only update the binding. Never confirm it,
+        // restore a selection or schedule another write on its behalf.
+        if resolution == .confirm {
+            guard engineSwitchAwaitingSelection,
+                  engine.checkSource(observed, elapsedMs: UInt64((now - request.started) * 1000)).ready != 0 else {
+                abandonPendingLayoutSwitch(reason: "inputSourceUnconfirmed")
+                return
+            }
+        }
+        guard let field = sourceSwitcher.field, sourceSwitcher.bind(field),
               sourceSwitcher.current == observed, sourceSwitcher.sourceUnchanged else {
             abandonPendingLayoutSwitch(reason: "inputSourceUnconfirmed")
+            inputSourceStateReady = false
             return
         }
         engineSwitchAwaitingSelection = false
-        inputSourceStateReady = true
-        if engine.queuedAutomatic, let focus = currentReplacementFocus {
+        guard resolution == .confirm else { return }
+        if engine.pendingDeleteCount > 0, let focus = currentReplacementFocus {
             engineSwitchAwaitingSelection = true
             scheduleInputSourceSelection(focus: focus, source: "auto", replacementGeneration: replacementGeneration)
         } else if input.revision != request.revision {
@@ -1649,14 +1666,16 @@ private final class TypeClawAgent: NSObject {
         logger.debug("hostPolicy invalidated reason=\(reason, privacy: .public)")
     }
 
-    private func cancelPendingReplacement(reason: String, clearsManualToggle: Bool = true) {
+    private func cancelPendingReplacement(reason: String, contextBoundary: Bool = true) {
         // Give an uncommitted selection one chance to prove ownership before
         // expiring the generation used by its live validation closure.
         textReplacer.cancelPending(reason: reason)
         cancelPendingInputSourceSelection(reason: reason)
-        sourceRequest = nil
         replacementGeneration &+= 1
-        if clearsManualToggle {
+        // A key cancels edit authority. Only a context boundary also
+        // drops the identity of a switch already sent to the OS.
+        if contextBoundary {
+            sourceRequest = nil
             engine.forgetToggle()
         }
         abandonPendingLayoutSwitch(reason: reason)

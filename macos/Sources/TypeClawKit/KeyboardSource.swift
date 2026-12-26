@@ -1,6 +1,34 @@
 import Carbon
 import Foundation
 
+/// Cancelling an edit cannot withdraw a selection already sent to TIS.
+public final class InputSourceRequest {
+    public enum Resolution { case wait, confirm, rebind, reject }
+
+    public let revision: UInt64
+    public let started: TimeInterval
+    public let generation: UInt64
+    private let original: UInt64
+    private let destination: UInt64
+
+    public init(revision: UInt64, started: TimeInterval, generation: UInt64,
+                original: UInt64, destination: UInt64) {
+        self.revision = revision
+        self.started = started
+        self.generation = generation
+        self.original = original
+        self.destination = destination
+    }
+
+    public func resolve(_ observed: UInt64, now: TimeInterval, generation: UInt64) -> Resolution {
+        guard now - started < 0.25, observed != 0 else { return .reject }
+        if observed == destination {
+            return generation == self.generation ? .confirm : .rebind
+        }
+        return observed == original ? .wait : .reject
+    }
+}
+
 public enum KeyboardSource {
     public static func id(_ source: TISInputSource) -> String? {
         guard let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }

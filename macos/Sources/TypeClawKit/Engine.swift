@@ -122,6 +122,10 @@ public final class TypeClawEngine {
         typeclaw_engine_prepare_edit(raw, sample, sample.count, caret, retry ? 1 : 0)
     }
 
+    public func deferSpace() -> Bool {
+        typeclaw_engine_defer_space(raw) != 0
+    }
+
     public func deferLetter(_ physical: UInt8, modifiers: UInt8) -> Bool {
         typeclaw_engine_defer_letter(raw, physical, modifiers) != 0
     }

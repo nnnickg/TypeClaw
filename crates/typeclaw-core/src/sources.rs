@@ -158,6 +158,15 @@ impl Pair {
         matched
     }
 
+    // A punctuation key on the old map can produce a letter on the new one.
+    pub(crate) fn continuation(&self, stroke: Stroke, destination: Layout) -> Option<(char, char)> {
+        let (en, secondary) = self.render(stroke)?;
+        match destination {
+            Layout::English => en.is_alphabetic().then_some((secondary, en)),
+            Layout::Secondary => Some((en, secondary)),
+        }
+    }
+
     pub(crate) fn render(&self, stroke: Stroke) -> Option<(char, char)> {
         let (a, b) = (self.active.output(stroke)?, self.target.output(stroke)?);
         let (en, secondary) = if self.active.layout == Layout::English {

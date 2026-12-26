@@ -250,6 +250,13 @@ uint64_t typeclaw_engine_edit_destination(const TcEngine *engine);
 TcEditCheck typeclaw_engine_check_source(TcEngine *engine, uint64_t active, uint64_t elapsed_ms);
 
 /**
+ * Record an unmodified space while waiting for OS confirmation.
+ * # Safety
+ * The engine must be live and exclusively borrowed.
+ */
+uint8_t typeclaw_engine_defer_space(TcEngine *engine);
+
+/**
  * Record a letter during OS confirmation. No text is dispatched.
  * # Safety
  * The engine must be live and exclusively borrowed.

@@ -507,6 +507,19 @@ pub unsafe extern "C" fn typeclaw_engine_check_source(
     })
 }
 
+/// Record an unmodified space while waiting for OS confirmation.
+/// # Safety
+/// The engine must be live and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn typeclaw_engine_defer_space(engine: *mut TcEngine) -> u8 {
+    ffi_guard(0, || {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return 0;
+        };
+        u8::from(e.typing.defer_space(&e.engine))
+    })
+}
+
 /// Record a letter during OS confirmation. No text is dispatched.
 /// # Safety
 /// The engine must be live and exclusively borrowed.

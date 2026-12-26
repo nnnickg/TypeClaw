@@ -250,6 +250,41 @@ fn public_abi_accepts_explicit_config() {
 mod common;
 
 #[test]
+fn native_space_cancels_a_submission_without_replaying_deferred_input() {
+    use typeclaw_ffi::{
+        TC_EVENT_SPACE, typeclaw_engine_check_source, typeclaw_engine_defer_letter,
+        typeclaw_engine_queued_automatic,
+    };
+    let engine = typeclaw_engine_new_embedded();
+    assert!(!engine.is_null());
+    assert!(unsafe { common::bind_native(engine) });
+    for attempt in 0..2 {
+        for key in [6, 7, 18, 3] {
+            observe(engine, letter(key));
+        }
+        assert_eq!(
+            take_pending_replacement_text(engine).as_deref(),
+            Some("прив")
+        );
+        if attempt == 0 {
+            assert_eq!(unsafe { typeclaw_engine_defer_letter(engine, 1, 0) }, 1);
+            observe(
+                engine,
+                TcEvent {
+                    tag: TC_EVENT_SPACE,
+                    ..letter(0)
+                },
+            );
+        }
+    }
+    unsafe {
+        assert_eq!(typeclaw_engine_check_source(engine, 2, 1).ready, 1);
+        assert_eq!(typeclaw_engine_queued_automatic(engine), 0);
+        typeclaw_engine_free(engine);
+    }
+}
+
+#[test]
 fn native_flow_requires_a_fresh_snapshot_after_delayed_confirmation() {
     use typeclaw_ffi::{
         typeclaw_engine_check_source, typeclaw_engine_defer_letter, typeclaw_engine_prepare_edit,

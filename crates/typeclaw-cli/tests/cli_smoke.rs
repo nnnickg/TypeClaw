@@ -47,6 +47,39 @@ fn version_flag_exits_successfully() {
 }
 
 #[test]
+fn nested_commands_keep_positional_paths_and_global_config() {
+    let config = empty_config("nested");
+    let target = config.with_file_name(format!(
+        "--new {}",
+        config.file_name().unwrap().to_string_lossy()
+    ));
+    assert_success(
+        &typeclaw()
+            .current_dir(target.parent().unwrap())
+            .args(["config", "init", "--"])
+            .arg(target.file_name().unwrap())
+            .output()
+            .unwrap(),
+    );
+    let show = typeclaw()
+        .args(["config", "show", "--config"])
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert_success(&show);
+    assert!(String::from_utf8_lossy(&show.stdout).contains(target.to_str().unwrap()));
+    assert_success(
+        &typeclaw()
+            .args(["pack", "inspect", "uk", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap(),
+    );
+    fs::remove_file(target).unwrap();
+    fs::remove_file(config).unwrap();
+}
+
+#[test]
 fn predict_uses_embedded_ukrainian_bundle() {
     let config = empty_config("predict");
     let output = typeclaw()

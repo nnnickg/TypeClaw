@@ -1753,7 +1753,7 @@ fn input_before_source_acknowledgement_needs_the_same_field_and_a_fresh_word() {
     }
 }
 
-fn confirmed_prefix() -> (Engine, Typing) {
+fn submitted_prefix() -> (Engine, Typing) {
     use PhysicalKey::*;
     let (mut engine, pair) = fixture().unwrap();
     let mut typing = Typing::default();
@@ -1763,8 +1763,136 @@ fn confirmed_prefix() -> (Engine, Typing) {
         .prepare(&engine, &Snapshot::new("ghsd".into(), ""), false)
         .unwrap();
     assert_eq!(typing.submit().unwrap().text, "прив");
+    (engine, typing)
+}
+
+fn confirmed_prefix() -> (Engine, Typing) {
+    let (mut engine, mut typing) = submitted_prefix();
     assert_eq!(typing.check_source(&mut engine, 2, 0), Ok(()));
     (engine, typing)
+}
+
+#[test]
+fn punctuation_positions_extend_letters_on_either_side_of_confirmation() {
+    use PhysicalKey::*;
+    for (key, old, new) in [
+        (Comma, ',', 'б'),
+        (Period, '.', 'ю'),
+        (Semicolon, ';', 'ж'),
+        (Quote, '\'', 'є'),
+        (LBracket, '[', 'х'),
+        (RBracket, ']', 'ї'),
+        (Backslash, '\\', 'ґ'),
+    ] {
+        for deferred in [false, true] {
+            let (mut engine, mut typing) = submitted_prefix();
+            if deferred {
+                assert!(typing.defer_letter(&engine, letter(B)));
+                assert!(typing.defer_letter(&engine, letter(key)));
+            }
+            assert!(typing.confirm(&mut engine, 2));
+            if !deferred {
+                for k in [B, key] {
+                    assert_eq!(
+                        typing.observe(&mut engine, letter(k)),
+                        ObservationAction::SwitchFutureLayout(Layout::Secondary)
+                    );
+                }
+            }
+            assert!(typing.queued_automatic());
+            let sample = Snapshot::new(format!("привb{old}"), "");
+            typing.prepare(&engine, &sample, false).unwrap();
+            assert_eq!(typing.submit().unwrap().text, format!("приві{new}"));
+            assert_eq!(typing.destination(), Some(2));
+        }
+    }
+}
+
+#[test]
+fn failed_continuation_marks_a_suffix_and_never_forces_english_punctuation() {
+    use PhysicalKey::*;
+    let (mut engine, pair) = fixture().unwrap();
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 7, Some(pair.reversed()));
+    press(&mut typing, &mut engine, &[H, E, L, L]);
+    assert_eq!(typing.submit().unwrap().text, "hell");
+    assert!(!typing.defer_letter(&engine, letter(Comma)));
+    assert!(typing.confirm(&mut engine, 1));
+    typing.observe(&mut engine, letter(Comma));
+    assert!(typing.needs_word());
+    assert!(!typing.queued_automatic());
+}
+
+#[test]
+fn discarded_submission_never_extends_the_next_word() {
+    use PhysicalKey::*;
+    let (mut engine, mut typing) = submitted_prefix();
+    assert!(typing.defer_letter(&engine, letter(B)));
+    typing.observe(&mut engine, Action::Space);
+    press(&mut typing, &mut engine, &[G, H, S, D]);
+    assert_eq!(typing.submit().unwrap().text, "прив");
+    assert!(typing.confirm(&mut engine, 2));
+    assert!(!typing.queued_automatic());
+}
+
+#[test]
+fn space_while_waiting_for_the_source_never_extends_the_old_word() {
+    use PhysicalKey::*;
+    for (text, valid) in [
+        ("прив gр", true),
+        ("прив пр", false),
+        ("інше gр", false),
+        ("привgр", false),
+    ] {
+        let (mut engine, mut typing) = submitted_prefix();
+        assert!(typing.defer_space(&engine));
+        assert!(!typing.defer_space(&engine));
+        assert_eq!(typing.check_source(&mut engine, 1, 2), Err(Check::Wait(2)));
+        for k in [G, H] {
+            assert!(typing.defer_letter(&engine, letter(k)));
+        }
+        assert_eq!(typing.check_source(&mut engine, 2, 8), Ok(()));
+        let sample = Snapshot::new(text.into(), "");
+        assert_eq!(typing.prepare(&engine, &sample, false).is_ok(), valid);
+        if valid {
+            let plan = typing.submit().unwrap();
+            assert_eq!(plan.inverse_text, "gр");
+            assert_eq!(plan.text, "пр");
+        }
+    }
+    let (mut engine, mut typing) = submitted_prefix();
+    assert!(typing.defer_space(&engine));
+    assert!(typing.confirm(&mut engine, 2));
+    assert!(typing.pending().is_none());
+    assert!(!typing.interrupt_automatic(&mut engine));
+    press(&mut typing, &mut engine, &[H, E, L, L, O]);
+    assert_eq!(typing.submit().unwrap().text, "hello");
+}
+
+#[test]
+fn deferred_space_separates_physical_letters_before_confirmation() {
+    use PhysicalKey::*;
+    for next_word in [false, true] {
+        let (mut engine, mut typing) = submitted_prefix();
+        assert!(typing.defer_letter(&engine, letter(B)));
+        assert!(typing.defer_letter(&engine, letter(N)));
+        assert!(typing.defer_space(&engine));
+        if next_word {
+            assert!(typing.defer_letter(&engine, letter(G)));
+        }
+        assert!(typing.confirm(&mut engine, 2));
+        let (before, original, replacement) = if next_word {
+            ("привіт g", "g", "п")
+        } else {
+            ("привbт ", "привbт ", "привіт ")
+        };
+        typing
+            .prepare(&engine, &Snapshot::new(before.into(), ""), false)
+            .unwrap();
+        let plan = typing.submit().unwrap();
+        assert_eq!(plan.inverse_text, original);
+        assert_eq!(plan.text, replacement);
+    }
 }
 
 fn crossed_switch() -> (Engine, Typing) {

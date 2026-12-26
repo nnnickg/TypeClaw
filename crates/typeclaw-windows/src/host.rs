@@ -1,5 +1,6 @@
 use crate::{
     alt::AltTap,
+    caps::CapsLock,
     diagnostics::{self, Reason, record},
     editor,
     layouts::{self, Layouts},
@@ -338,19 +339,29 @@ fn shortcut() -> bool {
     held(&[VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN])
 }
 
-#[derive(Default)]
-struct CapsLock {
-    enabled: bool,
-    down: bool,
+fn caps_for(hwnd: HWND) -> bool {
+    CAPS.with_borrow_mut(|state| {
+        state.for_context(hwnd.0 as usize, BOUNDARY.load(Ordering::Acquire), || {
+            (
+                unsafe { GetKeyState(VK_CAPITAL.0.into()) & 1 != 0 },
+                held(&[VK_CAPITAL]),
+            )
+        })
+    })
 }
 
-impl CapsLock {
-    fn update(&mut self, down: bool) {
-        if down && !self.down {
-            self.enabled = !self.enabled;
-        }
-        self.down = down;
-    }
+// We may return to the very same HWND after a desktop switch without
+// receiving either half of a key press on the other desktop.
+unsafe extern "system" fn modifier_boundary(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    CAPS.with_borrow_mut(CapsLock::invalidate);
 }
 
 fn shift_like(key: VIRTUAL_KEY) -> bool {
@@ -358,27 +369,17 @@ fn shift_like(key: VIRTUAL_KEY) -> bool {
 }
 
 #[test]
-fn casing_modifiers_preserve_generation_and_caps_toggles_once_per_press() {
+fn casing_modifiers_preserve_generation() {
     for key in [VK_LSHIFT, VK_RSHIFT, VK_SHIFT, VK_CAPITAL] {
         assert!(shift_like(key));
     }
     assert!(!shift_like(VK_MENU));
-    let mut caps = CapsLock::default();
-    for down in [true, true, false] {
-        caps.update(down);
-        assert!(caps.enabled);
-    }
-    caps.update(true);
-    assert!(!caps.enabled);
 }
 
 thread_local! {
-    // GetKeyState reflects the hook thread's queue. Seed once, then follow
-    // transitions directly, including key-up and auto-repeat.
-    static CAPS: RefCell<CapsLock> = RefCell::new(CapsLock {
-        enabled: unsafe { GetKeyState(VK_CAPITAL.0.into()) & 1 != 0 },
-        down: false,
-    });
+    static CAPS: RefCell<CapsLock> = RefCell::new(CapsLock::new(
+        unsafe { GetKeyState(VK_CAPITAL.0.into()) & 1 != 0 }, held(&[VK_CAPITAL]),
+    ));
     static ALT: RefCell<AltTap> = RefCell::new(AltTap::default());
 }
 
@@ -422,7 +423,7 @@ fn release_without_menu() -> bool {
     true
 }
 
-fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
+fn action(key: &KBDLLHOOKSTRUCT, extended: bool, hwnd: HWND) -> Option<Action> {
     match VIRTUAL_KEY(key.vkCode as u16) {
         VK_SPACE if !extended && !held(&[VK_SHIFT]) => Some(Action::Space),
         VK_BACK => Some(Action::Backspace),
@@ -433,7 +434,7 @@ fn action(key: &KBDLLHOOKSTRUCT, extended: bool) -> Option<Action> {
         _ => Some(Action::from_position(
             layouts::position(key.scanCode)?,
             held(&[VK_SHIFT]),
-            CAPS.with_borrow(|state| state.enabled),
+            caps_for(hwnd),
         )),
     }
 }
@@ -531,8 +532,8 @@ fn handle_key(key: &KBDLLHOOKSTRUCT, down: bool, started: Instant) -> bool {
         if down
             && !injected
             && !shortcut()
-            && let Some(action) = action(key, extended)
             && let Some(hwnd) = eligible_focus()
+            && let Some(action) = action(key, extended, hwnd)
         {
             schedule(hwnd, action, started, false);
         } else if down {
@@ -747,6 +748,17 @@ fn message_loop() -> windows::core::Result<()> {
         )?;
         let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0)?;
         let clicks = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(instance), 0)?;
+        let modifiers = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH].map(|event| {
+            SetWinEventHook(
+                event,
+                event,
+                None,
+                Some(modifier_boundary),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        });
         let mut tray = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -775,6 +787,11 @@ fn message_loop() -> windows::core::Result<()> {
             }
         };
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray);
+        for hook in modifiers {
+            if !hook.is_invalid() {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
         let _ = UnhookWindowsHookEx(keys);
         let _ = UnhookWindowsHookEx(clicks);
         result

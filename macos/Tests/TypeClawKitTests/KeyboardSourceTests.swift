@@ -77,6 +77,45 @@ final class KeyboardSourceTests: XCTestCase {
         XCTAssertEqual(engine.editDestination, 2)
     }
 
+    func testIssuedSourceSurvivesEditCancellationOnlyAsAnExactRebind() {
+        let request = InputSourceRequest(revision: 7, started: 1, generation: 3,
+                                         original: 1, destination: 2)
+        XCTAssertEqual(request.resolve(1, now: 1.01, generation: 4), .wait)
+        XCTAssertEqual(request.resolve(2, now: 1.02, generation: 3), .confirm)
+        XCTAssertEqual(request.resolve(2, now: 1.02, generation: 4), .rebind)
+        XCTAssertEqual(request.resolve(3, now: 1.02, generation: 4), .reject)
+        XCTAssertEqual(request.resolve(0, now: 1.02, generation: 4), .reject)
+        XCTAssertEqual(request.resolve(2, now: 1.25, generation: 4), .reject)
+    }
+
+    func testDeferredLetterAndSpaceNeedAFreshVerifiedRange() throws {
+        let engine = try preparedAutomaticEdit()
+        XCTAssertTrue(engine.submitPendingReplacement())
+        XCTAssertTrue(engine.deferLetter(1, modifiers: 0))
+        XCTAssertTrue(engine.deferSpace())
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 4).ready, 1)
+        XCTAssertGreaterThan(engine.pendingDeleteCount, 0)
+        let sample = Array("привb ".utf16)
+        XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
+        XCTAssertEqual(engine.takePendingReplacement()?.text, "приві ")
+    }
+
+    func testSpaceDuringConfirmationStartsANewVerifiedWord() throws {
+        let engine = try preparedAutomaticEdit()
+        XCTAssertTrue(engine.submitPendingReplacement())
+        XCTAssertTrue(engine.deferSpace())
+        XCTAssertEqual(engine.checkSource(1, elapsedMs: 1).retry_ms, 2)
+        XCTAssertTrue(engine.deferLetter(6, modifiers: 0))
+        XCTAssertEqual(engine.checkSource(2, elapsedMs: 5).ready, 1)
+        XCTAssertEqual(engine.bindSource(context: 1, active: 2), 1)
+        _ = try engine.observe(physicalKey: 7)
+        let sample = Array("прив gр".utf16)
+        XCTAssertEqual(engine.prepareEdit(sample, caret: sample.count).ready, 1)
+        let edit = try XCTUnwrap(engine.takePendingReplacement())
+        XCTAssertEqual(edit.inverseText, "gр")
+        XCTAssertEqual(edit.text, "пр")
+    }
+
     func testDelayedEditorMapAfterSourceConfirmation() throws {
         let engine = try preparedAutomaticEdit()
         XCTAssertTrue(engine.submitPendingReplacement())

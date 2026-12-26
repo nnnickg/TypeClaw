@@ -57,6 +57,9 @@ fn authorize(request: &Request) -> Permit {
     {
         return Err(Reason::StaleRequest);
     }
+    // The hook just verified that Shift is up, before our first injected
+    // event. Discard any missed physical release from a previous desktop.
+    physical_shift(false);
     gate.commit_batch()?;
     // Capture a physical continuation even during the first UIA readback.
     crate::stages::watch(request.generation);

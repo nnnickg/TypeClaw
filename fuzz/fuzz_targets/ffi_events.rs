@@ -55,6 +55,9 @@ fuzz_target!(|data: &[u8]| {
                     out.as_mut_ptr(),
                     out.len(),
                 );
+                if byte(chunk, 7) & 0x80 != 0 {
+                    typeclaw_ffi::typeclaw_engine_defer_space(engine);
+                }
                 typeclaw_ffi::typeclaw_engine_defer_letter(engine, event.physical, event.modifiers);
                 typeclaw_ffi::typeclaw_engine_check_source(
                     engine,

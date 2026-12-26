@@ -127,7 +127,7 @@ enum Plan {
     #[default]
     None,
     Pending(Replacement),
-    Submitted(Replacement),
+    Submitted(Replacement, Deferred),
     Confirmed(Replacement),
     // An automatic edit which cannot be reversed from cached text.
     Completed(Replacement),
@@ -145,6 +145,19 @@ enum Continuation {
     },
 }
 
+// Deferred input belongs to exactly one submitted write.
+#[derive(Default)]
+struct Deferred {
+    space: Option<usize>,
+    letters: Vec<Stroke>,
+}
+
+impl Deferred {
+    fn is_empty(&self) -> bool {
+        self.space.is_none() && self.letters.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct Typing {
     binding: Option<(u64, Pair)>,
@@ -155,7 +168,6 @@ pub struct Typing {
     disallow_empty: bool,
     continuation: Continuation,
     automatic_delay: Option<u32>,
-    crossing: Vec<Stroke>,
 }
 
 impl Typing {
@@ -178,7 +190,6 @@ impl Typing {
         } else {
             engine.reset_token();
         }
-        self.crossing.clear();
         self.continuation = Continuation::None;
         self.edited = false;
         self.disallow_empty = false;
@@ -313,17 +324,15 @@ impl Typing {
         {
             return false;
         }
-        if !self.crossing.is_empty() {
-            return false;
-        }
         // Before dispatch the original token is still pending. The next
         // action can extend it, subject to fresh range verification.
         if self.queued_automatic() {
             return true;
         }
         match &mut self.plan {
-            Plan::Submitted(plan)
-                if self.trigger == Trigger::Automatic
+            Plan::Submitted(plan, deferred)
+                if deferred.is_empty()
+                    && self.trigger == Trigger::Automatic
                     && plan.delete == engine.token_len()
                     && plan.can_continue() =>
             {
@@ -360,11 +369,7 @@ impl Typing {
 
     fn extend_switched(&mut self, stroke: Stroke, limit: usize) -> Option<Layout> {
         let (_, pair) = self.binding.as_ref()?;
-        let old = pair.target.output(stroke)?;
-        let new = pair.active.output(stroke)?;
-        if !old.is_alphabetic() || !new.is_alphabetic() {
-            return None;
-        }
+        let (old, new) = pair.continuation(stroke, pair.active.layout)?;
         if self.trigger != Trigger::Automatic {
             return None;
         }
@@ -389,6 +394,11 @@ impl Typing {
             self.reset(engine);
             return ResetToken;
         }
+        // A non-deferred action cancels a submission. Restore the observed
+        // layout before processing it, even when the host omitted reset.
+        if matches!(self.plan, Plan::Submitted(..)) {
+            self.reset(engine);
+        }
         // Source confirmation can precede the editor using the new map.
         // Keep the reversible edit intact until another physical letter arrives.
         if matches!(action, Action::Letter(_))
@@ -407,6 +417,7 @@ impl Typing {
                 return SwitchFutureLayout(target);
             }
             self.reset(engine);
+            self.edited = true;
         }
         if !matches!(self.continuation, Continuation::None)
             && !matches!(action, Action::Letter(_))
@@ -798,7 +809,7 @@ impl Typing {
 
     /// A verified edit can already be in its destination input source.
     pub fn destination(&self) -> Option<u64> {
-        let (Plan::Pending(plan) | Plan::Submitted(plan)) = &self.plan else {
+        let (Plan::Pending(plan) | Plan::Submitted(plan, _)) = &self.plan else {
             return None;
         };
         let pair = self.pair()?;
@@ -815,8 +826,8 @@ impl Typing {
         let Plan::Pending(plan) = std::mem::take(&mut self.plan) else {
             return None;
         };
-        self.plan = Plan::Submitted(plan);
-        if let Plan::Submitted(plan) = &self.plan {
+        self.plan = Plan::Submitted(plan, Deferred::default());
+        if let Plan::Submitted(plan, _) = &self.plan {
             Some(plan)
         } else {
             None
@@ -826,8 +837,8 @@ impl Typing {
     /// The write is verified and the OS request is in flight. Keep only
     /// mapped letters, never a second write permit or a synthetic event.
     pub fn defer_letter(&mut self, engine: &Engine, action: Action) -> bool {
-        let (Plan::Submitted(plan), Action::Letter(stroke), Some(pair)) =
-            (&self.plan, action, self.pair())
+        let (Plan::Submitted(plan, deferred), Action::Letter(stroke), Some((_, pair))) =
+            (&mut self.plan, action, &self.binding)
         else {
             return false;
         };
@@ -836,13 +847,31 @@ impl Typing {
             || self.trigger.manual()
             || plan.target == pair.active.layout
             || (self.trigger == Trigger::Automatic && !plan.can_continue())
-            || self.crossing.len() + plan.delete >= engine.config().max_token_len
-            || !pair.active.output(stroke).is_some_and(char::is_alphabetic)
-            || !pair.target.output(stroke).is_some_and(char::is_alphabetic)
+            || deferred.letters.len() + plan.delete >= engine.config().max_token_len
+            || pair.continuation(stroke, plan.target).is_none()
         {
             return false;
         }
-        self.crossing.push(stroke);
+        deferred.letters.push(stroke);
+        true
+    }
+
+    /// Keep polling an issued switch across a plain space. A following
+    /// word needs its own evidence, including the exact preceding text.
+    pub fn defer_space(&mut self, engine: &Engine) -> bool {
+        let (Plan::Submitted(plan, deferred), Some((_, pair))) = (&mut self.plan, &self.binding)
+        else {
+            return false;
+        };
+        if engine.host_context().bypasses_engine()
+            || engine.host_context().automatic_switching_disabled
+            || self.trigger != Trigger::Automatic
+            || plan.target == pair.active.layout
+            || deferred.space.is_some()
+        {
+            return false;
+        }
+        deferred.space = Some(deferred.letters.len());
         true
     }
 
@@ -854,7 +883,7 @@ impl Typing {
         active: u64,
         elapsed_ms: u64,
     ) -> Result<(), Check> {
-        if !self.crossing.is_empty()
+        if matches!(&self.plan, Plan::Submitted(_, deferred) if !deferred.is_empty())
             && (elapsed_ms >= 250
                 || engine.host_context().bypasses_engine()
                 || engine.host_context().automatic_switching_disabled)
@@ -862,7 +891,7 @@ impl Typing {
             self.reset(engine);
             return Err(Check::Reject);
         }
-        if matches!(self.plan, Plan::Submitted(_))
+        if matches!(self.plan, Plan::Submitted(..))
             && self.destination() != Some(active)
             && self.pair().is_some_and(|p| p.active.id == active)
             && elapsed_ms < 250
@@ -876,14 +905,14 @@ impl Typing {
 
     /// Called only after the host has verified both the edit and OS source.
     pub fn confirm(&mut self, engine: &mut Engine, active: u64) -> bool {
-        if !matches!(self.plan, Plan::Submitted(_)) {
+        if !matches!(self.plan, Plan::Submitted(..)) {
             return false;
         }
         if self.destination() != Some(active) || engine.host_context().bypasses_engine() {
             self.reset(engine);
             return false;
         }
-        let Plan::Submitted(plan) = std::mem::take(&mut self.plan) else {
+        let Plan::Submitted(mut plan, deferred) = std::mem::take(&mut self.plan) else {
             return false;
         };
         let Some((_, pair)) = &mut self.binding else {
@@ -899,6 +928,25 @@ impl Typing {
         self.disallow_empty = false;
         // A mixed snapshot must never become the next toggle's destination.
         let continuation = std::mem::take(&mut self.continuation);
+        let mut letters = deferred.letters.into_iter();
+        let ends_with_space = deferred.space == Some(letters.len());
+        if ends_with_space && letters.len() == 0 {
+            return true;
+        }
+        if let Some(split) = deferred.space
+            && !ends_with_space
+        {
+            // The caret has reached the next word. The previous word can
+            // only serve as a prefix check, never as a write target.
+            for stroke in letters.by_ref().take(split) {
+                let Some(ch) = pair.active.output(stroke) else {
+                    return false;
+                };
+                plan.text.push(ch);
+            }
+            plan.text.push(' ');
+            self.trigger = Trigger::AfterSpace;
+        }
         if switched
             && (self.trigger == Trigger::AfterSpace
                 || matches!(continuation, Continuation::BeforeSwitch(_)))
@@ -909,8 +957,7 @@ impl Typing {
         } else if plan.delete != 0 && self.trigger != Trigger::AfterSpace {
             self.plan = Plan::Confirmed(plan);
         }
-        if !self.crossing.is_empty() {
-            let letters = std::mem::take(&mut self.crossing);
+        if letters.len() != 0 {
             if !self.interrupt_automatic(engine) {
                 self.reset(engine);
                 return false;
@@ -923,6 +970,9 @@ impl Typing {
                     self.reset(engine);
                     return false;
                 }
+            }
+            if ends_with_space {
+                self.trigger = Trigger::AfterSpace;
             }
         }
         true

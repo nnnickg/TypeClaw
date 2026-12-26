@@ -52,15 +52,15 @@ fn main() -> ExitCode {
     };
     let config_path = matches.get_one::<String>("config").map(Path::new);
     let result = match command {
-        "type" => cmd_type(&string_values(args, "keys"), config_path),
-        "stream" => cmd_stream(&[], config_path),
+        "type" => cmd_type(args, config_path),
+        "stream" => cmd_stream(config_path),
         "repl" => cmd_repl(config_path),
         "predict" => cmd_predict(args, config_path),
         "eval" => cmd_eval(args, config_path),
-        "model" => cmd_model(&[], config_path),
-        "pack" => cmd_pack(&pack_args_from_matches(args), config_path),
-        "config" => cmd_config(&config_args_from_matches(args), config_path),
-        "completions" => cmd_completions(&string_values(args, "shell")),
+        "model" => cmd_model(config_path),
+        "pack" => cmd_pack(args, config_path),
+        "config" => cmd_config(args, config_path),
+        "completions" => cmd_completions(args),
         other => Err(format!("unknown subcommand after clap parse: {other}")),
     };
 
@@ -220,56 +220,14 @@ fn cli() -> Command {
         )
 }
 
-fn pack_args_from_matches(matches: &ArgMatches) -> Vec<String> {
-    let Some((subcommand, sub_matches)) = matches.subcommand() else {
-        return Vec::new();
-    };
-
-    match subcommand {
-        "install" => vec![
-            "install".to_owned(),
-            required_string(sub_matches, "pack_dir").unwrap_or_default(),
-        ],
-        "list" => vec!["list".to_owned()],
-        "use" => vec![
-            "use".to_owned(),
-            required_string(sub_matches, "id").unwrap_or_default(),
-        ],
-        "inspect" => vec![
-            "inspect".to_owned(),
-            required_string(sub_matches, "pack").unwrap_or_default(),
-        ],
-        _ => Vec::new(),
-    }
+fn keys(args: &ArgMatches) -> impl Iterator<Item = &String> {
+    args.get_many::<String>("keys").into_iter().flatten()
 }
 
-fn config_args_from_matches(matches: &ArgMatches) -> Vec<String> {
-    let Some((subcommand, sub_matches)) = matches.subcommand() else {
-        return Vec::new();
-    };
-
-    match subcommand {
-        "init" => {
-            let mut args = vec!["init".to_owned()];
-            if let Some(path) = sub_matches.get_one::<String>("path") {
-                args.push(path.to_owned());
-            }
-            args
-        }
-        "show" => vec!["show".to_owned()],
-        _ => Vec::new(),
-    }
-}
-
-fn string_values(matches: &ArgMatches, name: &str) -> Vec<String> {
-    matches
-        .get_many::<String>(name)
-        .map(|values| values.cloned().collect())
-        .unwrap_or_default()
-}
-
-fn required_string(matches: &ArgMatches, name: &str) -> Option<String> {
-    matches.get_one::<String>(name).cloned()
+fn required_string<'a>(args: &'a ArgMatches, name: &str) -> Result<&'a str, String> {
+    args.get_one::<String>(name)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing required argument: {name}"))
 }
 
 fn load_config(explicit: Option<&Path>) -> Result<ConfigSource, String> {
@@ -298,14 +256,11 @@ fn normalized_secondary_id(config: &Config) -> String {
     host_config::normalized_secondary_id(config)
 }
 
-fn cmd_type(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("usage: typeclaw type <KEYS> [<KEYS>...]".into());
-    }
+fn cmd_type(args: &ArgMatches, explicit_config: Option<&Path>) -> Result<(), String> {
     let source = load_config(explicit_config)?;
     let mut engine = build_engine(&source.config)?;
 
-    for (idx, token) in args.iter().enumerate() {
+    for (idx, token) in keys(args).enumerate() {
         if idx > 0 {
             engine.observe(InputEvent::EndToken);
             println!("--- end of token ---");
@@ -344,10 +299,7 @@ fn process_token_verbose(engine: &mut Engine, token: &str) -> Result<(), String>
     Ok(())
 }
 
-fn cmd_stream(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("usage: typeclaw stream  (reads tokens from stdin, one per line)".into());
-    }
+fn cmd_stream(explicit_config: Option<&Path>) -> Result<(), String> {
     let source = load_config(explicit_config)?;
     let mut engine = build_engine(&source.config)?;
 
@@ -430,14 +382,13 @@ fn input_event_for_char(engine: &Engine, character: char) -> InputEvent {
 
 fn cmd_predict(args: &ArgMatches, explicit_config: Option<&Path>) -> Result<(), String> {
     let json = args.get_flag("json");
-    let tokens = string_values(args, "keys");
     let source = load_config(explicit_config)?;
     let mut engine = build_engine(&source.config)?;
 
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
 
-    for (idx, token) in tokens.iter().enumerate() {
+    for (idx, token) in keys(args).enumerate() {
         if idx > 0 {
             engine.reset_layout(Layout::English);
         }
@@ -862,11 +813,7 @@ fn parse_layout(value: &str, secondary: &str) -> Result<Layout, String> {
     }
 }
 
-fn cmd_model(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err("usage: typeclaw model".into());
-    }
-
+fn cmd_model(explicit_config: Option<&Path>) -> Result<(), String> {
     let source = load_config(explicit_config)?;
     let engine = build_engine(&source.config)?;
 
@@ -890,36 +837,16 @@ fn cmd_model(args: &[String], explicit_config: Option<&Path>) -> Result<(), Stri
     Ok(())
 }
 
-fn cmd_pack(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
-    match args.first().map(String::as_str) {
-        Some("install") => {
-            if args.len() != 2 {
-                return Err("usage: typeclaw pack install <PACK_DIR>".into());
-            }
-            install_pack(Path::new(&args[1]), explicit_config)
-        }
-        Some("list") => {
-            if args.len() != 1 {
-                return Err("usage: typeclaw pack list".into());
-            }
-            list_packs(explicit_config)
-        }
-        Some("use") => {
-            if args.len() != 2 {
-                return Err("usage: typeclaw pack use <ID>".into());
-            }
-            use_pack(args[1].as_str(), explicit_config)
-        }
-        Some("inspect") => {
-            if args.len() != 2 {
-                return Err("usage: typeclaw pack inspect <PACK_DIR|ID>".into());
-            }
-            inspect_pack(args[1].as_str(), explicit_config)
-        }
-        Some(other) => Err(format!(
-            "unknown pack subcommand: {other}\n\nusage: typeclaw pack <install|list|use|inspect>"
-        )),
-        None => Err("usage: typeclaw pack <install|list|use|inspect>".into()),
+fn cmd_pack(args: &ArgMatches, explicit_config: Option<&Path>) -> Result<(), String> {
+    match args.subcommand() {
+        Some(("install", sub)) => install_pack(
+            Path::new(required_string(sub, "pack_dir")?),
+            explicit_config,
+        ),
+        Some(("list", _)) => list_packs(explicit_config),
+        Some(("use", sub)) => use_pack(required_string(sub, "id")?, explicit_config),
+        Some(("inspect", sub)) => inspect_pack(required_string(sub, "pack")?, explicit_config),
+        _ => Err("usage: typeclaw pack <install|list|use|inspect>".into()),
     }
 }
 
@@ -1316,10 +1243,13 @@ fn cmd_repl(explicit_config: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_config(args: &[String], explicit_config: Option<&Path>) -> Result<(), String> {
-    match args.first().map(String::as_str) {
-        Some("init") => {
-            let target = args.get(1).map(PathBuf::from).or_else(config::home_default);
+fn cmd_config(args: &ArgMatches, explicit_config: Option<&Path>) -> Result<(), String> {
+    match args.subcommand() {
+        Some(("init", sub)) => {
+            let target = sub
+                .get_one::<String>("path")
+                .map(PathBuf::from)
+                .or_else(config::home_default);
             let target = target.ok_or_else(|| {
                 "could not locate ~/.config/typeclaw/config.toml; pass an explicit path".to_owned()
             })?;
@@ -1333,7 +1263,7 @@ fn cmd_config(args: &[String], explicit_config: Option<&Path>) -> Result<(), Str
             println!("wrote default config to {}", target.display());
             Ok(())
         }
-        Some("show") => {
+        Some(("show", _)) => {
             let source = load_config(explicit_config)?;
             ResolvedHostConfig::from_source(
                 ConfigSource {
@@ -1351,18 +1281,12 @@ fn cmd_config(args: &[String], explicit_config: Option<&Path>) -> Result<(), Str
             print!("{serialized}");
             Ok(())
         }
-        Some(other) => Err(format!(
-            "unknown config subcommand: {other}\n\nusage: typeclaw config <init|show> [path]"
-        )),
-        None => Err("usage: typeclaw config <init|show> [path]".into()),
+        _ => Err("usage: typeclaw config <init|show> [path]".into()),
     }
 }
 
-fn cmd_completions(args: &[String]) -> Result<(), String> {
-    let [shell] = args else {
-        return Err("usage: typeclaw completions <bash|elvish|fish|powershell|zsh>".into());
-    };
-    let shell = parse_completion_shell(shell)?;
+fn cmd_completions(args: &ArgMatches) -> Result<(), String> {
+    let shell = parse_completion_shell(required_string(args, "shell")?)?;
     let mut command = cli();
     generate(shell, &mut command, "typeclaw", &mut io::stdout());
     Ok(())
@@ -1622,7 +1546,10 @@ fn cli_respects_literal_arguments_and_active_layout() -> Result<(), Box<dyn std:
         .subcommand_matches("predict")
         .ok_or("missing predict")?;
     assert!(!args.get_flag("json"));
-    assert_eq!(string_values(args, "keys"), ["--json", "--foo"]);
+    assert_eq!(
+        keys(args).map(String::as_str).collect::<Vec<_>>(),
+        ["--json", "--foo"]
+    );
     assert_eq!(parse_layout("PL", "pl")?, Layout::Secondary);
     assert_eq!(parse_layout("secondary", "pl")?, Layout::Secondary);
     assert!(parse_layout("uk", "pl").is_err());

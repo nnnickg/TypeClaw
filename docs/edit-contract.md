@@ -18,7 +18,16 @@ Letters arriving on either side of confirmation can extend a converted
 prefix. A fresh read must show that exact prefix and the observed strokes
 on the old map followed by zero or more on the new one. Already correct
 text requires no write. A different field, an unexpected source, expiry
-or starting the next word cancels the proposal.
+or starting the next word cancels the proposal. A key that produces
+punctuation on the old map can continue a word if it produces a letter on
+the destination map.
+
+Deferred strokes belong to the submitted edit. A plain space during
+confirmation separates the words. If more letters arrive, the previous
+word and space must match exactly before the new word can be corrected.
+On macOS, cancelling an edit can leave a layout request in flight for up
+to 250 ms from dispatch. Only its exact destination can refresh the
+binding. That notification cannot revive the cancelled edit.
 
 A manual tap requires a matching field, caret and bounded text sample at
 press and release. It can repair one contiguous run from the other map
