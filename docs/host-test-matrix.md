@@ -62,3 +62,20 @@ Expected host behavior:
   the focused element and its parent containers. If TypeClaw is not
   Accessibility-trusted, terminal apps are still blocked by bundle id but
   embedded terminal panes may look like normal editor text.
+
+## Chrome cold start
+
+Start TypeClaw before launching a fresh Chrome process. With
+`TYPECLAW_STAGE_LOG=1` and debug logging enabled, check for
+`AXObserverAddNotification` returning `-25204`. A successful retry logs
+`observerReady`. Verify subsequent `AXFocusedUIElementChanged` notifications
+when the page replaces the focused editor without a mouse click.
+
+Use a fresh textarea for each gesture, then repeat with contenteditable.
+With ABC and the Russian pack, type `ghbdtn` and press Space. Expect
+`привет` followed by one space. Reset to ABC, type `port` and tap Option.
+Expect `зщке`. Both cases should leave Russian active. Record first attempts
+separately. A second attempt in the same field can hide a missing observer.
+
+Independently run the [accepted-write races](automatic-acceptance.md).
+Restoring notifications cannot revoke a range replacement Chrome already accepted.

@@ -1271,32 +1271,48 @@ private final class TypeClawAgent: NSObject {
         }
 
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
-        var registeredNotification = false
-        for notification in [
+        registerFocusNotifications(observer, appElement, [
             kAXFocusedUIElementChangedNotification,
             kAXFocusedWindowChangedNotification,
-        ] {
-            let status = AXObserverAddNotification(observer, appElement, notification as CFString, refcon)
-            if status == .success {
-                registeredNotification = true
-                if notification == kAXFocusedUIElementChangedNotification { observesFieldChanges = true }
+        ])
+    }
+
+    // A starting browser can time out before its AX tree is available. Retry
+    // only missing subscriptions, using the same observer for this activation.
+    private func registerFocusNotifications(
+        _ observer: AXObserver, _ appElement: AXUIElement, _ names: [String], attempt: Int = 0
+    ) {
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        var pending = [String]()
+        var added = false
+        for name in names {
+            let status = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
+            if status == .success || status == .notificationAlreadyRegistered {
+                added = true
+                if name == kAXFocusedUIElementChangedNotification { observesFieldChanges = true }
             } else {
-                logger.debug(
-                    "AXObserverAddNotification failed status=\(status.rawValue, privacy: .public) notification=\(notification as String, privacy: .public)"
-                )
+                if status == .cannotComplete { pending.append(name) }
+                logger.debug("AXObserverAddNotification failed status=\(status.rawValue, privacy: .public) notification=\(name, privacy: .public)")
             }
         }
-
-        guard registeredNotification else {
-            return
+        if added {
+            if accessibilityObserver == nil {
+                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+                accessibilityObserver = observer
+                logger.debug("AX observer attached attempt=\(attempt, privacy: .public)")
+            }
+            if attempt > 0 {
+                // Focus may have changed before the subscription took effect.
+                handlePotentialFocusChange(reason: "observerReady", immediate: true)
+            }
         }
-
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-        accessibilityObserver = observer
-        logger.debug(
-            "AX observer attached reason=\(reason, privacy: .public) pid=\(app.processIdentifier, privacy: .public)"
-        )
+        let delays: [TimeInterval] = [0.25, 0.5, 1]
+        guard !pending.isEmpty, attempt < delays.count else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
+            guard let self, self.accessibilityApplication === appElement,
+                  self.currentFrontmostApplication?.isActive == true else { return }
+            self.registerFocusNotifications(observer, appElement, pending, attempt: attempt + 1)
+        }
     }
 
     private func teardownAccessibilityObserver() {
