@@ -10,6 +10,7 @@ public struct TapInput {
     public let type: CGEventType
     public let keyCode: UInt16
     public let flags: CGEventFlags
+    public internal(set) var receivedAt: UInt64 = 0
 
     public init(type: CGEventType, keyCode: UInt16, flags: CGEventFlags) {
         self.type = type
@@ -100,7 +101,8 @@ public final class InputDelivery {
         DispatchQueue.main.async { [self] in
             // Expiry ends the old token, not the focus epoch. Later keys
             // still have their own deadlines and only the tail can edit.
-            let stale = DispatchTime.now().uptimeNanoseconds - arrival >= 250_000_000
+            let wait = DispatchTime.now().uptimeNanoseconds - arrival
+            let stale = wait >= 250_000_000
             let valid = lock.withLock {
                 guard epoch == context else { return false }
                 queued -= 1
@@ -108,7 +110,17 @@ public final class InputDelivery {
                 defer { expired = stale }
                 return !stale || !expired
             }
-            if valid { deliver(stale ? nil : input) }
+            guard valid else { return }
+            if stale {
+                deliver(nil)
+            } else {
+                var event = input
+                event?.receivedAt = arrival
+                deliver(event)
+            }
+            if performanceLogAll && input?.type == .keyDown {
+                logPerformance(name: "input.queueWait", elapsedMs: Double(wait) / 1_000_000, thresholdMs: 0)
+            }
         }
     }
 }

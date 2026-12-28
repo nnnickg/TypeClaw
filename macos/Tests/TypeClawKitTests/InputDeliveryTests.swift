@@ -41,6 +41,27 @@ final class InputDeliveryTests: XCTestCase {
         XCTAssertEqual(seen, [1, 2, 3, 4, 5])
     }
 
+    func testDeliveredKeysKeepTheirArrivalTimesWhenMainIsBacklogged() {
+        let input = InputDelivery()
+        let done = expectation(description: "both keys delivered")
+        done.expectedFulfillmentCount = 2
+        var times = [UInt64]()
+        let start = DispatchTime.now().uptimeNanoseconds
+        input.submit(key) { event in
+            times.append(event!.receivedAt)
+            done.fulfill()
+        }
+        let boundary = DispatchTime.now().uptimeNanoseconds
+        input.submit(key) { event in
+            times.append(event!.receivedAt)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 1)
+        XCTAssertGreaterThanOrEqual(times[0], start)
+        XCTAssertLessThanOrEqual(times[0], boundary)
+        XCTAssertGreaterThanOrEqual(times[1], boundary)
+    }
+
     func testOverflowCancelsOldBurstOnceThenAcceptsNewInput() {
         let input = InputDelivery()
         let done = expectation(description: "reset")

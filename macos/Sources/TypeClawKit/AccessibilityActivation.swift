@@ -18,8 +18,13 @@ public final class AccessibilityActivation {
         requiresVerifiedFocus = true
         // Native browser controls can be visible before the web editor.
         // Resume discovery once, only if both focus queries now have no value.
-        guard appStatus == AXError.noValue.rawValue, failure == .lookup(appStatus),
-              !isProbing, let resume = deferredProbe else { return }
+        guard appStatus == AXError.noValue.rawValue, failure == .lookup(appStatus) else { return }
+        resumeDiscoveryForMissingFocus()
+    }
+
+    public func resumeDiscoveryForMissingFocus() {
+        requiresVerifiedFocus = true
+        guard !isProbing, let resume = deferredProbe else { return }
         deferredProbe = nil
         resume()
     }
@@ -63,7 +68,7 @@ public final class AccessibilityActivation {
 
     func begin(probe: @escaping (Step) -> Outcome, refresh: @escaping () -> Void) {
         deferredProbe = { [weak self] in
-            self?.run(step: .enhanced(manualEnabled: false), probe: probe, refresh: refresh)
+            self?.run(probe: probe, refresh: refresh)
         }
         run(probe: probe, refresh: refresh)
     }
@@ -75,8 +80,8 @@ public final class AccessibilityActivation {
         case next(Step), refresh, stop
     }
 
-    // Request manual access immediately, allow foreground ownership to settle,
-    // then back off to one read per second. Never poll indefinitely.
+    // Check published focus before requesting a tree, then back off to one
+    // read per second. Never poll indefinitely.
     func run(delays: ArraySlice<TimeInterval> = [0, 0.25, 0.25, 0.5, 1, 1, 1],
              step: Step = .manual, probe: @escaping (Step) -> Outcome, refresh: @escaping () -> Void) {
         guard let delay = delays.first else { return }
@@ -96,9 +101,6 @@ public final class AccessibilityActivation {
 
     static func probe(_ step: Step, focus: (Bool) -> Result<pid_t?, LayoutTrace.FocusFailure>,
                       supportsEnhanced: () -> Bool, request: (String) -> Bool, pid: pid_t) -> Outcome {
-        if step == .manual {
-            return .next(.enhanced(manualEnabled: request("AXManualAccessibility")))
-        }
         for system in [false, true] {
             switch focus(system) {
             case .success(let owner): return owner == pid ? .refresh : .next(step)
@@ -109,6 +111,9 @@ public final class AccessibilityActivation {
                 return .next(step)
             case .failure: return .stop
             }
+        }
+        if step == .manual {
+            return .next(.enhanced(manualEnabled: request("AXManualAccessibility")))
         }
         if case .enhanced(let manualEnabled) = step {
             let enhanced = supportsEnhanced() && request("AXEnhancedUserInterface")

@@ -7,10 +7,14 @@ private let performanceLogger = Logger(
     subsystem: "io.github.nnnickg.typeclaw.agent",
     category: "Performance"
 )
-private let performanceLogAll = ProcessInfo.processInfo.environment["TYPECLAW_PERF_LOG_ALL"] == "1"
+let performanceLogAll = ProcessInfo.processInfo.environment["TYPECLAW_PERF_LOG_ALL"] == "1"
 
 public func logPerformance(name: String, started: TimeInterval, thresholdMs: Double = 0.25) {
     let elapsedMs = (ProcessInfo.processInfo.systemUptime - started) * 1000.0
+    logPerformance(name: name, elapsedMs: elapsedMs, thresholdMs: thresholdMs)
+}
+
+func logPerformance(name: String, elapsedMs: Double, thresholdMs: Double) {
     guard performanceLogAll || elapsedMs >= thresholdMs else {
         return
     }

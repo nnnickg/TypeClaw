@@ -45,12 +45,11 @@ Expected host behavior:
   inline ownership UI, no overlay.
 - When Rust returns `SwitchFutureLayout`, TypeClaw replaces the current token
   once and changes the real macOS keyboard source for future keys.
-- TypeClaw requests an Accessibility selection, checks the range and posts
-  Unicode once. If focus changes between decision and post, TypeClaw must cancel the
-  replacement. If focus changes after selection but before Unicode insertion,
-  the selected text can remain selected and the token may be left unchanged.
-  Treat any wrong-field replacement or wrong-field selection as a release
-  blocker.
+- TypeClaw uses a range write where supported, or verifies an Accessibility
+  selection before sending Unicode. If focus changes before dispatch, TypeClaw
+  must cancel the edit. Check both fields after dispatch because the provider
+  can still apply a previously accepted write. Treat any wrong-field edit,
+  stale overwrite, dropped character or incorrect Undo as a release blocker.
 - Password fields bypass TypeClaw observation.
 - Apps in `apps.disable_auto_bundle_ids` disable automatic layout switching but
   still allow standalone Option in normal non-secure fields.
@@ -76,6 +75,11 @@ With ABC and the Russian pack, type `ghbdtn` and press Space. Expect
 `привет` followed by one space. Reset to ABC, type `port` and tap Option.
 Expect `зщке`. Both cases should leave Russian active. Record first attempts
 separately. A second attempt in the same field can hide a missing observer.
+
+Repeat by clicking inside an existing word and tapping Option once as soon
+as the caret appears. Verify the entire word and the original caret offset.
+Repeat with a native control focused first and a web editor focused second.
+Run these checks without forcing renderer accessibility.
 
 Independently run the [accepted-write races](automatic-acceptance.md).
 Restoring notifications cannot revoke a range replacement Chrome already accepted.

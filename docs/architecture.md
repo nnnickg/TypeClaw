@@ -1,180 +1,70 @@
 # Architecture
 
-## Shared editor contract
+TypeClaw observes physical key positions from a listen-only macOS event tap. The active input source and editor insert the original key. Rust proposes a word conversion. Swift verifies and applies that conversion through the editor, then asks macOS to select the destination input source.
 
-The macOS host feeds physical actions into the [Rust typing session](../crates/typeclaw-core/src/typing.rs).
-It tracks the exact source pair, pending correction, edits and caret offset.
-Manual requests wait 15 ms. For automatic proposals, Rust compares the
-frequency of the proposed word with the combined frequency of longer words
-in the existing prefix sample. It waits 80 ms when continuations dominate
-and 15 ms when the complete word dominates. A tie uses typing cadence.
-Another letter can resume the queued token on its original map.
-An unmodified Space can instead finish the proposal after 2 ms. Rust requires
-the exact word and a single space or nonbreaking space in the editor.
-
-The adapter supplies a bounded [snapshot](../crates/typeclaw-core/src/edit.rs)
-around a collapsed caret. `Typing::prepare` resolves the whole word and the
-caret offset. It permits one delayed read if the provider still shows the
-immediate previous token. The adapter must verify the same field and a one-unit
-caret advance. Never repeat a write.
-
-After verifying the edit and caret, the adapter requests the destination once
-and passes the observed source ID to `Typing::check_source`. An unchanged source
-can take up to 250 ms to settle. A different source cancels confirmation.
-The confirmed destination becomes the active map for subsequent keys.
-Space clears the previous word's toggle history and keeps the active map.
-
-When input overlaps a switch, the adapter reports the overlap to Rust.
-A fresh snapshot must match the converted prefix and every new stroke on
-the two bound maps, in order, with at most one transition to the destination.
-Across a space the previous edit must still be adjacent and only the new
-word is eligible. Already correct text requires no write. A different field,
-source pair, caret or spelling invalidates recovery.
-
-macOS owns Accessibility, Unicode delivery and input-source selection.
-
-## macOS event flow
-
-```text
-keyDown
--> Swift host reads cached host context
--> Swift translates the event to TcEvent
--> Rust observes the event and updates token/layout state
--> macOS/app inserts the key normally
--> on a switch decision, Swift replaces the just-typed token once
--> Swift schedules a real input-source switch for future keys
+```mermaid
+flowchart LR
+    Key[Physical input] --> Editor[macOS and editor insert the key]
+    Key --> Tap[Listen-only event tap]
+    Tap --> Delivery[InputDelivery captures revision and arrival]
+    Delivery --> Agent[Swift agent on main]
+    AX[Accessibility focus and policy workers] --> Agent
+    Agent --> FFI[C ABI]
+    FFI --> Typing[Rust Typing session]
+    Typing --> Engine[Rust layout maps and scoring]
+    Typing --> Plan[Verified word and caret plan]
+    Agent --> Sample[Bounded editor sample]
+    Sample --> Plan
+    Plan --> Write[Swift editor transaction]
+    Write --> Editor
+    Write --> TIS[Select and confirm macOS input source]
+    TIS --> Agent
 ```
 
-TypeClaw is a pass-through state machine. It does not compose inline text, draw
-an overlay, or call host insertion/replacement APIs per key. Host mutation is a
-single explicit token-replacement side effect when Rust decides the active token
-belongs to the other layout.
+## Ownership
 
-The embedded default language pair is English plus Ukrainian. External packs
-replace only the secondary side.
+| Component | Responsibility |
+| --- | --- |
+| [macOS agent](../macos/Sources/TypeClawAgent/main.swift) | Launch and permissions, CGEvent tap, application and field lifecycle, gesture recognition, edit scheduling, input-source confirmation and recovery. |
+| [InputDelivery](../macos/Sources/TypeClawKit/InputDelivery.swift) | Transfers keycode, flags and arrival time to main. Invalidates edit authority on new input before main handles it. Drops old focus epochs and caps or expires backlogs. |
+| [FocusLookup](../macos/Sources/TypeClawKit/FocusLookup.swift), [AccessibilityActivation](../macos/Sources/TypeClawKit/AccessibilityActivation.swift), [AccessibilityRefresh](../macos/Sources/TypeClawKit/AccessibilityRefresh.swift) | Discover the owner and focused element. Publish cached host policy. Request accessibility flags only after both focus queries report missing focus. Revalidate against focus, source and input generations. |
+| [EditorCaret](../macos/Sources/TypeClawKit/EditorCaret.swift), [TextReplacer](../macos/Sources/TypeClawKit/TextReplacer.swift) | Read bounded UTF-16 samples, select a provider write route, check focus and text, submit a single write, verify text and restore the caret when needed. |
+| [KeyboardSource](../macos/Sources/TypeClawKit/KeyboardSource.swift), macOS `InputSourceSwitcher` | Read native keyboard source IDs and translation tables via TIS and build the source pair. Request a real source switch and report the observed source. |
+| [typeclaw-core](../crates/typeclaw-core/src) | `engine`/`score` classify English and secondary candidates from physical positions. `sources` binds native maps and identities. `typing` plans corrections and tracks overlapping keys. `edit` resolves word/UTF-16 ranges and timing. `transaction` controls one-shot side effects and readback. |
+| [typeclaw-ffi](../crates/typeclaw-ffi/include/typeclaw.h) | Owns the engine and typing session behind opaque C handles. An observation returns a tag and layout. Prepare, readback and source confirmation cross the C ABI explicitly. |
+| [typeclaw-host-config](../crates/typeclaw-host-config/src/lib.rs) | Resolves TOML, paths, language pack, source IDs and policy. Secure/terminal/fully disabled surfaces bypass both modes. `disable_auto_bundle_ids` allows manual conversion. |
+| [typeclaw-cli](../crates/typeclaw-cli/src/main.rs), [typeclaw-data](../crates/typeclaw-data/src/main.rs) | CLI prediction, replay, evaluation and pack management. Data tooling compiles dictionaries, prefix indexes and n-grams. Release agents embed English and Ukrainian. Local packs can replace the secondary data. |
 
-## Crates
+## Input and editing
 
-### `typeclaw-core`
+1. The listener returns the original event. Swift handles metadata on main and uses cached field policy plus live secure-input and source checks. AX discovery runs on workers. Observer registration, some focus checks, transaction stages and TIS calls still run on main.
+2. In automatic mode Rust tracks the token, scores both maps and queues a proposal. It uses 15 or 80 ms based on completion evidence and typing cadence. Plain Space can finish a queued proposal after 2 ms when the sample verifies the word and delimiter. These are correction waits after original input delivery.
+3. A standalone Option press arms a bounded read and release requests a conversion after 15 ms. An intervening click, key or changed context can cancel it. The read scheduled on press may complete after release. The eventual edit sample must match it. Rust can resolve a pre-existing word at a verified caret using the native maps and restore the original offset. Empty eligible fields have a layout-only path.
+4. Swift and Rust prepare a verified transaction for the field, original word, range, caret, source and input revision. Chromium `AXTextArea` and AppKit shared text editors can use `AXReplaceRangeWithText`. Other eligible paths use a verified selection followed by tagged Unicode events. Provider acceptance and confirmed readback are separate. An uncertain write is never repeated.
+5. After readback and any caret restoration, TypeClaw requests the real destination once. Confirmation can take up to 250 ms. Rust handles a narrowly verified tail of keys that overlapped the switch, including a Space boundary. See [the edit contract](edit-contract.md) for cancellation and recovery rules.
 
-Pure Rust. Hot path has no I/O. It owns:
+## Release history
 
-- `PhysicalKey`, `LetterEvent`, `InputEvent`
-- token buffer and rendered layout candidates
-- scoring and layout decisions
-- `Engine::observe(InputEvent) -> ObservationOutput`
-- `Engine::force_switch_layout() -> ObservationOutput`
+| Release | Change |
+| --- | --- |
+| v1.x | The public macOS host used pass-through observation after experiments with owned composition and overlays. v1.2.7 added the experimental Windows host. v1.3.0 moved to native source maps. |
+| v2.x | Shared Rust typing and edit-transaction state. v2.3.0 added existing-word conversion at the caret. |
+| v3.2.x | Reworked caret boundaries and recovered more missing or delayed focus observations. |
+| v3.3.x | Added recovery for input overlapping submission and source confirmation. |
+| [v3.4.0](https://github.com/nnnickg/TypeClaw/releases/tag/v3.4.0) | Adopted AppKit and Chromium range writes. |
+| [v3.5.0](https://github.com/nnnickg/TypeClaw/releases/tag/v3.5.0) | Removed the Windows host, retried timed-out focus subscriptions and tightened revision checks around AX reads. Release notes document wrong-field and stale-range risk. |
+| [v3.5.1](https://github.com/nnnickg/TypeClaw/releases/tag/v3.5.1) | Starts field discovery before focus subscriptions are ready, batches AX policy reads, recovers early letters and measures cadence from tap arrival. |
 
-The engine returns state notifications, not text:
+## Reliability and latency
 
-- `ObservationAction::None`
-- `ObservationAction::SwitchFutureLayout(Layout)`
-- `ObservationAction::ResetToken`
+- macOS Accessibility validates a range in separate calls from the write. Chrome can accept a write, change focused fields, and then apply the write to the new field. Cancellation and readback cannot revoke the accepted operation. The stored experiments also reproduce same-length stale overwrites in AppKit and Chrome, and incorrect Undo grouping in AppKit. See [live acceptance](automatic-acceptance.md) and [the stale range repro](edit-contract.md#same-length-overwrite-repro).
+- A fresh disposable run on the current tree reproduced the Chrome failure for textarea and contenteditable with both Space and Option. The other field changed in all eight focus-race cases, and the newer text in the original field was overwritten in all four stale-text cases. In the AppKit fixture both stale edits overwrote newer text and Space correction merged with typing in Undo. These are controlled fixtures and do not estimate real-world failure rates.
+- Three latency measures matter independently. **Key-to-visible** measures the original character in the app with the agent off and on. **Observer latency** covers tap delivery, queue wait and Swift/Rust work. **Correction latency** covers delay, sample, edit, caret and real source confirmation. `processKey` starts on main after dispatch. It cannot measure key-to-visible latency.
+- A release-build benchmark of 30,000 first-letter calls through the Swift wrapper and Rust with native ABC/Ukrainian mappings measured 0.709 µs at p99. It excludes the tap, queue, AX, TIS and app rendering. On the installed v3.5.0 agent, a four-hour timing log sampled AX refreshes up to 390.6 ms and `processKey` up to 4.59 ms. The log is thresholded and has no app paint observations. It cannot establish p99 or attribute a visible stall to ChatGPT.
+- The default CI suite checks logic and build artifacts. Live tests are opt-in. The disposable Chrome race fixture forces renderer accessibility. Test cold discovery separately with Chrome's normal startup settings, and exercise the real keyboard in the target apps. See the [host matrix](host-test-matrix.md).
 
-`docs/invariants.md` is the contract for host behavior.
+## Product direction
 
-### `typeclaw-host-config`
-
-Rust config and host-policy layer shared by CLI and FFI. It owns TOML parsing,
-environment overrides, default config paths, app disable policy, and host-surface
-classification from bundle id, secure-input state, and Accessibility facts.
-
-The app policy surface is intentionally small:
-
-- `disable_bundle_ids`: full bypass, including manual Option.
-- `disable_auto_bundle_ids`: automatic switching disabled, manual Option still
-  allowed in normal non-secure fields.
-
-There is no live-rendering policy because there is no live composition path.
-
-### `typeclaw-ffi`
-
-C ABI for the macOS bundle. The hot path is:
-
-- `typeclaw_engine_observe(engine, TcEvent, *out TcObservation)`
-- `typeclaw_engine_force_switch_layout(engine, *out TcObservation)`
-- `typeclaw_engine_reset_token`
-- `typeclaw_engine_reset_layout`
-- `typeclaw_engine_set_host_context`
-- `typeclaw_engine_current_layout`
-- `typeclaw_engine_token_len`
-- `typeclaw_engine_queued_automatic`
-- `typeclaw_engine_delay_ms`
-- `typeclaw_engine_sample_radius`
-- `typeclaw_engine_prepare_edit`
-- `typeclaw_engine_check_source`
-- `typeclaw_engine_pending_replacement_delete_count`
-- `typeclaw_engine_pending_replacement_utf8_len`
-- `typeclaw_engine_pending_replacement_inverse_utf8_len`
-- `typeclaw_engine_copy_pending_replacement_inverse_utf8`
-- `typeclaw_engine_take_pending_replacement_utf8`
-
-`TcObservation` is lifetime-free and text-free:
-
-```c
-typedef struct {
-    uint8_t tag;
-    uint8_t layout;
-} TcObservation;
-```
-
-### `typeclaw-cli`
-
-CLI tools use the same observer engine. `predict`, `stream`, and `eval` inspect
-the engine's final candidates/layout; they do not simulate committed host text as
-engine output. `repl` shows pass-through host text plus the observed state trace.
-
-### `macos/`
-
-The macOS target is an LSUIElement background agent plus Swift wrappers:
-
-- `TypeClawKit/Engine.swift` wraps `TcEngine*` and decodes `TcObservation`.
-- `TypeClawKit/HostConfig.swift` wraps opaque Rust config/policy.
-- `TypeClawKit/KeyCodeMap.swift` maps ANSI virtual keycodes to Rust physical
-  key indices.
-- `TypeClawKit/TextReplacer.swift` owns the cancellable replacement transaction
-  and an injectable synthetic-event boundary used by deterministic Swift tests.
-- `TypeClawAgent/main.swift` installs a listen-only `CGEventTap`, observes
-  keys, replaces switched tokens by selecting the previous tracked token and
-  posting Unicode over that selection, and selects real macOS keyboard input
-  sources for future keys. Installed app
-  bundles register the main app with `SMAppService` so TypeClaw launches at
-  login. Startup explicitly requests Accessibility and Input Monitoring before
-  creating the event tap.
-- `TypeClawSmoke/main.swift` verifies the static archive and pass-through
-  observer behavior.
-- `TypeClawKitTests/TextReplacerTests.swift` covers cancellation, focus
-  invalidation, and synthetic-event failure before transaction completion.
-
-The old compositor files are gone. There is no inline rendering path and no
-per-key direct-commit path.
-
-Startup is fail-fast. If config loading, engine construction, event-tap
-creation, or run-loop source creation fails, the macOS agent reports the error
-and exits non-zero rather than running as a disabled accessory process.
-
-## Data Flow
-
-1. The listen-only event tap receives a raw `CGEvent`.
-2. Swift cancels pending standalone Option switch if a real key arrives.
-3. Swift uses cached host facts/policy only. AX refresh runs asynchronously off
-   the key path and publishes a fresh policy when ready.
-4. Secure, terminal, and disabled surfaces reset/bypass the engine.
-5. Printable letters are sent as physical-key `TcEvent`s.
-6. Rust handles delimiters, resuming a queued proposal, token scoring and
-   verified manual toggles. Standalone Option requests a manual switch.
-7. Swift schedules the delay returned by Rust and supplies the focused
-   editor sample. Rust checks the word before Swift requests a selection.
-8. Swift verifies the selection, posts Unicode once, checks the inserted
-   text and restores the caret. A focus change or unexpected range stops
-   the operation.
-9. Swift requests the destination and reports the actual source to Rust.
-   The next word starts on that confirmed source.
-
-## Non-Goals
-
-- Host-owned inline composition.
-- Overlay impersonation of editor text.
-- Per-key insertion or replacement.
-- Cloud inference.
-- Layouts needing keys outside the current 34-position physical-key model.
+1. Keep the listen-only tap, the Rust planner and real source switching. Verify first-letter visibility before adding more focus or timing logic. The [operator runbook](operator-runbook.md#logs) describes the separate timing probes.
+2. For native Chrome support, the writer needs to compare document/frame, field, caret and expected old text inside the renderer at commit. The exposed AX candidates in [live acceptance](automatic-acceptance.md#chrome-native-write-comparison-on-v340) fail that contract. A renderer-local experiment on Chrome 159.0.8154.113 corrected both fixtures, preserved the caret and restored the old text with one Undo in four baseline cases. It refused all 12 changed-focus, changed-text and moved-caret cases. The experiment used JavaScript `execCommand('insertText')` in a disposable page, emitted `input` but omitted `beforeinput`, and did not test framework-controlled content or the native agent. It demonstrates the validation boundary. The native feature requires a browser API with that contract or a Chromium change that exposes one. Treat the address bar and desktop ChatGPT as separate providers. [MDN editing API notes](https://developer.mozilla.org/en-US/docs/Web/API/Document/execCommand)
+3. Qualify native-app writers independently. InputMethodKit can be evaluated with a small prototype if the product can own an input source. Existing-word replacement, formatter behavior and Undo each need verification with real editors. Require correct manual and automatic edits, exact caret/source, one-step Undo, surrounding text preservation and zero wrong-field or stale writes in supported surfaces.
