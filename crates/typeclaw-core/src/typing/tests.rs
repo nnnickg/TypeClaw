@@ -732,6 +732,32 @@ fn click_cancels_automatic_work_even_when_the_new_word_matches() {
 }
 
 #[test]
+fn manual_word_can_be_short_inside_an_overlong_punctuation_run() {
+    let (mut engine, pair) = fixture().unwrap();
+    let nearby = "ab-".repeat(42);
+    let mut typing = Typing::default();
+    typing.bind(&mut engine, 1, Some(pair));
+
+    for (prefix, suffix) in [(nearby.as_str(), ""), ("", nearby.as_str())] {
+        typing.reset(&mut engine);
+        typing.observe(&mut engine, Action::Manual);
+        let sample = Snapshot::new(format!("{prefix}(po"), &format!("rt){suffix}"));
+        let word = typing.prepare_detailed(&engine, &sample, false).unwrap();
+        assert_eq!((word.text, word.trailing), ("port", 2));
+        let edit = typing.submit().unwrap();
+        assert_eq!(
+            (edit.text.as_str(), edit.delete, edit.trailing),
+            ("зщке", 4, 2)
+        );
+
+        let corrected = Snapshot::new(format!("{prefix}(зщ"), &format!("ке){suffix}"));
+        assert!(corrected.confirms_restored(&word, &edit.text));
+        let wrong_neighbor = Snapshot::new(format!("x{prefix}(зщ"), &format!("ке){suffix}"));
+        assert!(!wrong_neighbor.confirms_restored(&word, &edit.text));
+    }
+}
+
+#[test]
 fn untracked_word_must_be_complete_and_permitted() {
     let (mut engine, pair) = fixture().unwrap();
     let mut typing = Typing::default();

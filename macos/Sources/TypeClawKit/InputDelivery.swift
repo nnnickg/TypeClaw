@@ -31,6 +31,31 @@ public struct TapInput {
     }
 }
 
+public struct StandaloneOption {
+    public enum Phase: Equatable { case pressed, released, canceled }
+
+    private var pressedKey: UInt16?
+    private var chord = false
+
+    public init() {}
+
+    public mutating func observe(_ event: TapInput) -> Phase {
+        guard event.flags.contains(.maskAlternate) else {
+            defer { self = StandaloneOption() }
+            return event.isOption && !chord && pressedKey == event.keyCode
+                && event.otherShortcutModifiers.isEmpty ? .released : .canceled
+        }
+        // The aggregate Option flag stays set when one of two Option keys
+        // is released. Do not interpret that edge as another standalone tap.
+        guard event.isOption, event.otherShortcutModifiers.isEmpty, pressedKey == nil, !chord else {
+            chord = true
+            return .canceled
+        }
+        pressedKey = event.keyCode
+        return .pressed
+    }
+}
+
 public final class InputDelivery {
     private let lock = NSLock()
     private var context: UInt64 = 0

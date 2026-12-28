@@ -6,7 +6,7 @@ alphabet must match the pack's 26 letter positions as a set in each case.
 Unsupported positions, multi-unit output and dead slots break the token.
 A direct accented letter can convert. A multi-key composition without one
 corresponding destination stroke stays literal. Option chords bypass
-conversion.
+conversion, including holding both Option keys at once.
 
 A punctuation key can produce a letter on the other layout. For a trailing
 run of such keys, the shared engine compares the full mapping with completed

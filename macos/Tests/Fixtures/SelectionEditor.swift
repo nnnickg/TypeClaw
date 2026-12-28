@@ -73,6 +73,14 @@ DispatchQueue.global().async {
                 editor.string = "ghsdbn"
                 editor.setSelectedRange(NSRange(location: 6, length: 0))
             }
+            if ["unicode-edges", "unicode-left-changed", "unicode-right-changed"].contains(line) {
+                window.makeFirstResponder(editor)
+                let left = line == "unicode-left-changed" ? "💥" : "💡"
+                let right = line == "unicode-right-changed" ? "🥳" : "😀"
+                let padding = String(repeating: " ", count: 126)
+                editor.string = "a\(left)\(padding)port\(padding)\(right)z"
+                editor.setSelectedRange(NSRange(location: 131, length: 0))
+            }
             if line == "rewrite" {
                 guard window.firstResponder === editor else {
                     output("focus changed")
