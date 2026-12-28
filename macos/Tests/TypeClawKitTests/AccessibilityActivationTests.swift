@@ -41,10 +41,9 @@ final class AccessibilityActivationTests: XCTestCase {
         var steps: [Activation.Step] = []
         activation.begin(probe: { step in
             steps.append(step)
-            if step == .manual { return .next(.enhanced(manualEnabled: false)) }
             return .refresh
         }, refresh: {
-            if steps.count == 2 { native.fulfill() } else { published.fulfill() }
+            if steps.count == 1 { native.fulfill() } else { published.fulfill() }
         })
         wait(for: [native], timeout: 2)
         activation.stopProbing()
@@ -52,9 +51,11 @@ final class AccessibilityActivationTests: XCTestCase {
         activation.recordFallback(appStatus: missing, failure: .secureField)
         activation.recordFallback(appStatus: AXError.cannotComplete.rawValue, failure: .lookup(missing))
         XCTAssertFalse(activation.isProbing)
-        activation.recordFallback(appStatus: missing, failure: .lookup(missing))
+        // The policy worker can discover missing focus even when the key
+        // handler has never been able to bind the new field.
+        activation.resumeDiscoveryForMissingFocus()
         wait(for: [published], timeout: 2)
-        XCTAssertEqual(steps, [.manual, .enhanced(manualEnabled: false), .enhanced(manualEnabled: false)])
+        XCTAssertEqual(steps, [.manual, .manual])
         activation.recordFallback(appStatus: missing, failure: .lookup(missing))
         XCTAssertFalse(activation.isProbing)
     }
@@ -70,14 +71,25 @@ final class AccessibilityActivationTests: XCTestCase {
 
     func testDelayedTreeRequestsEachFlagOnceThenOnlyReadsFocus() {
         let check = Activation.Step.enhanced(manualEnabled: true)
-        XCTAssertEqual(probe(.manual, [], flags: ["AXManualAccessibility"]), .next(check))
+        XCTAssertEqual(probe(.manual, [missing, missing], flags: ["AXManualAccessibility"]), .next(check))
         XCTAssertEqual(probe(check, [missing, missing], flags: ["AXEnhancedUserInterface"]), .next(.poll))
         XCTAssertEqual(probe(.poll, [missing, missing]), .next(.poll))
         XCTAssertEqual(probe(.poll, [missing, .success(42)]), .refresh)
         XCTAssertEqual(probe(.poll, [.success(42)]), .refresh)
     }
 
-    func testNeverRequestEnhancedForVisibleTransientForeignOrUnqualifiedFocus() {
+    func testDoNotRequestFlagsForVisibleOrBusyFocus() {
+        let busy = Reading.failure(.lookup(AXError.cannotComplete.rawValue))
+        for step in [Activation.Step.manual, .enhanced(manualEnabled: false), .poll] {
+            XCTAssertEqual(probe(step, [.success(42)]), .refresh)
+            XCTAssertEqual(probe(step, [missing, .success(42)]), .refresh)
+            XCTAssertEqual(probe(step, [busy, .success(42)]), .refresh)
+            XCTAssertEqual(probe(step, [busy, missing]), .next(step))
+            XCTAssertEqual(probe(step, [missing, .success(9)]), .next(step))
+        }
+    }
+
+    func testEnhancedDiscoveryRequiresAMissingTreeAndProviderSupport() {
         let check = Activation.Step.enhanced(manualEnabled: false)
         XCTAssertEqual(probe(check, [.success(42)]), .refresh)
         XCTAssertEqual(probe(check, [missing, .success(42)]), .refresh)

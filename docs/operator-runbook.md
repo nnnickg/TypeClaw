@@ -16,6 +16,17 @@ default. To log every measured path:
 TYPECLAW_PERF_LOG_ALL=1 "$HOME/Applications/TypeClaw.app/Contents/MacOS/TypeClaw"
 ```
 
+Run a single agent during the diagnostic. `input.queueWait` measures delivery
+from the listener to main. `processKey` covers the main handler. `ffi.observe`
+measures its engine call. `accessibilitySnapshot.refresh` and
+`replacement.confirmed` describe separate editor operations. Full logging changes
+the workload. For key-to-visible comparisons, measure the first real letter
+in a fresh, unsent composer with the agent off, enabled normally, and with the
+app in `disable_bundle_ids`. On ChatGPT Desktop 26.1218.51550 the bundle ID is
+`com.openai.codex`. Check the installed bundle ID if the app version differs.
+Compare first letters after switching into the app with subsequent letters
+in the same field. Make the layout and composer state identical for each run.
+
 ### Focus lookup on macOS
 
 Quit the other copy first. From the directory containing the diagnostic app,
@@ -46,8 +57,9 @@ current request. A second `lookup_failed` includes the system AX status.
 A verified lookup permits input-source binding. It does not prove a write
 or a source change. Verify the next character in the same field.
 
-TypeClaw checks for a writable `AXManualAccessibility` on activation, even
-when the app cannot send focus notifications. If both focus APIs still
+TypeClaw starts focus discovery on activation even when the app cannot send
+focus notifications. If neither focus API reports a focused element, it
+checks for writable `AXManualAccessibility`. If both focus APIs still
 report `-25212`, TypeClaw checks for `ChromiumBaseVersion` or both exported
 Chromium file types (`org.chromium.extension` and `org.chromium.shortcut`)
 before requesting `AXEnhancedUserInterface`. If a native control appeared

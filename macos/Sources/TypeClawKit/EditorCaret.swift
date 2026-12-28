@@ -80,13 +80,20 @@ public struct EditorCaret {
 
     /// Background policy discovery only. The live edit path must independently
     /// validate ownership, foreground identity, focus, security and selection.
-    public static func policyFocus(app: AXUIElement, pid: pid_t) -> AXUIElement? {
+    public static func policyFocus(
+        app: AXUIElement, pid: pid_t, bothMissing: () -> Void
+    ) -> AXUIElement? {
         let primary = FocusLookup.read(app)
         guard case .failure(.lookup(let status)) = primary, FocusLookup.canConsultSystem(status) else {
             return try? primary.get()
         }
-        guard pid > 0, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
-              case .success(let candidate) = FocusLookup.read(AXUIElementCreateSystemWide()),
+        guard pid > 0, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        let system = FocusLookup.read(AXUIElementCreateSystemWide())
+        if status == AXError.noValue.rawValue, case .failure(.lookup(let systemStatus)) = system,
+           systemStatus == status {
+            bothMissing()
+        }
+        guard case .success(let candidate) = system,
               FocusLookup.owner(candidate) == pid, FocusLookup.validateEditor(candidate) == nil
         else { return nil }
         return candidate

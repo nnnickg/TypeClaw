@@ -27,6 +27,10 @@ private let tapTimeoutWindowSeconds: TimeInterval = 10.0
 private let tapTimeoutBackoffSeconds: TimeInterval = 5.0
 private let accessibilityRefreshDebounceSeconds: TimeInterval = 0.075
 private let accessibilityContextMaxDepth = 6
+private let accessibilityPolicyAttributes = [
+    kAXRoleAttribute, kAXSubroleAttribute, kAXRoleDescriptionAttribute,
+    kAXIdentifierAttribute, kAXDescriptionAttribute, kAXParentAttribute,
+]
 
 @inline(__always)
 private func measured<T>(
@@ -143,7 +147,8 @@ private final class TypeClawAgent: NSObject {
     private let accessibilityRefresh = AccessibilityRefresh()
     private let accessibilityActivation = AccessibilityActivation()
     private var accessibilityTrustLogged = false
-    private var previousKeyTime: TimeInterval = 0
+    private var previousKeyArrival: UInt64?
+    private var keyIntervalUs = UInt64.max
     private let armRead = AccessibilityRefresh(qos: .userInitiated)
     private var armed: EditorSample?
     private var releasedRevision: UInt64?
@@ -268,6 +273,7 @@ private final class TypeClawAgent: NSObject {
 
     func handleEvent(_ event: TapInput?) {
         guard let event else {
+            previousKeyArrival = nil
             resetPendingManualSwitch()
             accessibilityRefresh.discardPrefix()
             cancelPendingReplacement(reason: "inputInterrupted")
@@ -381,8 +387,10 @@ private final class TypeClawAgent: NSObject {
 
     private func processKey(_ event: TapInput) {
         let processStarted = ProcessInfo.processInfo.systemUptime
+        // Use tap arrival times when AX stalls the main queue.
+        keyIntervalUs = previousKeyArrival.map { (event.receivedAt - $0) / 1000 } ?? .max
+        previousKeyArrival = event.receivedAt
         defer {
-            previousKeyTime = processStarted
             logPerformance(name: "processKey", started: processStarted, thresholdMs: slowProcessThresholdMs)
         }
 
@@ -419,7 +427,7 @@ private final class TypeClawAgent: NSObject {
 
         let hostContext = currentHostContext(engine: engine, reason: "keyDown")
         if hostContext.automaticProcessingDisabled || !syncLayoutWithCurrentInputSource(path: .automatic) {
-            if currentReplacementFocus == nil, !hostContext.secureInput,
+            if !inputSourceStateReady, !hostContext.secureInput,
                accessibilityRefresh.isPending, !shouldBypassHost(flags),
                TypeClawMacKeyCode.physicalKeyIndex(for: keyCode) != nil {
                 accessibilityRefresh.missedLetter(source: sourceSwitcher.current)
@@ -655,8 +663,7 @@ private final class TypeClawAgent: NSObject {
             cancelPendingInputSourceSelection(reason: "bindingChanged")
             return
         }
-        let gap = ProcessInfo.processInfo.systemUptime - previousKeyTime
-        let delay = retry?.delay ?? engine.correctionDelay(intervalUs: UInt64(gap * 1_000_000))
+        let delay = retry?.delay ?? engine.correctionDelay(intervalUs: keyIntervalUs)
         let radius = engine.sampleRadius
         // With no physical token, verify ownership, editability and the
         // policy element on the AX worker before reading any existing text.
@@ -936,14 +943,21 @@ private final class TypeClawAgent: NSObject {
             if !accessibilityRefresh.isPending {
                 let previous = policyElement
                 invalidateHostContext(reason: "fieldPolicy")
-                requestAccessibilityRefresh(reason: "fieldPolicy", force: true, allowUnobserved: true)
+                requestAccessibilityRefresh(reason: "fieldPolicy", force: true)
                 if let previous {
                     accessibilityRefresh.rememberPrefix([], field: previous, source: sourceSwitcher.current)
                 }
             }
             return false
         }
-        let focus = focusedEditor()
+        let focus: Result<AXUIElement, LayoutTrace.FocusFailure>
+        if let policyElement {
+            focus = focusedEditor().flatMap { element in
+                CFEqual(element, policyElement) ? .success(element) : .failure(.policyPending)
+            }
+        } else {
+            focus = .failure(.policyPending)
+        }
         if inputSourceStateReady, case .success(let element) = focus, sourceSwitcher.unchanged(element) {
             layoutTrace?.record(path, .focused(.unchanged))
             return true
@@ -994,7 +1008,7 @@ private final class TypeClawAgent: NSObject {
         // Some editors expose a focused field without AX notifications.
         guard accessibilityApplication != nil else { return }
         invalidateHostContext(reason: reason)
-        requestAccessibilityRefresh(reason: reason, force: immediate, allowUnobserved: true)
+        requestAccessibilityRefresh(reason: reason, force: immediate)
     }
 
     private func registerInputSourceChangedObserver() {
@@ -1053,6 +1067,7 @@ private final class TypeClawAgent: NSObject {
         let policy: TypeClawHostInputPolicy
         let facts: TypeClawHostSurfaceFacts
         let element: AXUIElement?
+        let focusMissing: Bool
         let pid: pid_t
         let secureInput: Bool
     }
@@ -1095,7 +1110,7 @@ private final class TypeClawAgent: NSObject {
         if let cachedHostContextSnapshot,
            cachedHostContextSnapshot.secureInput
         {
-            if accessibilityObserver != nil {
+            if accessibilityApplication != nil {
                 invalidateHostContext(reason: "\(reason).secureInputCleared")
                 requestAccessibilityRefresh(reason: "\(reason).secureInputCleared", force: true)
                 return .unknown
@@ -1105,7 +1120,7 @@ private final class TypeClawAgent: NSObject {
             let generation = accessibilityRefresh.generation
             DispatchQueue.main.async { [weak self] in
                 guard let self, generation == self.accessibilityRefresh.generation,
-                      self.accessibilityObserver == nil,
+                      self.accessibilityApplication == nil,
                       let app = self.currentFrontmostApplication
                 else { return }
                 let base = self.installBaseHostContext(reason: "secureInputCleared")
@@ -1130,10 +1145,8 @@ private final class TypeClawAgent: NSObject {
         return resolved
     }
 
-    private func requestAccessibilityRefresh(
-        reason: String, force: Bool, allowUnobserved: Bool = false
-    ) {
-        guard let app = currentFrontmostApplication, accessibilityObserver != nil || allowUnobserved else { return }
+    private func requestAccessibilityRefresh(reason: String, force: Bool) {
+        guard let app = currentFrontmostApplication, accessibilityApplication != nil else { return }
         let hostConfig = hostConfig
         let delay = force ? 0 : accessibilityRefreshDebounceSeconds
         accessibilityRefresh.request(after: delay) { [weak self] () -> ResolvedHostContext? in
@@ -1141,7 +1154,7 @@ private final class TypeClawAgent: NSObject {
             let secureInput = measured("secureInput", thresholdMs: slowCallThresholdMs) {
                 IsSecureEventInputEnabled()
             }
-            let accessibility = measured("accessibilitySnapshot.refresh", thresholdMs: slowHostThresholdMs) {
+            let accessibility: AccessibilitySnapshot = secureInput ? .empty : measured("accessibilitySnapshot.refresh", thresholdMs: slowHostThresholdMs) {
                 self.accessibilitySnapshot(for: app)
             }
             return self.resolveHostContext(
@@ -1156,6 +1169,7 @@ private final class TypeClawAgent: NSObject {
                   app.processIdentifier == self.currentFrontmostApplication?.processIdentifier
             else { return }
             self.installHostContext(resolved, reason: reason)
+            if resolved.focusMissing { self.accessibilityActivation.resumeDiscoveryForMissingFocus() }
         }
     }
 
@@ -1223,6 +1237,7 @@ private final class TypeClawAgent: NSObject {
             policy: policy,
             facts: facts,
             element: accessibility.element,
+            focusMissing: accessibility.focusMissing,
             pid: app?.processIdentifier ?? 0,
             secureInput: secureInput
         )
@@ -1250,7 +1265,7 @@ private final class TypeClawAgent: NSObject {
                                       active: { app.isActive }) { [weak self] in
             guard let self, self.currentFrontmostApplication?.processIdentifier == app.processIdentifier,
                   !IsSecureEventInputEnabled(), !self.accessibilityRefresh.verifyingField else { return }
-            self.requestAccessibilityRefresh(reason: "editorReady", force: true, allowUnobserved: true)
+            self.requestAccessibilityRefresh(reason: "editorReady", force: true)
         }
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
@@ -1356,23 +1371,23 @@ private final class TypeClawAgent: NSObject {
         policyElement = resolved.element
         currentReplacementFocus = ReplacementFocus(resolved)
         defer { accessibilityRefresh.discardPrefix() }
-        if !resolved.snapshot.automaticProcessingDisabled {
-            // Enabling accessibility can replace the initially bound element
-            // before focus notifications have been registered.
-            if syncLayoutWithCurrentInputSource(verifyField: true), let field = policyElement {
-                accessibilityActivation.stopProbing()
-                if !resolved.policy.automaticProcessingDisabled,
-                   let prefix = accessibilityRefresh.takePrefix(source: sourceSwitcher.active, field: field),
-                   sourceSwitcher.unchanged(field),
-                   let sample = EditorCaret.capturePrefix(field, pid: resolved.pid, radius: engine.sampleRadius),
-                   case .success(let current) = focusedEditor(), CFEqual(current, field),
-                   sourceSwitcher.unchanged(field) {
-                    if !prefix.recover(in: engine, units: sample.units, caret: sample.caret),
-                       prefix.awaitingLetter(units: sample.units, caret: sample.caret) {
-                        checkDelayedPrefix(prefix, after: sample, pid: resolved.pid)
-                    }
-                }
-            }
+        // Bundle-level policy has no field. Wait for discovery before doing
+        // a live focus read or binding the source pair to an editor.
+        guard !resolved.snapshot.automaticProcessingDisabled, let field = resolved.element else {
+            inputSourceStateReady = false
+            return
+        }
+        guard syncLayoutWithCurrentInputSource(verifyField: true) else { return }
+        accessibilityActivation.stopProbing()
+        guard !resolved.policy.automaticProcessingDisabled,
+              let prefix = accessibilityRefresh.takePrefix(source: sourceSwitcher.active, field: field),
+              sourceSwitcher.unchanged(field),
+              let sample = EditorCaret.capturePrefix(field, pid: resolved.pid, radius: engine.sampleRadius),
+              case .success(let current) = focusedEditor(), CFEqual(current, field),
+              sourceSwitcher.unchanged(field) else { return }
+        if !prefix.recover(in: engine, units: sample.units, caret: sample.caret),
+           prefix.awaitingLetter(units: sample.units, caret: sample.caret) {
+            checkDelayedPrefix(prefix, after: sample, pid: resolved.pid)
         }
     }
 
@@ -1522,6 +1537,7 @@ private final class TypeClawAgent: NSObject {
 
     private struct AccessibilitySnapshot {
         let element: AXUIElement?
+        let focusMissing: Bool
         let focusedElementRole: String?
         let focusedElementSubrole: String?
         let focusedElementRoleDescription: String?
@@ -1532,6 +1548,7 @@ private final class TypeClawAgent: NSObject {
 
         static let empty = AccessibilitySnapshot(
             element: nil,
+            focusMissing: false,
             focusedElementRole: nil,
             focusedElementSubrole: nil,
             focusedElementRoleDescription: nil,
@@ -1549,8 +1566,9 @@ private final class TypeClawAgent: NSObject {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
+        var focusMissing = false
         let focusedElement = measured("AX.focusedElement", thresholdMs: slowCallThresholdMs) {
-            EditorCaret.policyFocus(app: appElement, pid: app.processIdentifier)
+            EditorCaret.policyFocus(app: appElement, pid: app.processIdentifier) { focusMissing = true }
         }
         let focusedWindow = measured("AX.focusedWindow", thresholdMs: slowCallThresholdMs) {
             copyAXElement(appElement, attribute: kAXFocusedWindowAttribute as CFString)
@@ -1562,37 +1580,19 @@ private final class TypeClawAgent: NSObject {
             _ = AXUIElementSetMessagingTimeout(focusedWindow, 0.01)
         }
 
+        let facts = focusedElement.map { element in
+            measured("AX.elementFacts", thresholdMs: slowCallThresholdMs) { accessibilityPolicyFacts(element) }
+        } ?? [:]
         return AccessibilitySnapshot(
             element: focusedElement,
-            focusedElementRole: focusedElement.flatMap { element in
-                measured("AX.elementRole", thresholdMs: slowCallThresholdMs) {
-                    copyAXString(element, attribute: kAXRoleAttribute as CFString)
-                }
-            },
-            focusedElementSubrole: focusedElement.flatMap { element in
-                measured("AX.elementSubrole", thresholdMs: slowCallThresholdMs) {
-                    copyAXString(element, attribute: kAXSubroleAttribute as CFString)
-                }
-            },
-            focusedElementRoleDescription: focusedElement.flatMap { element in
-                measured("AX.elementRoleDescription", thresholdMs: slowCallThresholdMs) {
-                    copyAXString(element, attribute: kAXRoleDescriptionAttribute as CFString)
-                }
-            },
-            focusedElementIdentifier: focusedElement.flatMap { element in
-                measured("AX.elementIdentifier", thresholdMs: slowCallThresholdMs) {
-                    copyAXString(element, attribute: kAXIdentifierAttribute as CFString)
-                }
-            },
-            focusedElementDescription: focusedElement.flatMap { element in
-                measured("AX.elementDescription", thresholdMs: slowCallThresholdMs) {
-                    copyAXString(element, attribute: kAXDescriptionAttribute as CFString)
-                }
-            },
-            focusedElementContext: focusedElement.flatMap { element in
-                measured("AX.elementContext", thresholdMs: slowHostThresholdMs) {
-                    accessibilityContext(from: element)
-                }
+            focusMissing: focusMissing,
+            focusedElementRole: facts[kAXRoleAttribute] as? String,
+            focusedElementSubrole: facts[kAXSubroleAttribute] as? String,
+            focusedElementRoleDescription: facts[kAXRoleDescriptionAttribute] as? String,
+            focusedElementIdentifier: facts[kAXIdentifierAttribute] as? String,
+            focusedElementDescription: facts[kAXDescriptionAttribute] as? String,
+            focusedElementContext: measured("AX.elementContext", thresholdMs: slowHostThresholdMs) {
+                accessibilityContext(from: facts)
             },
             focusedWindowTitle: focusedWindow.flatMap { window in
                 measured("AX.windowTitle", thresholdMs: slowCallThresholdMs) {
@@ -1602,23 +1602,21 @@ private final class TypeClawAgent: NSObject {
         )
     }
 
-    private func accessibilityContext(from focusedElement: AXUIElement) -> String? {
+    private func accessibilityContext(from focusedFacts: [String: AnyObject]) -> String? {
         var context: [String] = []
-        var element = focusedElement
+        var facts = focusedFacts
 
         for _ in 0..<accessibilityContextMaxDepth {
-            guard let parent = copyAXElement(element, attribute: kAXParentAttribute as CFString) else {
-                break
+            guard let parent = facts[kAXParentAttribute], CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+            let element = parent as! AXUIElement
+            _ = AXUIElementSetMessagingTimeout(element, 0.01)
+            facts = accessibilityPolicyFacts(element)
+            for attribute in accessibilityPolicyAttributes.dropLast() {
+                if let value = (facts[attribute] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !value.isEmpty {
+                    context.append(value)
+                }
             }
-            _ = AXUIElementSetMessagingTimeout(parent, 0.01)
-
-            appendAXString(parent, attribute: kAXRoleAttribute as CFString, to: &context)
-            appendAXString(parent, attribute: kAXSubroleAttribute as CFString, to: &context)
-            appendAXString(parent, attribute: kAXRoleDescriptionAttribute as CFString, to: &context)
-            appendAXString(parent, attribute: kAXIdentifierAttribute as CFString, to: &context)
-            appendAXString(parent, attribute: kAXDescriptionAttribute as CFString, to: &context)
-
-            element = parent
         }
 
         guard !context.isEmpty else {
@@ -1627,14 +1625,20 @@ private final class TypeClawAgent: NSObject {
         return context.joined(separator: " ")
     }
 
-    private func appendAXString(_ element: AXUIElement, attribute: CFString, to values: inout [String]) {
-        guard let value = copyAXString(element, attribute: attribute)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !value.isEmpty
-        else {
-            return
+    private func accessibilityPolicyFacts(_ element: AXUIElement) -> [String: AnyObject] {
+        var raw: CFArray?
+        let attributes = accessibilityPolicyAttributes
+        if AXUIElementCopyMultipleAttributeValues(element, attributes as CFArray, [], &raw) == .success,
+           let values = raw as? [AnyObject], values.count == attributes.count {
+            return Dictionary(uniqueKeysWithValues: zip(attributes, values))
         }
-        values.append(value)
+        // Some providers reject the batch. Keep their individual policy facts.
+        var facts: [String: AnyObject] = [:]
+        for attribute in attributes.dropLast() {
+            facts[attribute] = copyAXString(element, attribute: attribute as CFString) as NSString?
+        }
+        facts[kAXParentAttribute] = copyAXElement(element, attribute: kAXParentAttribute as CFString)
+        return facts
     }
 
     private func copyAXElement(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {
@@ -1667,7 +1671,8 @@ private final class TypeClawAgent: NSObject {
     private func resetCachedHostState() {
         layoutTrace?.reset()
         accessibilityActivation.reset()
-        previousKeyTime = 0
+        previousKeyArrival = nil
+        keyIntervalUs = .max
         hostPolicyLogKey = ""
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil
