@@ -106,17 +106,21 @@ impl Snapshot {
     }
 
     pub fn word(&self, limit: usize) -> Option<Word<'_>> {
+        let word = self.whitespace_word(limit);
+        (word.text.encode_utf16().count() <= limit).then_some(word)
+    }
+
+    pub(crate) fn whitespace_word(&self, limit: usize) -> Word<'_> {
         let (left, right) = self.text.split_at(self.caret);
-        let head = left.rsplit(char::is_whitespace).next()?;
-        let tail = right.split(char::is_whitespace).next()?;
-        let text = &self.text[self.caret - head.len()..self.caret + tail.len()];
-        (text.encode_utf16().count() <= limit).then_some(Word {
+        let head = left.rsplit(char::is_whitespace).next().unwrap_or_default();
+        let tail = right.split(char::is_whitespace).next().unwrap_or_default();
+        Word {
             limit: limit + 1,
             prefix: &left[..left.len() - head.len()],
             suffix: &right[tail.len()..],
-            text,
+            text: &self.text[self.caret - head.len()..self.caret + tail.len()],
             trailing: tail.encode_utf16().count(),
-        })
+        }
     }
 
     // Keep both neighbors in the readback proof when a verified word

@@ -12,16 +12,37 @@ public struct EditorSample {
     public let caret: Int
     let count: Int
     let radius: Int
+    fileprivate let rawUnits: [UInt16]
+    fileprivate let rawCaret: Int
+
+    init(element: AXUIElement, position: Int, units: [UInt16], caret: Int, count: Int, radius: Int) {
+        self.element = element
+        self.position = position
+        self.count = count
+        self.radius = radius
+        rawUnits = units
+        rawCaret = caret
+
+        // A clipped AX range can start or end inside a surrogate pair.
+        // Keep the raw units in the live proof and give Rust valid edges.
+        let left = caret > 0 && position > caret && (0xDC00...0xDFFF).contains(units[0]) ? 1 : 0
+        let rightCount = units.count - caret
+        let right = rightCount > 0 && count - position > rightCount
+            && (0xD800...0xDBFF).contains(units[units.count - 1]) ? 1 : 0
+        self.units = left == 0 && right == 0 ? units : Array(units[left..<(units.count - right)])
+        self.caret = caret - left
+    }
 
     public func matches(_ other: EditorSample) -> Bool {
         CFEqual(element, other.element) && position == other.position && count == other.count
-            && caret == other.caret && units == other.units
+            && rawCaret == other.rawCaret && rawUnits == other.rawUnits
     }
 
     public func addsOneUnit(to previous: EditorSample) -> Bool {
-        guard follows(previous), count == previous.count + 1, caret > 0 else { return false }
-        return units[..<(caret - 1)].elementsEqual(previous.units[..<previous.caret].suffix(caret - 1))
-            && units[caret...].elementsEqual(previous.units[previous.caret...])
+        guard follows(previous), count == previous.count + 1, rawCaret > 0 else { return false }
+        return rawUnits[..<(rawCaret - 1)]
+            .elementsEqual(previous.rawUnits[..<previous.rawCaret].suffix(rawCaret - 1))
+            && rawUnits[rawCaret...].elementsEqual(previous.rawUnits[previous.rawCaret...])
     }
 
     public func follows(_ previous: EditorSample) -> Bool {
@@ -120,9 +141,9 @@ public struct EditorCaret {
               let count = total as? Int, range.location <= count else { return nil }
         let start = max(0, range.location - radius)
         let end = min(count, range.location + radius)
-        let text = end == start ? "" : string(element, start, end - start)
-        guard let text, text.utf16.count == end - start else { return nil }
-        return EditorSample(element: element, position: range.location, units: Array(text.utf16),
+        let sample = end == start ? [] : units(element, start, end - start)
+        guard let sample else { return nil }
+        return EditorSample(element: element, position: range.location, units: sample,
                             caret: range.location - start, count: count, radius: radius)
     }
 
@@ -136,13 +157,21 @@ public struct EditorCaret {
         if text.isEmpty, !matches(original, location: position) { return nil }
     }
 
-    private static func string(_ element: AXUIElement, _ location: Int, _ length: Int) -> String? {
+    private static func text(_ element: AXUIElement, _ location: Int, _ length: Int) -> CFString? {
         var range = CFRange(location: location, length: length)
         var value: CFTypeRef?
         guard let parameter = AXValueCreate(.cfRange, &range),
               AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
-                                                          parameter, &value) == .success else { return nil }
-        return value as? String
+                                                          parameter, &value) == .success,
+              let value, CFGetTypeID(value) == CFStringGetTypeID() else { return nil }
+        return (value as! CFString)
+    }
+
+    private static func units(_ element: AXUIElement, _ location: Int, _ length: Int) -> [UInt16]? {
+        guard let text = text(element, location, length), CFStringGetLength(text) == length else { return nil }
+        var units = [UInt16](repeating: 0, count: length)
+        CFStringGetCharacters(text, CFRange(location: 0, length: length), &units)
+        return units
     }
 
     private func matches(_ text: String, location: Int) -> Bool {
@@ -153,19 +182,17 @@ public struct EditorCaret {
 
     private func readWord() -> ArraySlice<UInt16>? {
         let length = original.utf16.count
-        let offset = position - sample.caret
+        let offset = position - sample.rawCaret
         let upper = end - offset
         let lower = upper - length
         var total: CFTypeRef?
-        guard lower >= 0, upper <= sample.units.count,
+        guard lower >= 0, upper <= sample.rawUnits.count,
               AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &total) == .success,
               total as? Int == sample.count else { return nil }
-        if sample.units.isEmpty { return [] }
-        guard let actual = Self.string(element, offset, sample.units.count) else { return nil }
-        let units = Array(actual.utf16)
-        guard units.count == sample.units.count,
-              units[..<lower].elementsEqual(sample.units[..<lower]),
-              units[upper...].elementsEqual(sample.units[upper...]) else { return nil }
+        if sample.rawUnits.isEmpty { return [] }
+        guard let units = Self.units(element, offset, sample.rawUnits.count),
+              units[..<lower].elementsEqual(sample.rawUnits[..<lower]),
+              units[upper...].elementsEqual(sample.rawUnits[upper...]) else { return nil }
         return units[lower..<upper]
     }
 
@@ -301,7 +328,7 @@ public struct EditorCaret {
                                                     &total) == .success else { return nil }
                 return total as? Int
             },
-            read: { Self.string(element, 0, $0) })
+            read: { Self.text(element, 0, $0).map { $0 as String } })
     }
 
     // A suggestion can arrive in the same frame as the write. Observe it only.

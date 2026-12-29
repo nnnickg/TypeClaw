@@ -37,7 +37,7 @@ flowchart LR
 
 ## Input and editing
 
-1. The listener returns the original event. Swift handles metadata on main and uses cached field policy plus live secure-input and source checks. AX discovery runs on workers. Observer registration, some focus checks, transaction stages and TIS calls still run on main.
+1. The listener returns the original event. Swift handles metadata on main and uses cached field policy plus live secure-input and source checks. AX discovery and observer registration run on workers. Notification delivery, some focus checks, transaction stages and TIS calls still run on main.
 2. In automatic mode Rust tracks the token, scores both maps and queues a proposal. It uses 15 or 80 ms based on completion evidence and typing cadence. Plain Space can finish a queued proposal after 2 ms when the sample verifies the word and delimiter. These are correction waits after original input delivery.
 3. A standalone Option press arms a bounded read and release requests a conversion after 15 ms. An intervening click, key or changed context can cancel it. The read scheduled on press may complete after release. The eventual edit sample must match it. Rust can resolve a pre-existing word at a verified caret using the native maps and restore the original offset. Empty eligible fields have a layout-only path.
 4. Swift and Rust prepare a verified transaction for the field, original word, range, caret, source and input revision. Chromium `AXTextArea` and AppKit shared text editors can use `AXReplaceRangeWithText`. Other eligible paths use a verified selection followed by tagged Unicode events. Provider acceptance and confirmed readback are separate. An uncertain write is never repeated.

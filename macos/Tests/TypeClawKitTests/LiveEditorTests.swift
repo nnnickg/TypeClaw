@@ -10,7 +10,7 @@ final class LiveEditorTests: XCTestCase {
         }
     }
 
-    func testKeyDownDuringSelectionAndNativeUndo() throws {
+    private func openEditor() throws -> (Process, (String) -> String) {
         guard let path = ProcessInfo.processInfo.environment["TYPECLAW_TEST_EDITOR"] else {
             throw XCTSkip("requires the isolated AppKit editor")
         }
@@ -20,13 +20,44 @@ final class LiveEditorTests: XCTestCase {
         editor.standardInput = input
         editor.standardOutput = output
         try editor.run()
-        defer { editor.terminate() }
         func command(_ text: String) -> String {
             if !text.isEmpty { input.fileHandleForWriting.write(Data((text + "\n").utf8)) }
             return String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
                 .trimmingCharacters(in: .newlines)
         }
         XCTAssertEqual(command(""), "ready")
+        return (editor, command)
+    }
+
+    func testSplitSurrogateEdgesStayInTheLiveProof() throws {
+        let (editor, command) = try openEditor()
+        defer { editor.terminate() }
+        _ = command("unicode-edges")
+        let field = try XCTUnwrap(EditorCaret.focused(pid: editor.processIdentifier))
+        let sample = try XCTUnwrap(EditorCaret.capture(field, radius: 129))
+        let padding = String(repeating: " ", count: 126)
+        XCTAssertTrue(sample.units.elementsEqual("\(padding)port\(padding)".utf16))
+        XCTAssertEqual(sample.caret, 128)
+        XCTAssertEqual(sample.position, 131)
+        let fullEdges = try XCTUnwrap(EditorCaret.capture(field, radius: 130))
+        XCTAssertTrue(fullEdges.units.elementsEqual("💡\(padding)port\(padding)😀".utf16))
+        let caret = try XCTUnwrap(EditorCaret(sample, expecting: "port", trailing: 2))
+        XCTAssertEqual(caret.rangeInsertionState("зщке").state, .pending)
+
+        // A Swift String would decode different halves at either edge as
+        // the same replacement character and miss the neighbor change.
+        for change in ["unicode-left-changed", "unicode-right-changed"] {
+            _ = command(change)
+            let changed = try XCTUnwrap(EditorCaret.capture(field, radius: 129))
+            XCTAssertEqual(changed.units, sample.units)
+            XCTAssertFalse(sample.matches(changed))
+            XCTAssertEqual(caret.rangeInsertionState("зщке").state, .invalid)
+        }
+    }
+
+    func testKeyDownDuringSelectionAndNativeUndo() throws {
+        let (editor, command) = try openEditor()
+        defer { editor.terminate() }
         let pid = editor.processIdentifier
         let field = try XCTUnwrap(EditorCaret.focused(pid: pid))
         func capture(_ trailing: Int = 0) throws -> EditorCaret {

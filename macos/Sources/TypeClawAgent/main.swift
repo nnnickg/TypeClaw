@@ -144,7 +144,9 @@ private final class TypeClawAgent: NSObject {
     private var observesFieldChanges = false
     private var accessibilityObserver: AXObserver?
     private var accessibilityApplication: AXUIElement?
+    private let accessibilityRegistration = AccessibilityRefresh(qos: .userInitiated)
     private let accessibilityRefresh = AccessibilityRefresh()
+    private var refreshInFlightWhenObserverReady: UInt64?
     private let accessibilityActivation = AccessibilityActivation()
     private var accessibilityTrustLogged = false
     private var previousKeyArrival: UInt64?
@@ -152,6 +154,7 @@ private final class TypeClawAgent: NSObject {
     private let armRead = AccessibilityRefresh(qos: .userInitiated)
     private var armed: EditorSample?
     private var releasedRevision: UInt64?
+    private var optionTap = StandaloneOption()
     /// True while the engine has already flipped its inferred layout for a
     /// `switchFutureLayout` action but the OS input-source selection has not
     /// completed yet. Every path that drops that selection must re-sync the
@@ -195,8 +198,7 @@ private final class TypeClawAgent: NSObject {
         let baseContext = installBaseHostContext(reason: "start")
         configureAccessibilityObserver(
             for: currentFrontmostApplication,
-            basePolicy: baseContext.policy,
-            reason: "start"
+            basePolicy: baseContext.policy
         )
         requestAccessibilityRefresh(reason: "start", force: true)
 
@@ -274,6 +276,7 @@ private final class TypeClawAgent: NSObject {
     func handleEvent(_ event: TapInput?) {
         guard let event else {
             previousKeyArrival = nil
+            optionTap = StandaloneOption()
             resetPendingManualSwitch()
             accessibilityRefresh.discardPrefix()
             cancelPendingReplacement(reason: "inputInterrupted")
@@ -349,6 +352,7 @@ private final class TypeClawAgent: NSObject {
 
     private func activate(_ app: NSRunningApplication?) {
         input.invalidate()
+        optionTap = StandaloneOption()
         resetPendingManualSwitch()
         resetCachedHostState()
         engine.resetToken()
@@ -356,8 +360,7 @@ private final class TypeClawAgent: NSObject {
         let baseContext = installBaseHostContext(reason: "appChanged")
         configureAccessibilityObserver(
             for: currentFrontmostApplication,
-            basePolicy: baseContext.policy,
-            reason: "appChanged"
+            basePolicy: baseContext.policy
         )
         requestAccessibilityRefresh(reason: "appChanged", force: true)
         logger.debug("frontmost application changed")
@@ -517,9 +520,10 @@ private final class TypeClawAgent: NSObject {
         // them would drop an in-flight token replacement scheduled a few
         // events earlier (e.g. Shift pressed for the next capitalized word).
         accessibilityRefresh.modifierChanged(event)
+        let option = optionTap.observe(event)
         if sourceRequest != nil, !sourceSwitcher.sourceUnchanged { checkRequestedSource() }
         if !event.shiftLike {
-            if event.isOption, event.flags.contains(.maskAlternate),
+            if option == .pressed,
                let pending = pendingSelection, pending == currentReplacementFocus,
                inputSourceStateReady, sourceSwitcher.sourceUnchanged, engine.resumeUncommittedToken() {
                 engineSwitchAwaitingSelection = false
@@ -528,26 +532,14 @@ private final class TypeClawAgent: NSObject {
             cancelPendingReplacement(reason: "flagsChanged", contextBoundary: false)
         }
 
-        guard event.isOption else {
+        guard option != .canceled else {
             engine.forgetToggle()
             resetPendingManualSwitch()
             return
         }
         guard syncLayoutWithCurrentInputSource(path: .manual) else { return }
 
-        let optionDown = event.flags.contains(.maskAlternate)
-        let nonOptionModifiers = event.otherShortcutModifiers
-
-        if optionDown {
-            // Option pressed while another modifier is held (e.g. Shift+Option
-            // for special-character entry): treat as a chord, never as a
-            // manual switch arm. Without this, a Shift-down followed by an
-            // Option-tap would commit a layout flip on Option release.
-            if !nonOptionModifiers.isEmpty {
-                engine.forgetToggle()
-                resetPendingManualSwitch()
-                return
-            }
+        if option == .pressed {
             resetPendingManualSwitch()
             guard !cachedHostContext().manualSwitchDisabled, !IsSecureEventInputEnabled(),
                   let app = currentFrontmostApplication, let focus = currentReplacementFocus,
@@ -578,7 +570,7 @@ private final class TypeClawAgent: NSObject {
             return
         }
 
-        guard nonOptionModifiers.isEmpty, let revision = input.revision else {
+        guard let revision = input.revision else {
             resetPendingManualSwitch()
             engine.forgetToggle()
             return
@@ -995,7 +987,10 @@ private final class TypeClawAgent: NSObject {
     }
 
     fileprivate func handleInputSourceChangedNotification(reload: Bool) {
-        if reload || !bindingCurrent() { input.invalidate() }
+        if reload || !bindingCurrent() {
+            input.invalidate()
+            optionTap = StandaloneOption()
+        }
         accessibilityRefresh.discardPrefix()
         if reload { sourceSwitcher.reload() }
         syncLayoutWithCurrentInputSource()
@@ -1124,7 +1119,7 @@ private final class TypeClawAgent: NSObject {
                       let app = self.currentFrontmostApplication
                 else { return }
                 let base = self.installBaseHostContext(reason: "secureInputCleared")
-                self.configureAccessibilityObserver(for: app, basePolicy: base.policy, reason: "secureInputCleared")
+                self.configureAccessibilityObserver(for: app, basePolicy: base.policy)
                 self.requestAccessibilityRefresh(reason: "secureInputCleared", force: true)
             }
             return .unknown
@@ -1168,8 +1163,15 @@ private final class TypeClawAgent: NSObject {
             guard let self, let resolved,
                   app.processIdentifier == self.currentFrontmostApplication?.processIdentifier
             else { return }
+            let generation = self.accessibilityRefresh.generation
+            let observerBecameReady = self.refreshInFlightWhenObserverReady == generation
+            self.refreshInFlightWhenObserverReady = nil
             self.installHostContext(resolved, reason: reason)
             if resolved.focusMissing { self.accessibilityActivation.resumeDiscoveryForMissingFocus() }
+            if observerBecameReady, generation == self.accessibilityRefresh.generation, app.isActive,
+               !self.inputSourceStateReady, !resolved.snapshot.automaticProcessingDisabled {
+                self.requestAccessibilityRefresh(reason: "observerReady", force: true)
+            }
         }
     }
 
@@ -1245,8 +1247,7 @@ private final class TypeClawAgent: NSObject {
 
     private func configureAccessibilityObserver(
         for app: NSRunningApplication?,
-        basePolicy: TypeClawHostInputPolicy,
-        reason: String
+        basePolicy: TypeClawHostInputPolicy
     ) {
         teardownAccessibilityObserver()
 
@@ -1270,68 +1271,75 @@ private final class TypeClawAgent: NSObject {
 
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         accessibilityApplication = appElement
-        var observer: AXObserver?
-        let observerStatus = AXObserverCreate(
-            app.processIdentifier,
-            accessibilityObserverCallback,
-            &observer
-        )
-        guard observerStatus == .success,
-              let observer
-        else {
-            logger.debug(
-                "AXObserverCreate failed status=\(observerStatus.rawValue, privacy: .public) reason=\(reason, privacy: .public)"
-            )
-            return
-        }
-
-        _ = AXUIElementSetMessagingTimeout(appElement, 0.01)
-        registerFocusNotifications(observer, appElement, [
+        registerFocusNotifications(app, element: appElement, names: [
             kAXFocusedUIElementChangedNotification,
             kAXFocusedWindowChangedNotification,
         ])
     }
 
-    // A starting browser can time out before its AX tree is available. Retry
-    // only missing subscriptions, using the same observer for this activation.
+    // AX registration can wait on a busy provider. Keep the main queue free
+    // to observe input while the independent focus read discovers the field.
     private func registerFocusNotifications(
-        _ observer: AXObserver, _ appElement: AXUIElement, _ names: [String], attempt: Int = 0
+        _ app: NSRunningApplication, element: AXUIElement, names: [String],
+        observer existing: AXObserver? = nil, attempt: Int = 0, delay: TimeInterval = 0
     ) {
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        var pending = [String]()
-        var added = false
-        for name in names {
-            let status = AXObserverAddNotification(observer, appElement, name as CFString, refcon)
-            if status == .success || status == .notificationAlreadyRegistered {
-                added = true
-                if name == kAXFocusedUIElementChangedNotification { observesFieldChanges = true }
-            } else {
-                if status == .cannotComplete { pending.append(name) }
-                logger.debug("AXObserverAddNotification failed status=\(status.rawValue, privacy: .public) notification=\(name, privacy: .public)")
+        accessibilityRegistration.request(after: delay) { () -> (AXObserver, [AXError])? in
+            guard app.isActive else { return nil }
+            var observer = existing
+            if observer == nil {
+                let status = AXObserverCreate(app.processIdentifier, accessibilityObserverCallback, &observer)
+                guard status == .success else {
+                    logger.debug("AXObserverCreate failed status=\(status.rawValue, privacy: .public)")
+                    return nil
+                }
+                _ = AXUIElementSetMessagingTimeout(element, 0.01)
             }
-        }
-        if added {
-            if accessibilityObserver == nil {
-                CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-                accessibilityObserver = observer
-                logger.debug("AX observer attached attempt=\(attempt, privacy: .public)")
+            guard let observer else { return nil }
+            let statuses = names.map {
+                AXObserverAddNotification(observer, element, $0 as CFString, refcon)
             }
-            if attempt > 0 {
-                // Focus may have changed before the subscription took effect.
-                handlePotentialFocusChange(reason: "observerReady", immediate: true)
+            return (observer, statuses)
+        } apply: { [weak self] result in
+            guard let self, let (observer, statuses) = result,
+                  self.accessibilityApplication === element, app.isActive else { return }
+
+            var pending = [String]()
+            var added = false
+            for (name, status) in zip(names, statuses) {
+                if status == .success || status == .notificationAlreadyRegistered {
+                    added = true
+                    if name == kAXFocusedUIElementChangedNotification { self.observesFieldChanges = true }
+                } else {
+                    if status == .cannotComplete { pending.append(name) }
+                    logger.debug("AXObserverAddNotification failed status=\(status.rawValue, privacy: .public) notification=\(name, privacy: .public)")
+                }
             }
-        }
-        let delays: [TimeInterval] = [0.25, 0.5, 1]
-        guard !pending.isEmpty, attempt < delays.count else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
-            guard let self, self.accessibilityApplication === appElement,
-                  self.currentFrontmostApplication?.isActive == true else { return }
-            self.registerFocusNotifications(observer, appElement, pending, attempt: attempt + 1)
+            if added {
+                if self.accessibilityObserver == nil {
+                    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+                    self.accessibilityObserver = observer
+                    logger.debug("AX observer attached attempt=\(attempt, privacy: .public)")
+                }
+                // Recheck the field after the subscription gap. Leave an
+                // existing focus read and its captured prefix in flight.
+                if self.accessibilityRefresh.isPending {
+                    self.refreshInFlightWhenObserverReady = self.accessibilityRefresh.generation
+                } else {
+                    self.requestAccessibilityRefresh(reason: "observerReady", force: true)
+                }
+            }
+            let delays: [TimeInterval] = [0.25, 0.5, 1]
+            guard !pending.isEmpty, attempt < delays.count else { return }
+            self.registerFocusNotifications(app, element: element, names: pending,
+                                            observer: observer, attempt: attempt + 1, delay: delays[attempt])
         }
     }
 
     private func teardownAccessibilityObserver() {
+        accessibilityRegistration.invalidate()
         accessibilityRefresh.invalidate()
+        refreshInFlightWhenObserverReady = nil
         if let observer = accessibilityObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
@@ -1485,6 +1493,8 @@ private final class TypeClawAgent: NSObject {
 
     private func handleInputMonitoringAccessRevoked() {
         input.invalidate()
+        optionTap = StandaloneOption()
+        resetPendingManualSwitch()
         if !inputMonitoringAccessRevoked {
             logger.error("input monitoring access revoked; event processing disabled")
             notifyInputMonitoringAccessRevoked()
@@ -1684,6 +1694,7 @@ private final class TypeClawAgent: NSObject {
 
     private func invalidateHostContext(reason: String) {
         layoutTrace?.reset()
+        optionTap = StandaloneOption()
         resetPendingManualSwitch()
         cachedHostContextSnapshot = .unknown
         currentReplacementFocus = nil

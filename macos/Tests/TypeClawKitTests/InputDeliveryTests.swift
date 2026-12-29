@@ -5,6 +5,30 @@ import XCTest
 final class InputDeliveryTests: XCTestCase {
     private let key = TapInput(type: .keyDown, keyCode: 0, flags: [])
 
+    func testOnlyOnePhysicalOptionKeyCanCompleteATap() {
+        func option(_ key: Int, _ flags: CGEventFlags) -> TapInput {
+            TapInput(type: .flagsChanged, keyCode: UInt16(key), flags: flags)
+        }
+        let left = kVK_Option
+        let right = kVK_RightOption
+        var tap = StandaloneOption()
+        for (first, second) in [(left, right), (right, left)] {
+            for (early, last) in [(first, second), (second, first)] {
+                XCTAssertEqual(tap.observe(option(first, .maskAlternate)), .pressed)
+                XCTAssertEqual(tap.observe(option(second, .maskAlternate)), .canceled)
+                // Releasing the first key still leaves the aggregate flag set.
+                XCTAssertEqual(tap.observe(option(early, .maskAlternate)), .canceled)
+                XCTAssertEqual(tap.observe(option(last, [])), .canceled)
+            }
+            XCTAssertEqual(tap.observe(option(first, .maskAlternate)), .pressed)
+            XCTAssertEqual(tap.observe(option(second, [])), .canceled)
+            XCTAssertEqual(tap.observe(option(first, .maskAlternate)), .pressed)
+            XCTAssertEqual(tap.observe(option(first, [])), .released)
+        }
+        XCTAssertEqual(tap.observe(option(left, [.maskAlternate, .maskShift])), .canceled)
+        XCTAssertEqual(tap.observe(option(left, [])), .canceled)
+    }
+
     func testFocusBoundaryDiscardsUndeliveredInputAndAllowsFreshEvents() {
         let input = InputDelivery()
         let old = input.revision

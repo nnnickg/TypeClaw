@@ -707,6 +707,10 @@ impl Typing {
         }
         let mut word = if self.trigger == Trigger::AfterSpace {
             sample.through_space(limit)
+        } else if self.trigger.manual() {
+            // Structural delimiters can enclose a short word in a longer
+            // run. Resolve the caret's range before applying the token limit.
+            Some(sample.whitespace_word(limit))
         } else {
             sample.word(limit)
         }
@@ -745,10 +749,11 @@ impl Typing {
             word = sample
                 .focused_word(word, engine, pair)
                 .ok_or(PlanError::Ambiguous)?;
-            if self.trigger == Trigger::Manual
-                && word.text != original
-                && plan.delete > word.text.encode_utf16().count()
-            {
+            let units = word.text.encode_utf16().count();
+            if units > limit {
+                return Err(PlanError::Snapshot);
+            }
+            if self.trigger == Trigger::Manual && word.text != original && plan.delete > units {
                 if !word.covered_by(&plan.inverse_text, plan.trailing) {
                     return Err(PlanError::CaretMismatch);
                 }
